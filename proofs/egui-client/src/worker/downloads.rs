@@ -2,21 +2,24 @@
 //!
 //! The worker owns the [`DownloadManager`]. Opening the profile folder, starting, pausing and
 //! resuming jobs touch disk or the network, so each runs as a worker command and never on the
-//! UI thread. The functions here turn manager results into worker events. They hold no state
-//! of their own beyond what the manager keeps.
+//! UI thread. Playing a committed download reads only the profile folder, but it still runs
+//! there so the UI never blocks on file checks. The functions here turn manager results into
+//! worker events. They hold no state of their own beyond what the manager keeps.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use jellyfin_api::SessionAuthorization;
+use jellyfin_api::{Session, SessionAuthorization};
 use kattri_client_core::downloads::{DownloadJob, DownloadSnapshot, DownloadState, Validators};
 use kattri_downloads::driver::FailureReason;
-use kattri_downloads::manager::{DownloadManager, JobView, ManagerError};
-use kattri_downloads::messages::{Notice, failure_message};
+use kattri_downloads::manager::{
+    DownloadManager, DownloadOwner, JobView, ManagerError, PlaybackRefusal,
+};
+use kattri_downloads::messages::{Notice, failure_message, playback_message};
 
 use super::{WorkerCommand, WorkerEvent};
-use crate::ui::downloads::{DownloadAction, DownloadIntent};
+use crate::ui::downloads::{DownloadAction, DownloadIntent, RowOwner};
 
 pub(crate) const NOT_OPEN_MESSAGE: &str = "Downloads are not ready yet. Try again in a moment.";
 pub(crate) const SIGN_IN_MESSAGE: &str = "Sign in to the server before downloading.";
@@ -30,6 +33,10 @@ const UNTITLED: &str = "Downloaded item";
 #[derive(Clone, Debug)]
 pub struct DownloadRow {
     pub item_id: String,
+    /// The saved server and user of this download. `user_id` is `None` only for a job
+    /// saved before user ownership was recorded.
+    pub server_id: String,
+    pub user_id: Option<String>,
     pub job: DownloadJob,
     /// A transfer thread owns the job. The page shows it as downloading and offers pause.
     pub running: bool,
@@ -108,6 +115,8 @@ fn row_from_view(view: &JobView) -> DownloadRow {
     };
     DownloadRow {
         item_id: view.item_id.clone(),
+        server_id: view.server_id.clone(),
+        user_id: view.user_id.clone(),
         // The manager saves only snapshots that `from_snapshot` accepts. The fallback keeps the
         // row on the page instead of dropping a saved download if that ever changes.
         job: DownloadJob::from_snapshot(snapshot).unwrap_or_default(),
@@ -121,6 +130,52 @@ pub(crate) fn list_event(manager: Option<&DownloadManager>) -> WorkerEvent {
     WorkerEvent::DownloadsUpdated {
         rows: manager.map(rows).unwrap_or_default(),
     }
+}
+
+/// Resolves one committed download for offline playback as `owner`.
+///
+/// The signature deliberately takes no server address or authorization. This path therefore
+/// cannot make a server request or read credentials, whether or not the app is connected. A
+/// refusal carries its own explicit reason from the download manager. The request id is
+/// echoed so the app can refuse an answer to an older Play press.
+pub(crate) fn play_event(
+    manager: Option<&DownloadManager>,
+    request_id: u64,
+    item_id: &str,
+    owner: &DownloadOwner,
+) -> WorkerEvent {
+    let Some(manager) = manager else {
+        return play_failed(request_id, item_id, NOT_OPEN_MESSAGE);
+    };
+    match manager.playable_download(item_id, owner) {
+        Ok(download) => WorkerEvent::DownloadPlayReady {
+            request_id,
+            item_id: download.item_id,
+            server_id: download.server_id,
+            user_id: download.user_id,
+            path: download.path,
+            verification: download.verification,
+        },
+        Err(refusal) => play_failed(request_id, item_id, playback_message(refusal)),
+    }
+}
+
+/// A refused local play, carrying the request id of the Play press it answers.
+pub(crate) fn play_failed(request_id: u64, item_id: &str, message: &str) -> WorkerEvent {
+    WorkerEvent::DownloadPlayFailed {
+        request_id,
+        item_id: item_id.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+/// A signed-out play whose saved row has no user: there is no proven owner to act for.
+pub(crate) fn owner_unknown_event(request_id: u64, item_id: &str) -> WorkerEvent {
+    play_failed(
+        request_id,
+        item_id,
+        playback_message(PlaybackRefusal::OwnerUnknown),
+    )
 }
 
 /// Drains a transfer thread's late error into a `DownloadFailed` event. Called after a
@@ -151,35 +206,46 @@ fn after(manager: Option<&DownloadManager>, result: Result<(), &'static str>) ->
     }
 }
 
+/// The server and user that own a download started from this session.
+///
+/// Both IDs are needed: an item ID is unique only inside one server, and one server can have
+/// several users. A server that reported no ID cannot scope a download.
+pub(crate) fn session_owner(session: &Session) -> Result<DownloadOwner, &'static str> {
+    owner_for(session.server_id.as_deref(), &session.user.id)
+}
+
+fn owner_for(server_id: Option<&str>, user_id: &str) -> Result<DownloadOwner, &'static str> {
+    let server_id =
+        server_id.ok_or("This server did not report an ID, so downloads are unavailable.")?;
+    DownloadOwner::new(server_id, user_id)
+        .map_err(|_| "This account did not give a usable ID for downloads.")
+}
+
 pub(crate) fn start_job(
     manager: Option<&DownloadManager>,
-    server_id: Option<&str>,
+    owner: &DownloadOwner,
     base: &str,
     item_id: &str,
     auth: &SessionAuthorization,
 ) -> Result<Vec<DownloadRow>, &'static str> {
-    let result = match (manager, server_id) {
-        (None, _) => Err(NOT_OPEN_MESSAGE),
-        (Some(_), None) => Err("This server did not report an ID, so downloads are unavailable."),
-        (Some(manager), Some(server_id)) => manager
-            .start(server_id, base, item_id, auth)
-            .map_err(|error| message_for(&error)),
-    };
-    result.map(|()| manager.map(rows).unwrap_or_default())
+    let manager = manager.ok_or(NOT_OPEN_MESSAGE)?;
+    manager
+        .start(owner, base, item_id, auth)
+        .map_err(|error| message_for(&error))?;
+    Ok(rows(manager))
 }
 
 pub(crate) fn resume_event(
     manager: Option<&DownloadManager>,
-    server_id: Option<&str>,
+    owner: &DownloadOwner,
     base: &str,
     item_id: &str,
     auth: &SessionAuthorization,
 ) -> WorkerEvent {
-    let result = match (manager, server_id) {
-        (None, _) => Err(NOT_OPEN_MESSAGE),
-        (Some(_), None) => Err("This server did not report an ID, so downloads are unavailable."),
-        (Some(manager), Some(server_id)) => manager
-            .resume(server_id, base, item_id, auth)
+    let result = match manager {
+        None => Err(NOT_OPEN_MESSAGE),
+        Some(manager) => manager
+            .resume(owner, base, item_id, auth)
             .map_err(|error| message_for(&error)),
     };
     after(manager, result)
@@ -202,9 +268,15 @@ pub(crate) fn pause_running(manager: &DownloadManager) {
     }
 }
 
-/// Maps a page intent to the worker command that carries it out.
-pub(super) fn command_for_intent(intent: &DownloadIntent) -> WorkerCommand {
+/// Maps a page intent to the worker command that carries it out. The request id is the app's
+/// id for this press; only Play echoes it back.
+pub(super) fn command_for_intent(intent: &DownloadIntent, request_id: u64) -> WorkerCommand {
     match intent.action {
+        DownloadAction::Play => WorkerCommand::DownloadPlay {
+            request_id,
+            item_id: intent.id.clone(),
+            row_owner: saved_owner(&intent.owner),
+        },
         DownloadAction::Pause => WorkerCommand::DownloadPause {
             item_id: intent.id.clone(),
         },
@@ -212,6 +284,12 @@ pub(super) fn command_for_intent(intent: &DownloadIntent) -> WorkerCommand {
             item_id: intent.id.clone(),
         },
     }
+}
+
+/// The validated owner saved on a row, or `None` when the row has no saved user.
+fn saved_owner(owner: &RowOwner) -> Option<DownloadOwner> {
+    let user_id = owner.user_id.as_deref()?;
+    DownloadOwner::new(owner.server_id.as_str(), user_id).ok()
 }
 
 /// User text for a manager error. The match is exhaustive, so a new error variant fails to
@@ -227,6 +305,12 @@ fn message_for(error: &ManagerError) -> &'static str {
         }
         ManagerError::Driver(_) => "The download could not start.",
         ManagerError::InvalidServerId => "This server did not give a usable ID for downloads.",
+        ManagerError::InvalidUserId => "This account did not give a usable ID for downloads.",
+        ManagerError::UserMismatch => "This download belongs to a different user.",
+        ManagerError::OwnerUnknown => {
+            "This download was saved without an owner. Download it again to play it."
+        }
+        ManagerError::AlreadyOpen => "Downloads are already open in another Jetfin window.",
         ManagerError::AlreadyTracked => "This item already has a download.",
         ManagerError::UnknownItem => "This download is no longer in the list.",
         ManagerError::AlreadyRunning => "This download is already running.",
@@ -241,6 +325,17 @@ fn message_for(error: &ManagerError) -> &'static str {
 mod tests {
     use super::*;
 
+    fn row_owner() -> RowOwner {
+        RowOwner {
+            server_id: "server-1".to_owned(),
+            user_id: Some("user-1".to_owned()),
+        }
+    }
+
+    fn play_owner() -> DownloadOwner {
+        DownloadOwner::new("server-1", "user-1").expect("valid owner")
+    }
+
     fn view(
         item_id: &str,
         state: DownloadState,
@@ -251,6 +346,8 @@ mod tests {
     ) -> JobView {
         JobView {
             item_id: item_id.to_owned(),
+            server_id: "server-1".to_owned(),
+            user_id: Some("user-1".to_owned()),
             state,
             running,
             durable_offset,
@@ -266,8 +363,9 @@ mod tests {
         let intent = DownloadIntent {
             id: "item-1".to_owned(),
             action: DownloadAction::Pause,
+            owner: row_owner(),
         };
-        let WorkerCommand::DownloadPause { item_id } = command_for_intent(&intent) else {
+        let WorkerCommand::DownloadPause { item_id } = command_for_intent(&intent, 0) else {
             panic!("a pause intent must send DownloadPause");
         };
         assert_eq!(item_id, "item-1");
@@ -278,11 +376,72 @@ mod tests {
         let intent = DownloadIntent {
             id: "item-2".to_owned(),
             action: DownloadAction::Resume,
+            owner: row_owner(),
         };
-        let WorkerCommand::DownloadResume { item_id } = command_for_intent(&intent) else {
+        let WorkerCommand::DownloadResume { item_id } = command_for_intent(&intent, 0) else {
             panic!("a resume intent must send DownloadResume");
         };
         assert_eq!(item_id, "item-2");
+    }
+
+    #[test]
+    fn play_intent_maps_to_the_local_play_command_with_its_owner() {
+        let intent = DownloadIntent {
+            id: "item-3".to_owned(),
+            action: DownloadAction::Play,
+            owner: row_owner(),
+        };
+        let WorkerCommand::DownloadPlay {
+            request_id,
+            item_id,
+            row_owner: sent_owner,
+        } = command_for_intent(&intent, 7)
+        else {
+            panic!("a play intent must send DownloadPlay");
+        };
+        assert_eq!(request_id, 7);
+        assert_eq!(item_id, "item-3");
+        assert_eq!(sent_owner, Some(play_owner()));
+    }
+
+    #[test]
+    fn a_row_without_a_saved_user_carries_no_owner() {
+        let intent = DownloadIntent {
+            id: "item-4".to_owned(),
+            action: DownloadAction::Play,
+            owner: RowOwner {
+                server_id: "server-1".to_owned(),
+                user_id: None,
+            },
+        };
+        let WorkerCommand::DownloadPlay {
+            row_owner: sent_owner,
+            ..
+        } = command_for_intent(&intent, 8)
+        else {
+            panic!("a play intent must send DownloadPlay");
+        };
+        assert_eq!(sent_owner, None, "an unknown user is never guessed");
+    }
+
+    #[test]
+    fn owner_for_refuses_a_missing_server_or_an_unusable_user() {
+        assert_eq!(
+            owner_for(None, "user-1"),
+            Err("This server did not report an ID, so downloads are unavailable.")
+        );
+        assert_eq!(
+            owner_for(Some("server-1"), "bad id"),
+            Err("This account did not give a usable ID for downloads.")
+        );
+        assert_eq!(owner_for(Some("server-1"), "user-1"), Ok(play_owner()));
+    }
+
+    #[test]
+    fn rows_keep_the_saved_owner() {
+        let rows = rows_from_views(&[view("a", DownloadState::Committed, false, 0, None, None)]);
+        assert_eq!(rows[0].server_id, "server-1");
+        assert_eq!(rows[0].user_id.as_deref(), Some("user-1"));
     }
 
     #[test]
@@ -362,5 +521,191 @@ mod tests {
         state.remember_title("known", "A Film");
         assert_eq!(state.title("known"), "A Film");
         assert_eq!(state.title("unknown"), UNTITLED);
+    }
+
+    #[test]
+    fn restored_verifying_view_rebuilds_a_resumable_row() {
+        let rows = rows_from_views(&[view(
+            "verifying",
+            DownloadState::Verifying,
+            false,
+            1024,
+            Some(1024),
+            None,
+        )]);
+        assert_eq!(rows[0].job.snapshot().state, DownloadState::Verifying);
+        assert_eq!(rows[0].job.snapshot().durable_offset, 1024);
+        let controls = crate::ui::downloads::controls(&rows[0].job, rows[0].running);
+        assert!(!controls.pause);
+        assert!(controls.resume, "a restored verifying row can be resumed");
+    }
+
+    const PLAY_TEMP: &str = "0123456789abcdef.part";
+
+    /// Opens a manager over a seeded folder. No session, client or server exists here.
+    fn seeded_manager(
+        label: &str,
+        file_bytes: Option<&[u8]>,
+        record_state: &str,
+        offset: u64,
+        total: u64,
+        verification: Option<&str>,
+    ) -> (std::path::PathBuf, DownloadManager) {
+        let downloads =
+            std::env::temp_dir().join(format!("kattri-fm19-play-{}-{label}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&downloads);
+        std::fs::create_dir_all(downloads.join("tmp")).expect("temp dir");
+        if let Some(bytes) = file_bytes {
+            std::fs::write(downloads.join("tmp").join(PLAY_TEMP), bytes).expect("temp bytes");
+        }
+        let verification = verification
+            .map(|value| format!(r#","verification":"{value}""#))
+            .unwrap_or_default();
+        let list = format!(
+            r#"{{"schemaVersion":1,"jobs":[{{"itemId":"item-1","serverId":"server-1","userId":"user-1","record":{{"version":1,"state":"{record_state}","etag":null,"last_modified":null,"expected_total_length":{total},"durable_offset":{offset},"temp_name":"{PLAY_TEMP}"}}{verification}}}]}}"#
+        );
+        std::fs::write(downloads.join("download-jobs.json"), list).expect("job list");
+        let manager = DownloadManager::open(&downloads).expect("open seeded manager");
+        (downloads, manager)
+    }
+
+    #[test]
+    fn committed_download_resolves_to_a_local_play_without_a_session() {
+        let (downloads, manager) = seeded_manager(
+            "ready",
+            Some(b"offline bytes"),
+            "committed",
+            13,
+            13,
+            Some("verified"),
+        );
+        match play_event(Some(&manager), 11, "item-1", &play_owner()) {
+            WorkerEvent::DownloadPlayReady {
+                request_id,
+                item_id,
+                server_id,
+                user_id,
+                path,
+                verification,
+            } => {
+                assert_eq!(request_id, 11);
+                assert_eq!(item_id, "item-1");
+                assert_eq!(server_id, "server-1");
+                assert_eq!(user_id, "user-1");
+                assert_eq!(std::fs::read(path).expect("bytes"), b"offline bytes");
+                assert_eq!(
+                    verification,
+                    kattri_downloads::verify::Verification::Verified
+                );
+            }
+            _ => panic!("a committed download must resolve to a local play"),
+        }
+        drop(manager);
+        let _ = std::fs::remove_dir_all(downloads);
+    }
+
+    #[test]
+    fn a_stale_identity_is_refused_with_its_exact_reason() {
+        let (downloads, manager) = seeded_manager(
+            "stale-owner",
+            Some(b"offline bytes"),
+            "committed",
+            13,
+            13,
+            Some("verified"),
+        );
+        for (owner, expected) in [
+            (
+                DownloadOwner::new("server-2", "user-1").expect("owner"),
+                "This download belongs to a different server.",
+            ),
+            (
+                DownloadOwner::new("server-1", "user-2").expect("owner"),
+                "This download belongs to a different user.",
+            ),
+        ] {
+            match play_event(Some(&manager), 21, "item-1", &owner) {
+                WorkerEvent::DownloadPlayFailed {
+                    request_id,
+                    item_id,
+                    message,
+                } => {
+                    assert_eq!(request_id, 21);
+                    assert_eq!(item_id, "item-1");
+                    assert_eq!(message, expected);
+                }
+                _ => panic!("a stale identity must be refused"),
+            }
+        }
+        drop(manager);
+        let _ = std::fs::remove_dir_all(downloads);
+    }
+
+    #[test]
+    fn a_play_without_a_proven_owner_is_refused_as_unknown() {
+        match owner_unknown_event(23, "item-1") {
+            WorkerEvent::DownloadPlayFailed {
+                request_id,
+                item_id,
+                message,
+            } => {
+                assert_eq!(request_id, 23);
+                assert_eq!(item_id, "item-1");
+                assert_eq!(
+                    message,
+                    "This download was saved without an owner. Download it again to play it."
+                );
+            }
+            _ => panic!("an unknown owner must be refused"),
+        }
+    }
+
+    #[test]
+    fn incomplete_and_missing_downloads_are_refused_with_text() {
+        let (downloads, manager) = seeded_manager("incomplete", Some(b"ab"), "paused", 2, 4, None);
+        match play_event(Some(&manager), 12, "item-1", &play_owner()) {
+            WorkerEvent::DownloadPlayFailed {
+                request_id,
+                item_id,
+                message,
+            } => {
+                assert_eq!(request_id, 12);
+                assert_eq!(item_id, "item-1");
+                assert_eq!(message, "This download is not complete yet.");
+            }
+            _ => panic!("an incomplete download must be refused"),
+        }
+        drop(manager);
+        let _ = std::fs::remove_dir_all(downloads);
+
+        let (downloads, manager) =
+            seeded_manager("missing", None, "committed", 4, 4, Some("verified"));
+        match play_event(Some(&manager), 13, "item-1", &play_owner()) {
+            WorkerEvent::DownloadPlayFailed { message, .. } => {
+                assert_eq!(
+                    message,
+                    "The downloaded file is missing. Download it again."
+                );
+            }
+            _ => panic!("a missing file must be refused"),
+        }
+        drop(manager);
+        let _ = std::fs::remove_dir_all(downloads);
+    }
+
+    #[test]
+    fn play_without_an_open_downloads_folder_is_refused() {
+        match play_event(None, 14, "item-1", &play_owner()) {
+            WorkerEvent::DownloadPlayFailed {
+                request_id,
+                item_id,
+                message,
+            } => {
+                assert_eq!(request_id, 14);
+                assert_eq!(item_id, "item-1");
+                assert_eq!(message, NOT_OPEN_MESSAGE);
+            }
+            _ => panic!("downloads must be open first"),
+        }
     }
 }

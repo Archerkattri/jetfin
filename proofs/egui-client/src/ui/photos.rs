@@ -45,7 +45,7 @@ pub enum PhotosAction {
 
 /// Render the photo folder and return at most one user intent.
 pub fn draw(ui: &mut Ui, view: &mut PhotosView<'_>) -> Option<PhotosAction> {
-    ui.heading(egui::RichText::new(view.folder_title).size(28.0).strong());
+    ui.heading(egui::RichText::new(view.folder_title).size(26.0).strong());
     ui.add_space(4.0);
 
     if let Some(photo_id) = view.selected_photo_id {
@@ -159,16 +159,18 @@ fn photo_card(ui: &mut Ui, item: &BaseItemDto, texture: Option<&TextureHandle>) 
         THUMBNAIL_SIZE,
     );
     let painter = ui.painter_at(rect);
+    let card_radius = crate::theme::corner_radius(crate::theme::RADIUS_CARD);
+    let thumb_radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
     if response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, 10.0, visuals.widgets.hovered.weak_bg_fill);
+        painter.rect_filled(rect, card_radius, visuals.widgets.hovered.weak_bg_fill);
     }
     if let Some(texture) = texture {
         egui::Image::new(texture)
             .fit_to_exact_size(THUMBNAIL_SIZE)
-            .corner_radius(8.0)
+            .corner_radius(thumb_radius)
             .paint_at(ui, thumb);
     } else {
-        painter.rect_filled(thumb, 8.0, visuals.extreme_bg_color);
+        painter.rect_filled(thumb, thumb_radius, visuals.extreme_bg_color);
         let color = visuals.weak_text_color();
         if folder {
             folder_icon(&painter, thumb.center(), color);
@@ -197,10 +199,11 @@ fn photo_card(ui: &mut Ui, item: &BaseItemDto, texture: Option<&TextureHandle>) 
             .selectable(false),
     );
     if response.has_focus() {
+        let colors = crate::theme::active_palette();
         painter.rect_stroke(
             rect.shrink(1.0),
-            10.0,
-            egui::Stroke::new(2.0, visuals.selection.stroke.color),
+            card_radius,
+            egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
             egui::StrokeKind::Inside,
         );
     }

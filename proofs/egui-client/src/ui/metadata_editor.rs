@@ -5,7 +5,7 @@
 //! The dialog owns no channel: [`MetadataEditor::show`] and [`MetadataEditor::on_reply`]
 //! return the worker requests to send, and the app routes the replies back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jellyfin_api::{
     EditableItem, ErrorClass, ImageType, ItemImage, LOCKABLE_FIELDS, MetadataFields, RemoteImage,
@@ -150,7 +150,16 @@ fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Images shown per display page in the remote-image grid.
 const REMOTE_IMAGES_PER_PAGE: usize = 12;
+/// Images fetched from the server per request. Small enough that paging
+/// keeps memory bounded; reaching image 150 takes a few requests.
+const REMOTE_IMAGE_FETCH_SIZE: usize = 50;
+/// Server pages retained at once; a fetch evicts the page farthest from it,
+/// so a backward fetch keeps the neighbouring page.
+const MAX_REMOTE_PAGES_RETAINED: usize = 4;
+/// Upper bound on retained remote images across those pages.
+const MAX_REMOTE_IMAGES_RETAINED: usize = REMOTE_IMAGE_FETCH_SIZE * MAX_REMOTE_PAGES_RETAINED;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RemoteImageOrder {
@@ -171,12 +180,15 @@ impl RemoteImageOrder {
         }
     }
 
-    fn indices(self, images: &[RemoteImage]) -> Vec<usize> {
+    /// Order over the currently loaded window only: with server paging the
+    /// full result set is deliberately not held, so sorting cannot rank
+    /// pages that have not been fetched yet.
+    fn indices_refs(self, images: &[&RemoteImage]) -> Vec<usize> {
         let mut indices: Vec<_> = (0..images.len()).collect();
         match self {
             Self::Provider => {}
             Self::Resolution => indices.sort_by_key(|&index| {
-                let image = &images[index];
+                let image = images[index];
                 std::cmp::Reverse(
                     u64::from(image.width.unwrap_or(0)) * u64::from(image.height.unwrap_or(0)),
                 )
@@ -187,6 +199,16 @@ impl RemoteImageOrder {
         }
         indices
     }
+}
+
+/// What the Previous button does at the current display page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviousAction {
+    /// Walk one loaded display page back.
+    Walk,
+    /// At the start of the retained window: re-fetch this server page.
+    Fetch(usize),
+    Unavailable,
 }
 
 /// One open administrator dialog.
@@ -206,7 +228,16 @@ pub(crate) struct MetadataEditor {
     images: Vec<ItemImage>,
     remote_type: ImageType,
     all_languages: bool,
-    remote: Option<Vec<RemoteImage>>,
+    /// Fetched server pages by start offset, kept sorted by start.
+    remote_pages: Vec<(usize, Vec<RemoteImage>)>,
+    /// Server-reported total when it sends one.
+    remote_total: Option<usize>,
+    /// Whether a remote search has completed in this visit.
+    remote_searched: bool,
+    /// Page awaiting its reply; a failure is pinned to this offset.
+    remote_pending_start: Option<usize>,
+    /// Page whose fetch failed; loaded pages stay usable behind the retry.
+    remote_error_start: Option<usize>,
     remote_order: RemoteImageOrder,
     remote_page: usize,
     confirm_delete: Option<ItemImage>,
@@ -233,7 +264,11 @@ impl MetadataEditor {
             images: Vec::new(),
             remote_type: ImageType::Primary,
             all_languages: false,
-            remote: None,
+            remote_pages: Vec::new(),
+            remote_total: None,
+            remote_searched: false,
+            remote_pending_start: None,
+            remote_error_start: None,
             remote_order: RemoteImageOrder::default(),
             remote_page: 0,
             confirm_delete: None,
@@ -252,6 +287,11 @@ impl MetadataEditor {
         let reply = match reply {
             Ok(reply) => reply,
             Err(class) => {
+                // A failed remote-image page retries that page only; pages
+                // already loaded stay on screen behind the retry.
+                if let Some(start) = self.remote_pending_start.take() {
+                    self.remote_error_start = Some(start);
+                }
                 self.error = Some(match class {
                     ErrorClass::Forbidden => ids::METADATA_ERROR_FORBIDDEN,
                     _ => ids::METADATA_ERROR_FAILED,
@@ -311,9 +351,12 @@ impl MetadataEditor {
                     close: None,
                 }
             }
-            MetadataReply::RemoteImages(remote) => {
-                self.remote = Some(remote);
-                self.remote_page = 0;
+            MetadataReply::RemoteImagesPage {
+                start_index,
+                total_record_count,
+                images,
+            } => {
+                self.insert_remote_page(start_index, images, total_record_count);
                 EditorOutcome::default()
             }
             MetadataReply::ImagesChanged => {
@@ -325,7 +368,28 @@ impl MetadataEditor {
 
     /// Stores a decoded preview for `key`.
     pub(crate) fn thumbnail_loaded(&mut self, key: String, texture: egui::TextureHandle) {
-        self.thumbnails.insert(key, Some(texture));
+        if let Some(preview) = self.thumbnails.get_mut(&key) {
+            *preview = Some(texture);
+        }
+    }
+
+    fn prune_remote_thumbnails(&mut self) {
+        let retained: HashSet<&str> = self
+            .remote_pages
+            .iter()
+            .flat_map(|(_, images)| images)
+            .map(|image| image.thumbnail_url.as_deref().unwrap_or(&image.url))
+            .chain(
+                self.results
+                    .iter()
+                    .flatten()
+                    .filter_map(|result| result.image_url.as_deref()),
+            )
+            .collect();
+        self.thumbnails.retain(|key, _| {
+            key.strip_prefix("remote:")
+                .is_none_or(|url| retained.contains(url))
+        });
     }
 
     fn thumbnail_request(&mut self, source: ThumbnailSource) -> Option<EditorRequest> {
@@ -335,6 +399,178 @@ impl MetadataEditor {
         }
         self.thumbnails.insert(key.clone(), None);
         Some(EditorRequest::Thumbnail { key, source })
+    }
+
+    /// Drops every fetched remote page (filter change or fresh search).
+    fn clear_remote_pages(&mut self) {
+        self.remote_pages.clear();
+        self.prune_remote_thumbnails();
+        self.remote_total = None;
+        self.remote_searched = false;
+        self.remote_pending_start = None;
+        self.remote_error_start = None;
+        self.remote_page = 0;
+    }
+
+    /// All retained remote images, oldest page first.
+    fn remote_loaded_refs(&self) -> Vec<&RemoteImage> {
+        let mut pages: Vec<&(usize, Vec<RemoteImage>)> = self.remote_pages.iter().collect();
+        pages.sort_by_key(|(start, _)| *start);
+        pages
+            .into_iter()
+            .flat_map(|(_, images)| images.iter())
+            .collect()
+    }
+
+    /// Start offset of the server page just before the retained window, when
+    /// one exists. Pages are fetched in order from 0, so the predecessor of
+    /// the earliest retained page starts one fetch size earlier (or at 0).
+    fn remote_prev_start(&self) -> Option<usize> {
+        let earliest = self.remote_pages.iter().map(|(start, _)| *start).min()?;
+        if earliest == 0 {
+            return None;
+        }
+        let previous = earliest.saturating_sub(REMOTE_IMAGE_FETCH_SIZE);
+        // A non-contiguous window (after a middle eviction) may already hold
+        // that page; do not request it twice.
+        (!self
+            .remote_pages
+            .iter()
+            .any(|(start, _)| *start == previous))
+        .then_some(previous)
+    }
+
+    /// What Previous does: walk retained display pages first, then re-fetch
+    /// the page before the window so evicted artwork stays reachable.
+    fn previous_action(&self) -> PreviousAction {
+        if self.remote_page > 0 {
+            return PreviousAction::Walk;
+        }
+        match self.remote_prev_start() {
+            Some(start) => PreviousAction::Fetch(start),
+            None => PreviousAction::Unavailable,
+        }
+    }
+
+    fn remote_loaded_count(&self) -> usize {
+        self.remote_pages
+            .iter()
+            .map(|(_, images)| images.len())
+            .sum()
+    }
+
+    /// The offset of the next unfetched page, when more remain. With no
+    /// server total, a full last page is taken as "more may follow"; the
+    /// following empty page then ends paging.
+    fn remote_next_start(&self) -> Option<usize> {
+        if self.remote_pages.is_empty() {
+            return if self.remote_searched { None } else { Some(0) };
+        }
+        let (start, images) = self.remote_pages.iter().max_by_key(|(start, _)| *start)?;
+        if images.is_empty() {
+            return None;
+        }
+        let end = start.saturating_add(images.len());
+        match self.remote_total {
+            Some(total) => (end < total).then_some(end),
+            None => (images.len() >= REMOTE_IMAGE_FETCH_SIZE).then_some(end),
+        }
+    }
+
+    /// Asks the worker for the remote page at `start_index`.
+    fn remote_images_request(&mut self, start_index: usize) -> EditorOutcome {
+        self.busy = true;
+        self.error = None;
+        self.remote_pending_start = Some(start_index);
+        EditorOutcome::request(MetadataOp::RemoteImages {
+            image_type: self.remote_type,
+            all_languages: self.all_languages,
+            start_index,
+            limit: REMOTE_IMAGE_FETCH_SIZE,
+        })
+    }
+
+    /// Re-requests the one page that failed, if any.
+    fn retry_remote_page(&mut self) -> Option<EditorOutcome> {
+        self.remote_error_start
+            .map(|start| self.remote_images_request(start))
+    }
+
+    /// Stores one fetched page and shows it. Retained pages stay bounded; the
+    /// page farthest from the fetched one is evicted, so fetching backward
+    /// never evicts the page next to the window and leaves a hole.
+    fn insert_remote_page(
+        &mut self,
+        start_index: usize,
+        mut images: Vec<RemoteImage>,
+        total_record_count: Option<usize>,
+    ) {
+        self.remote_searched = true;
+        self.remote_pending_start = None;
+        if self.remote_error_start == Some(start_index) {
+            self.remote_error_start = None;
+        }
+        if images.is_empty() {
+            self.remote_total = Some(total_record_count.unwrap_or(start_index).min(start_index));
+            return;
+        }
+        if let Some(total) = total_record_count {
+            self.remote_total = Some(total);
+        }
+        images.truncate(REMOTE_IMAGE_FETCH_SIZE);
+        let inserted_len = images.len();
+        let backward = self
+            .remote_pages
+            .iter()
+            .map(|(start, _)| *start)
+            .min()
+            .is_some_and(|earliest| start_index < earliest);
+        if let Some(existing) = self
+            .remote_pages
+            .iter_mut()
+            .find(|(start, _)| *start == start_index)
+        {
+            existing.1 = images;
+        } else {
+            self.remote_pages.push((start_index, images));
+        }
+        self.remote_pages.sort_by_key(|(start, _)| *start);
+        while self.remote_pages.len() > MAX_REMOTE_PAGES_RETAINED
+            || self.remote_loaded_count() > MAX_REMOTE_IMAGES_RETAINED
+        {
+            let Some(victim) = self
+                .remote_pages
+                .iter()
+                .map(|(start, _)| *start)
+                .max_by_key(|start| start.abs_diff(start_index))
+            else {
+                break;
+            };
+            if victim == start_index {
+                break;
+            }
+            self.remote_pages.retain(|(start, _)| *start != victim);
+        }
+        self.prune_remote_thumbnails();
+        let position: usize = self
+            .remote_pages
+            .iter()
+            .filter(|(start, _)| *start < start_index)
+            .map(|(_, images)| images.len())
+            .sum();
+        // Backward paging continues at the end of the page just loaded;
+        // forward paging shows the first image of the new page.
+        let anchor = if backward {
+            position + inserted_len.saturating_sub(1)
+        } else {
+            position
+        };
+        self.remote_page = anchor / REMOTE_IMAGES_PER_PAGE;
+        let count = self.remote_loaded_count();
+        if count > 0 {
+            let last_page = count.div_ceil(REMOTE_IMAGES_PER_PAGE) - 1;
+            self.remote_page = self.remote_page.min(last_page);
+        }
     }
 
     /// Draws the dialog for one frame.
@@ -639,26 +875,39 @@ impl MetadataEditor {
                     .add_enabled(!self.busy, egui::Button::new(ui_text(ids::METADATA_SEARCH)))
                     .clicked()
                 {
-                    self.busy = true;
-                    self.error = None;
+                    self.clear_remote_pages();
                     outcome
                         .requests
-                        .push(EditorRequest::Op(MetadataOp::RemoteImages {
-                            image_type: self.remote_type,
-                            all_languages: self.all_languages,
-                        }));
+                        .extend(self.remote_images_request(0).requests);
                 }
             })
         });
         if filters != (self.remote_type, self.all_languages) {
-            self.remote = None;
+            self.clear_remote_pages();
         }
-        let Some(remote) = self.remote.as_ref() else {
+        if self.remote_loaded_count() == 0 {
+            if self.remote_searched {
+                ui.label(ui_text(ids::METADATA_REMOTE_EMPTY));
+            }
+            if let Some(start) = self.remote_error_start {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new(ui_text(ids::METADATA_RETRY)))
+                        .clicked()
+                    {
+                        outcome
+                            .requests
+                            .extend(self.remote_images_request(start).requests);
+                    }
+                });
+            }
             return;
-        };
-        if remote.is_empty() {
-            ui.label(ui_text(ids::METADATA_REMOTE_EMPTY));
-            return;
+        }
+        let next_start = self.remote_next_start();
+        let loaded_count = self.remote_loaded_count();
+        let last_display_page = loaded_count.div_ceil(REMOTE_IMAGES_PER_PAGE) - 1;
+        if self.remote_page > last_display_page {
+            self.remote_page = last_display_page;
         }
         let previous_order = self.remote_order;
         egui::ComboBox::from_id_salt("kattri-remote-image-order")
@@ -671,40 +920,67 @@ impl MetadataEditor {
         if previous_order != self.remote_order {
             self.remote_page = 0;
         }
-        let page_count = remote.len().div_ceil(REMOTE_IMAGES_PER_PAGE);
-        if page_count > 1 {
+        let page_count = loaded_count.div_ceil(REMOTE_IMAGES_PER_PAGE);
+        let mut load_more_start = None;
+        let mut load_prev_start = None;
+        let mut retry_requested = false;
+        let previous_action = self.previous_action();
+        if page_count > 1 || next_start.is_some() || previous_action != PreviousAction::Unavailable
+        {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
-                        self.remote_page > 0,
+                        previous_action != PreviousAction::Unavailable && !self.busy,
                         egui::Button::new(ui_text(ids::METADATA_PREVIOUS)),
                     )
                     .clicked()
                 {
-                    self.remote_page -= 1;
+                    match previous_action {
+                        PreviousAction::Walk => self.remote_page -= 1,
+                        PreviousAction::Fetch(start) => load_prev_start = Some(start),
+                        PreviousAction::Unavailable => {}
+                    }
                 }
                 ui.label(format!("{} / {page_count}", self.remote_page + 1));
+                // Next walks loaded display pages first; at the end of the
+                // loaded window it fetches the next server page instead.
+                let can_go_next = self.remote_page + 1 < page_count || next_start.is_some();
                 if ui
                     .add_enabled(
-                        self.remote_page + 1 < page_count,
+                        can_go_next && !self.busy,
                         egui::Button::new(ui_text(ids::METADATA_NEXT)),
                     )
                     .clicked()
                 {
-                    self.remote_page += 1;
+                    if self.remote_page + 1 < page_count {
+                        self.remote_page += 1;
+                    } else {
+                        load_more_start = next_start;
+                    }
                 }
             });
         }
-        let mut chosen = None;
+        if self.remote_error_start.is_some() {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(ui_text(ids::METADATA_RETRY)))
+                    .clicked()
+                {
+                    retry_requested = true;
+                }
+            });
+        }
+        let loaded = self.remote_loaded_refs();
+        let mut chosen: Option<RemoteImage> = None;
         let mut previews = Vec::new();
-        let indices = self.remote_order.indices(remote);
+        let indices = self.remote_order.indices_refs(&loaded);
         ui.horizontal_wrapped(|ui| {
             for index in indices
                 .into_iter()
                 .skip(self.remote_page * REMOTE_IMAGES_PER_PAGE)
                 .take(REMOTE_IMAGES_PER_PAGE)
             {
-                let image = &remote[index];
+                let image = loaded[index];
                 let url = image.thumbnail_url.clone().unwrap_or(image.url.clone());
                 let source = ThumbnailSource::Remote(url);
                 let key = thumbnail_key(&source);
@@ -730,18 +1006,29 @@ impl MetadataEditor {
                         )
                         .clicked()
                     {
-                        chosen = Some(index);
+                        chosen = Some(image.clone());
                     }
                 });
             }
         });
-        if let Some(image) = chosen.and_then(|index| remote.get(index)) {
+        if let Some(start) = load_prev_start {
+            outcome
+                .requests
+                .extend(self.remote_images_request(start).requests);
+        } else if let Some(start) = load_more_start {
+            outcome
+                .requests
+                .extend(self.remote_images_request(start).requests);
+        } else if retry_requested && let Some(retry) = self.retry_remote_page() {
+            outcome.requests.extend(retry.requests);
+        }
+        if let Some(image) = chosen {
             self.busy = true;
             outcome
                 .requests
                 .push(EditorRequest::Op(MetadataOp::Download {
                     image_type: self.remote_type,
-                    url: image.url.clone(),
+                    url: image.url,
                 }));
         }
         outcome.requests.extend(
@@ -874,9 +1161,10 @@ mod tests {
             {"Url":"third", "Width":250, "Height":100, "VoteCount":2}
         ]))
         .expect("remote images");
-        assert_eq!(RemoteImageOrder::Provider.indices(&images), [0, 1, 2]);
-        assert_eq!(RemoteImageOrder::Resolution.indices(&images), [1, 2, 0]);
-        assert_eq!(RemoteImageOrder::Votes.indices(&images), [0, 1, 2]);
+        let refs: Vec<&RemoteImage> = images.iter().collect();
+        assert_eq!(RemoteImageOrder::Provider.indices_refs(&refs), [0, 1, 2]);
+        assert_eq!(RemoteImageOrder::Resolution.indices_refs(&refs), [1, 2, 0]);
+        assert_eq!(RemoteImageOrder::Votes.indices_refs(&refs), [0, 1, 2]);
     }
 
     fn loaded_editor(mode: EditorMode) -> MetadataEditor {
@@ -956,6 +1244,236 @@ mod tests {
         editor.on_reply(Err(ErrorClass::Forbidden));
         assert_eq!(editor.error, Some(ids::METADATA_ERROR_FORBIDDEN));
         assert!(!editor.busy);
+    }
+
+    fn remote_images_range(range: std::ops::Range<usize>) -> Vec<RemoteImage> {
+        range
+            .map(|index| RemoteImage {
+                provider_name: None,
+                url: format!("https://example.com/{index}.jpg"),
+                thumbnail_url: None,
+                width: None,
+                height: None,
+                community_rating: None,
+                vote_count: None,
+                language: None,
+            })
+            .collect()
+    }
+
+    fn fetch_remote_page(
+        editor: &mut MetadataEditor,
+        start_index: usize,
+        total: usize,
+        range: std::ops::Range<usize>,
+    ) {
+        let outcome = editor.remote_images_request(start_index);
+        assert!(
+            matches!(
+                outcome.requests.as_slice(),
+                [EditorRequest::Op(MetadataOp::RemoteImages {
+                    start_index: requested,
+                    limit: REMOTE_IMAGE_FETCH_SIZE,
+                    ..
+                })] if *requested == start_index
+            ),
+            "expected a request for the page at {start_index}"
+        );
+        assert_eq!(editor.remote_pending_start, Some(start_index));
+        editor.on_reply(Ok(MetadataReply::RemoteImagesPage {
+            start_index,
+            total_record_count: Some(total),
+            images: remote_images_range(range),
+        }));
+        assert_eq!(editor.remote_pending_start, None);
+        assert!(!editor.busy);
+    }
+
+    fn loaded_urls(editor: &MetadataEditor) -> Vec<String> {
+        editor
+            .remote_loaded_refs()
+            .into_iter()
+            .map(|image| image.url.clone())
+            .collect()
+    }
+
+    #[test]
+    fn remote_paging_reaches_image_150_retries_one_failed_page_and_stays_bounded() {
+        let (mut editor, _) = MetadataEditor::open("m1".into(), "Film".into(), EditorMode::Images);
+        assert_eq!(editor.remote_next_start(), Some(0));
+        assert!(!editor.remote_searched);
+
+        fetch_remote_page(&mut editor, 0, 250, 0..50);
+        assert_eq!(editor.remote_loaded_count(), 50);
+        assert_eq!(editor.remote_next_start(), Some(50));
+        assert_eq!(editor.remote_page, 0);
+
+        // The page at 50 fails: page 0 stays loaded and only 50 retries.
+        let _ = editor.remote_images_request(50);
+        editor.on_reply(Err(ErrorClass::ServerUnavailable));
+        assert!(!editor.busy);
+        assert_eq!(editor.error, Some(ids::METADATA_ERROR_FAILED));
+        assert_eq!(editor.remote_error_start, Some(50));
+        assert_eq!(editor.remote_loaded_count(), 50, "loaded page survives");
+        assert_eq!(loaded_urls(&editor)[0], "https://example.com/0.jpg");
+        let retry = editor.retry_remote_page().expect("retry outcome");
+        assert!(matches!(
+            retry.requests.as_slice(),
+            [EditorRequest::Op(MetadataOp::RemoteImages {
+                start_index: 50,
+                ..
+            })]
+        ));
+
+        editor.on_reply(Ok(MetadataReply::RemoteImagesPage {
+            start_index: 50,
+            total_record_count: Some(250),
+            images: remote_images_range(50..100),
+        }));
+        assert_eq!(editor.remote_error_start, None);
+        assert_eq!(editor.remote_loaded_count(), 100);
+        assert_eq!(editor.remote_page, 4, "first newly loaded image is shown");
+
+        fetch_remote_page(&mut editor, 100, 250, 100..150);
+        fetch_remote_page(&mut editor, 150, 250, 150..200);
+        let urls = loaded_urls(&editor);
+        assert_eq!(urls.len(), 200);
+        assert!(
+            urls.iter().any(|url| url == "https://example.com/150.jpg"),
+            "image 150 is reachable"
+        );
+        assert_eq!(editor.remote_pages.len(), MAX_REMOTE_PAGES_RETAINED);
+
+        // A fifth page evicts the oldest fetched page instead of growing.
+        assert_eq!(editor.remote_next_start(), Some(200));
+        editor
+            .thumbnails
+            .insert("remote:https://example.com/0.jpg".into(), None);
+        editor
+            .thumbnails
+            .insert("remote:https://example.com/150.jpg".into(), None);
+        editor.thumbnails.insert("item:existing".into(), None);
+        fetch_remote_page(&mut editor, 200, 250, 200..250);
+        assert!(
+            !editor
+                .thumbnails
+                .contains_key("remote:https://example.com/0.jpg")
+        );
+        assert!(
+            editor
+                .thumbnails
+                .contains_key("remote:https://example.com/150.jpg")
+        );
+        assert!(editor.thumbnails.contains_key("item:existing"));
+        assert_eq!(editor.remote_pages.len(), MAX_REMOTE_PAGES_RETAINED);
+        assert_eq!(
+            editor.remote_loaded_count(),
+            MAX_REMOTE_IMAGES_RETAINED,
+            "retained images stay bounded"
+        );
+        let urls = loaded_urls(&editor);
+        assert_eq!(urls[0], "https://example.com/50.jpg", "page 0 evicted");
+        assert!(urls.iter().any(|url| url == "https://example.com/150.jpg"));
+        let visible_page = editor.remote_page;
+        editor.insert_remote_page(250, Vec::new(), None);
+        assert_eq!(loaded_urls(&editor), urls);
+        assert_eq!(editor.remote_page, visible_page);
+        assert_eq!(
+            editor.remote_next_start(),
+            None,
+            "250-image set is exhausted"
+        );
+    }
+
+    #[test]
+    fn remote_back_navigation_refetches_evicted_pages_and_keeps_the_window_ordered() {
+        let (mut editor, _) = MetadataEditor::open("m1".into(), "Film".into(), EditorMode::Images);
+        fetch_remote_page(&mut editor, 0, 250, 0..50);
+        fetch_remote_page(&mut editor, 50, 250, 50..100);
+        fetch_remote_page(&mut editor, 100, 250, 100..150);
+        fetch_remote_page(&mut editor, 150, 250, 150..200);
+        fetch_remote_page(&mut editor, 200, 250, 200..250);
+        editor.remote_page = 0;
+        let starts = |editor: &MetadataEditor| {
+            editor
+                .remote_pages
+                .iter()
+                .map(|(start, _)| *start)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(starts(&editor), [50, 100, 150, 200], "page 0 evicted");
+        assert_eq!(
+            editor.previous_action(),
+            PreviousAction::Fetch(0),
+            "Previous re-fetches the evicted page before the window"
+        );
+
+        // Textures follow retained pages: one belongs to the page that the
+        // backward fetch evicts, one to a page it keeps.
+        editor
+            .thumbnails
+            .insert("remote:https://example.com/200.jpg".into(), None);
+        editor
+            .thumbnails
+            .insert("remote:https://example.com/50.jpg".into(), None);
+        let outcome = editor.remote_images_request(0);
+        assert!(matches!(
+            outcome.requests.as_slice(),
+            [EditorRequest::Op(MetadataOp::RemoteImages {
+                start_index: 0,
+                ..
+            })]
+        ));
+        editor.on_reply(Ok(MetadataReply::RemoteImagesPage {
+            start_index: 0,
+            total_record_count: Some(250),
+            images: remote_images_range(0..50),
+        }));
+        assert_eq!(
+            starts(&editor),
+            [0, 50, 100, 150],
+            "backward fetch evicts the far page, not its neighbour"
+        );
+        assert_eq!(editor.remote_loaded_count(), MAX_REMOTE_IMAGES_RETAINED);
+        assert_eq!(
+            editor.remote_page,
+            (REMOTE_IMAGE_FETCH_SIZE - 1) / REMOTE_IMAGES_PER_PAGE,
+            "back lands at the end of the page it loaded"
+        );
+        let urls = loaded_urls(&editor);
+        assert_eq!(
+            urls.first().map(String::as_str),
+            Some("https://example.com/0.jpg")
+        );
+        assert_eq!(
+            urls.last().map(String::as_str),
+            Some("https://example.com/199.jpg"),
+            "retained window stays contiguous"
+        );
+        assert!(
+            editor
+                .thumbnails
+                .contains_key("remote:https://example.com/50.jpg")
+        );
+        assert!(
+            !editor
+                .thumbnails
+                .contains_key("remote:https://example.com/200.jpg")
+        );
+
+        editor.remote_page = 0;
+        assert_eq!(editor.previous_action(), PreviousAction::Unavailable);
+    }
+
+    #[test]
+    fn remote_paging_keeps_small_results_on_one_page() {
+        let (mut editor, _) = MetadataEditor::open("m1".into(), "Film".into(), EditorMode::Images);
+        fetch_remote_page(&mut editor, 0, 3, 0..3);
+        assert!(editor.remote_searched);
+        assert_eq!(editor.remote_loaded_count(), 3);
+        assert_eq!(editor.remote_page, 0);
+        assert_eq!(editor.remote_next_start(), None);
+        assert_eq!(loaded_urls(&editor).len(), 3);
     }
 
     #[test]

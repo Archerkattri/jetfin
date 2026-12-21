@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
-use directories::ProjectDirs;
+use kattri_platform::app_dirs::AppDirs;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::Registry;
@@ -55,7 +55,7 @@ pub const DEFAULT_MAX_FILES: usize = 5;
 /// Folder holding the log files, or `None` when the platform has no per-user data folder.
 /// The About page shows this path.
 pub fn log_directory() -> Option<PathBuf> {
-    ProjectDirs::from("org", "Jellyfin", "Kattri").map(|dirs| dirs.data_local_dir().join("logs"))
+    AppDirs::get().map(|dirs| dirs.data_local_dir().join("logs"))
 }
 
 /// Folder for local crash summaries: a subfolder of [`log_directory`], so one folder holds

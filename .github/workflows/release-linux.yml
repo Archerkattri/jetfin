@@ -114,7 +114,7 @@ jobs:
           # asset pattern that AppImageUpdate reads. See the comment in build-appimage.sh.
           UPDATE_INFO=""
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            UPDATE_INFO="gh-releases-zsync|Archerkattri|jellyfin-kattri|latest|kattri-*-linux-x64.AppImage.zsync"
+            UPDATE_INFO="gh-releases-zsync|Archerkattri|jetfin|latest|kattri-*-linux-x64.AppImage.zsync"
           fi
           UPDATE_INFO="$UPDATE_INFO" \
             packaging/linux/appimage/build-appimage.sh "$VERSION" \

@@ -10,6 +10,9 @@ mod custom_backdrop;
 pub(crate) mod device_identity;
 pub(crate) mod downloads;
 pub(crate) mod downloads_batch;
+/// FM-01 linked-server read scope and merge state.
+pub(crate) mod linked;
+pub(crate) mod played_offline;
 pub(crate) mod release_check;
 mod saved_sign_in;
 mod scheduler;
@@ -34,18 +37,21 @@ use jellyfin_api::{
 };
 use jellyfin_playback_relay::{RelayHandle, RelayPlaybackUrl};
 use kattri_client_core::epoch::Epoch;
+use kattri_client_core::linked_scope::{ScopeTag, ServerKey};
 use kattri_client_core::playback_plan::{PlaybackMethod as PlanMethod, StreamBitrateCap};
 use kattri_client_core::playback_reporting::{PlaybackReportAction, PlaybackReportMetadata};
+use kattri_client_core::played_offline::{OutboxScope, PlayedEdit};
 use kattri_client_core::queue::MAX_QUEUE_LEN;
 use kattri_client_core::quick_connect_poll::PollOutcome;
 use kattri_client_core::remote::LocalAction;
-use kattri_downloads::manager::DownloadManager;
+use kattri_downloads::manager::{DownloadManager, DownloadOwner};
+use kattri_downloads::verify::Verification;
 use release_check::{
     ReleaseCheckError, ReleaseCheckResult, ReleaseInstallError, ReleaseInstallOutcome,
 };
 pub(crate) use saved_sign_in::SavedSignInRequest;
 use saved_sign_in::{SavedEntry, SavedSignInStore};
-use update::{ApplyJob, UpdateOutcome};
+use update::{ApplyJob, StartupUpdate, UpdateOutcome};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Items requested per home-screen row. Bounded so one row cannot grow the UI without limit.
@@ -202,6 +208,9 @@ pub struct PlaybackStartOptions {
     pub start_time_ticks: Option<i64>,
     /// Burn the selected subtitle into a server transcode (`subtitles.burn_in`).
     pub burn_in_subtitles: bool,
+    /// Explicit burn-in subtitle stream choice. `None` keeps the server default;
+    /// `Some(None)` means the viewer/series memory turned subtitles off.
+    pub subtitle_stream_index_override: Option<Option<i32>>,
 }
 
 /// Data needed to replace the subtitle in an active server transcode.
@@ -334,6 +343,12 @@ impl PreparedPlayback {
         self.url.as_str()
     }
 
+    /// Server-scoped report context for a player that runs outside libmpv.
+    /// The relay capability URL is not part of it.
+    pub fn report_metadata(&self) -> &PlaybackReportMetadata {
+        &self.report_metadata
+    }
+
     /// Only standalone video playback can be handed to a desktop process.
     pub fn external_resume_position(&self) -> Option<Option<i64>> {
         (self.relay.is_some()
@@ -420,6 +435,10 @@ pub(crate) enum MetadataOp {
     RemoteImages {
         image_type: jellyfin_api::ImageType,
         all_languages: bool,
+        /// Zero-based offset of the requested page on the server.
+        start_index: usize,
+        /// Page size; the API crate clamps it to its per-page cap.
+        limit: usize,
     },
     Download {
         image_type: jellyfin_api::ImageType,
@@ -439,7 +458,14 @@ pub(crate) enum MetadataReply {
     SearchResults(Vec<jellyfin_api::RemoteSearchResult>),
     Applied,
     Images(Vec<jellyfin_api::ItemImage>),
-    RemoteImages(Vec<jellyfin_api::RemoteImage>),
+    /// One bounded page of remote images plus the server's echoed offset
+    /// and total when it sends them, so the dialog can request the next
+    /// page without holding the whole result set.
+    RemoteImagesPage {
+        start_index: usize,
+        total_record_count: Option<usize>,
+        images: Vec<jellyfin_api::RemoteImage>,
+    },
     /// An image was downloaded or deleted; the list needs a reload.
     ImagesChanged,
 }
@@ -471,13 +497,52 @@ const MAX_SHUFFLE_EPISODES: u32 = 200;
 /// How many playlists the card menu lists under Add to playlist.
 const MAX_MENU_PLAYLISTS: u32 = 100;
 
+/// One command sent to another Jellyfin session (FM-13). The UI builds it; the worker
+/// sends it and never turns it into local playback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteControlAction {
+    PlayItem {
+        item_id: String,
+        start_position_ticks: Option<jellyfin_api::JellyfinTicks>,
+    },
+    Pause,
+    Resume,
+    Seek {
+        position: jellyfin_api::JellyfinTicks,
+    },
+}
+
+/// The action family, for the UI's in-flight bookkeeping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteControlKind {
+    PlayItem,
+    Pause,
+    Resume,
+    Seek,
+}
+
+impl RemoteControlAction {
+    pub(crate) fn kind(&self) -> RemoteControlKind {
+        match self {
+            Self::PlayItem { .. } => RemoteControlKind::PlayItem,
+            Self::Pause => RemoteControlKind::Pause,
+            Self::Resume => RemoteControlKind::Resume,
+            Self::Seek { .. } => RemoteControlKind::Seek,
+        }
+    }
+}
+
 pub enum WorkerEvent {
     SessionScoped {
         epoch: Epoch,
         event: Box<WorkerEvent>,
     },
     UpdateFinished {
+        request_id: u64,
         outcome: UpdateOutcome,
+    },
+    UpdateReconciled {
+        result: StartupUpdate,
     },
     ReleaseCheckFinished {
         request_id: u64,
@@ -541,6 +606,31 @@ pub enum WorkerEvent {
         unsupported_filter: Option<ItemFilter>,
         error_class: ErrorClass,
         retry_after: Option<std::time::Duration>,
+    },
+    /// One linked server's page of a linked read (FM-01). `tag` is the scope
+    /// the page was requested under; `origin` is the server identity that
+    /// actually answered, so a crossed reply is refused before the merge.
+    LinkedPage {
+        request_id: u64,
+        epoch: Epoch,
+        tag: ScopeTag,
+        origin: ServerKey,
+        #[allow(dead_code)] // FM-01: carried for upcoming origin-bound UI badge slice.
+        server: ServerIdentity,
+        page: ItemsResponse,
+    },
+    /// One linked server could not answer. Only that server's badge changes.
+    LinkedPageFailed {
+        request_id: u64,
+        epoch: Epoch,
+        tag: ScopeTag,
+        error: linked::LinkedSearchError,
+    },
+    /// Every target of a linked read has answered or failed.
+    LinkedReadFinished {
+        #[allow(dead_code)] // FM-01: carried for upcoming request_id completion matching.
+        request_id: u64,
+        epoch: Epoch,
     },
     ItemDetailsLoaded {
         request_id: u64,
@@ -1010,6 +1100,12 @@ pub enum WorkerEvent {
         item_id: String,
         playback: Box<PreparedPlayback>,
     },
+    /// External text subtitle files fetched asynchronously after playback preparation.
+    PlaybackExternalSubtitlesLoaded {
+        playback_generation: u64,
+        item_id: String,
+        subtitles: Vec<DownloadedSubtitle>,
+    },
     /// A newly negotiated transcode relay for the active item's burned-in subtitle.
     PlaybackSubtitleReplacementPrepared {
         request_id: u64,
@@ -1061,6 +1157,18 @@ pub enum WorkerEvent {
     /// The session socket connected. Remote control needs capabilities advertised for the session
     /// record carrying that socket, so the app asks for a fresh advertisement on this event.
     SessionSocketConnected,
+    /// The controllable-session list finished (FM-13). It carries display data only.
+    RemoteSessionsLoaded {
+        request_id: u64,
+        result: Result<Vec<jellyfin_api::RemoteSession>, jellyfin_api::ErrorClass>,
+    },
+    /// One remote-control command finished for `target_session_id` (FM-13). This is never a
+    /// local playback event: the worker sends no player intent for it.
+    RemoteControlFinished {
+        request_id: u64,
+        target_session_id: String,
+        result: Result<(), jellyfin_api::ErrorClass>,
+    },
     /// A SyncPlay playback command from the joined group, read from the session socket. The app
     /// maps it with its group clock and echo guard (M4-11).
     SyncPlayCommandReceived {
@@ -1196,8 +1304,58 @@ pub enum WorkerEvent {
     DownloadsUpdated {
         rows: Vec<downloads::DownloadRow>,
     },
+    /// A committed download is cleared for local playback on this profile.
+    ///
+    /// No server session, credential or reporting metadata is involved: the path is the
+    /// managed artifact inside the active profile's downloads folder. The owner is the saved
+    /// server and user of the played row, and `request_id` is echoed from the Play press.
+    DownloadPlayReady {
+        request_id: u64,
+        item_id: String,
+        server_id: String,
+        user_id: String,
+        path: PathBuf,
+        verification: Verification,
+    },
+    /// Offline playback was refused before the player was touched.
+    DownloadPlayFailed {
+        request_id: u64,
+        item_id: String,
+        message: String,
+    },
     /// A download command could not be carried out. The message is safe to show.
     DownloadFailed {
+        message: String,
+    },
+    /// An offline watched/position edit was written durably before any network attempt.
+    #[allow(dead_code)] // The offline playback UI lane consumes these events.
+    PlayedOfflineRecorded {
+        request_id: u64,
+        item_id: String,
+        played: bool,
+        pending: usize,
+        /// A corrupt outbox preserved aside when this command opened it.
+        moved_aside: Option<String>,
+    },
+    /// A reconnect pass reconciled the active profile's outbox.
+    #[allow(dead_code)] // The offline playback UI lane consumes these events.
+    PlayedOfflineReconciled {
+        request_id: u64,
+        applied: Vec<kattri_client_core::played_offline::CommittedEdit>,
+        reads: usize,
+        mutations: usize,
+        remaining: usize,
+        /// Entries pending in other profiles or servers.
+        other_pending: usize,
+        blocked: usize,
+        /// A corrupt outbox preserved aside when this pass opened it.
+        moved_aside: Option<String>,
+    },
+    /// A record or reconcile command failed. A recorded edit stays on disk for retry.
+    #[allow(dead_code)] // The offline playback UI lane consumes these events.
+    PlayedOfflineFailed {
+        request_id: u64,
+        item_id: Option<String>,
         message: String,
     },
 }
@@ -1211,6 +1369,9 @@ impl WorkerEvent {
         match self {
             Self::ItemsLoaded { epoch, .. }
             | Self::ItemsFailed { epoch, .. }
+            | Self::LinkedPage { epoch, .. }
+            | Self::LinkedPageFailed { epoch, .. }
+            | Self::LinkedReadFinished { epoch, .. }
             | Self::ItemDetailsLoaded { epoch, .. }
             | Self::ItemDetailsFailed { epoch, .. }
             | Self::PlaybackInfoLoaded { epoch, .. }
@@ -1251,6 +1412,7 @@ impl WorkerEvent {
             | Self::LiveTvChannelsLoaded { epoch, .. }
             | Self::LiveTvChannelsFailed { epoch, .. }
             | Self::LiveTvSearchResultsLoaded { epoch, .. }
+            | Self::LiveTvSearchResultsFailed { epoch, .. }
             | Self::MetadataManagerLoaded { epoch, .. }
             | Self::AccountPreferencesLoaded { epoch, .. }
             | Self::QuickConnectAuthorized { epoch, .. }
@@ -1459,6 +1621,21 @@ pub(crate) enum WorkerCommand {
         epoch: Epoch,
         query: ItemQuery,
     },
+    /// A read fanned out over linked servers (FM-01). Each target carries its
+    /// own scope tag, saved sign-in scope and optional library id. The worker
+    /// resumes each saved session for this command only, so no second server
+    /// can disturb the active session.
+    LinkedRead {
+        request_id: u64,
+        /// The app's active session generation; echoed on every event. The
+        /// per-server scope is inside each target's tag.
+        epoch: Epoch,
+        term: String,
+        start_index: u32,
+        limit: u32,
+        include_item_types: Vec<String>,
+        targets: Vec<linked::LinkedServerTarget>,
+    },
     /// The server's suggestions for the user's movies library (`GET /Items/Suggestions`).
     ListLibrarySuggestions {
         request_id: u64,
@@ -1483,6 +1660,23 @@ pub(crate) enum WorkerCommand {
         request_id: u64,
         item_id: String,
         played: bool,
+    },
+    /// Persist an offline watched/position edit for the active profile.
+    PlayedOfflineRecord {
+        request_id: u64,
+        outbox_path: PathBuf,
+        /// The scope captured when the edit was made, not re-derived later.
+        scope: OutboxScope,
+        item_id: String,
+        played: bool,
+        position_ticks: Option<i64>,
+    },
+    /// Reconcile the active profile's durable outbox with the server.
+    PlayedOfflineReconcile {
+        request_id: u64,
+        outbox_path: PathBuf,
+        /// The scope captured when the pass was requested.
+        scope: OutboxScope,
     },
     SetFavorite {
         request_id: u64,
@@ -1543,6 +1737,13 @@ pub(crate) enum WorkerCommand {
     DownloadResume {
         item_id: String,
     },
+    DownloadPlay {
+        request_id: u64,
+        item_id: String,
+        /// The saved owner of the row. Only used while signed out: a live session's owner
+        /// is authoritative and the row owner is never substituted for it.
+        row_owner: Option<DownloadOwner>,
+    },
     LoadHomeRow {
         request_id: u64,
         epoch: Epoch,
@@ -1585,6 +1786,16 @@ pub(crate) enum WorkerCommand {
     RemoteSessionMessage {
         message: String,
         max_volume_percent: u32,
+    },
+    /// List the sessions this user may control (FM-13).
+    ListRemoteSessions {
+        request_id: u64,
+    },
+    /// Send one command to another session (FM-13).
+    RemoteControl {
+        request_id: u64,
+        target_session_id: String,
+        action: RemoteControlAction,
     },
     /// Advertise this client's remote-control capabilities again for the current session. The
     /// server ties capabilities to a session record and a reconnected socket can be a new record,
@@ -1849,6 +2060,7 @@ pub(crate) enum WorkerCommand {
         start_time_ticks: Option<i64>,
         /// Burn the selected subtitle into a server transcode (settings `subtitles.burn_in`).
         burn_in_subtitles: bool,
+        subtitle_stream_index_override: Option<Option<i32>>,
         live_device_profile: Option<Box<DeviceProfile>>,
         live_tune_started_at: Option<std::time::Instant>,
     },
@@ -1919,10 +2131,20 @@ pub(crate) enum WorkerCommand {
         forget_saved: bool,
     },
     ApplyUpdate {
+        request_id: u64,
         job: Box<ApplyJob>,
     },
     RollbackUpdate {
+        request_id: u64,
         store_dir: PathBuf,
+    },
+    ReconcileUpdate {
+        store_dir: PathBuf,
+        running_version: String,
+    },
+    MarkUpdateHealthy {
+        store_dir: PathBuf,
+        running_version: String,
     },
     CheckLatestRelease {
         request_id: u64,
@@ -1985,6 +2207,7 @@ impl ApiWorker {
             remote_socket: true,
             server_clock: true,
             saved_sign_in: SavedSignInStore::os(),
+            subtitle_tasks: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "photo-counters")]
             photo_decode_counters: photo_decode_counters.clone(),
         };
@@ -2069,6 +2292,29 @@ impl ApiWorker {
         })
     }
 
+    /// Fan one catalog read out over linked servers (FM-01).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linked_read(
+        &self,
+        request_id: u64,
+        epoch: Epoch,
+        term: String,
+        start_index: u32,
+        limit: u32,
+        include_item_types: Vec<String>,
+        targets: Vec<linked::LinkedServerTarget>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::LinkedRead {
+            request_id,
+            epoch,
+            term,
+            start_index,
+            limit,
+            include_item_types,
+            targets,
+        })
+    }
+
     pub(crate) fn restore_queue_items(
         &self,
         request_id: u64,
@@ -2108,6 +2354,44 @@ impl ApiWorker {
         })
     }
 
+    /// Persist one offline watched/position edit. It is written before any network use.
+    // The offline playback UI lane is the caller; this lane delivers the worker surface.
+    #[allow(dead_code)]
+    pub(crate) fn played_offline_record(
+        &self,
+        request_id: u64,
+        outbox_path: PathBuf,
+        scope: OutboxScope,
+        item_id: String,
+        played: bool,
+        position_ticks: Option<i64>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::PlayedOfflineRecord {
+            request_id,
+            outbox_path,
+            scope,
+            item_id,
+            played,
+            position_ticks,
+        })
+    }
+
+    /// Reconcile the active profile's durable outbox after a reconnect.
+    // The offline playback UI lane triggers this after a successful sign-in or reconnect.
+    #[allow(dead_code)]
+    pub(crate) fn played_offline_reconcile(
+        &self,
+        request_id: u64,
+        outbox_path: PathBuf,
+        scope: OutboxScope,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::PlayedOfflineReconcile {
+            request_id,
+            outbox_path,
+            scope,
+        })
+    }
+
     pub(crate) fn set_favorite(
         &self,
         request_id: u64,
@@ -2134,9 +2418,15 @@ impl ApiWorker {
         self.commands.send(WorkerCommand::DownloadStart { item_id })
     }
 
-    /// Sends a pause or resume the user chose on the Downloads page.
-    pub(crate) fn download_intent(&self, intent: &DownloadIntent) -> Result<(), WorkerSubmitError> {
-        self.commands.send(downloads::command_for_intent(intent))
+    /// Sends a play, pause or resume the user chose on the Downloads page. `request_id` is the
+    /// app's id for this press; only Play echoes it back.
+    pub(crate) fn download_intent(
+        &self,
+        intent: &DownloadIntent,
+        request_id: u64,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(downloads::command_for_intent(intent, request_id))
     }
 
     /// Read-only admin dashboard reads (M4-22). The result arrives as `DashboardLoaded`.
@@ -2363,6 +2653,27 @@ impl ApiWorker {
         self.commands.send(WorkerCommand::RemoteSessionMessage {
             message,
             max_volume_percent,
+        })
+    }
+
+    /// Ask for the sessions this user may control (FM-13). The answer is `RemoteSessionsLoaded`.
+    pub(crate) fn list_remote_sessions(&self, request_id: u64) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(WorkerCommand::ListRemoteSessions { request_id })
+    }
+
+    /// Send one command to another session (FM-13). The answer is `RemoteControlFinished`;
+    /// the command never queues local playback.
+    pub(crate) fn remote_control(
+        &self,
+        request_id: u64,
+        target_session_id: String,
+        action: RemoteControlAction,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::RemoteControl {
+            request_id,
+            target_session_id,
+            action,
         })
     }
 
@@ -3071,6 +3382,7 @@ impl ApiWorker {
             play_method,
             start_time_ticks: start.start_time_ticks,
             burn_in_subtitles: start.burn_in_subtitles,
+            subtitle_stream_index_override: start.subtitle_stream_index_override,
             live_device_profile: None,
             live_tune_started_at: None,
         })
@@ -3117,6 +3429,7 @@ impl ApiWorker {
             play_method: PlayMethod::DirectPlay,
             start_time_ticks: None,
             burn_in_subtitles: false,
+            subtitle_stream_index_override: None,
             live_device_profile: Some(Box::new(device_profile.clone())),
             live_tune_started_at: Some(tune_started_at),
         })
@@ -3144,16 +3457,46 @@ impl ApiWorker {
             .send(WorkerCommand::Disconnect { forget_saved: true })
     }
 
-    pub fn disconnect_keep_saved(&self) -> Result<(), WorkerSubmitError> {
+    pub(crate) fn disconnect_keep_saved(&self) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::Disconnect {
             forget_saved: false,
         })
     }
 
     /// Queue a verified update for the file work. Runs on the worker, never the UI thread.
-    pub(crate) fn apply_update(&self, job: ApplyJob) -> Result<(), WorkerSubmitError> {
-        self.commands
-            .send(WorkerCommand::ApplyUpdate { job: Box::new(job) })
+    pub(crate) fn apply_update(
+        &self,
+        request_id: u64,
+        job: ApplyJob,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::ApplyUpdate {
+            request_id,
+            job: Box::new(job),
+        })
+    }
+
+    /// Reconcile the update journal once on startup without blocking the UI thread.
+    pub(crate) fn reconcile_update_startup(
+        &self,
+        store_dir: PathBuf,
+        running_version: String,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::ReconcileUpdate {
+            store_dir,
+            running_version,
+        })
+    }
+
+    /// Record that the running build stayed healthy for the startup window.
+    pub(crate) fn mark_update_healthy(
+        &self,
+        store_dir: PathBuf,
+        running_version: String,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::MarkUpdateHealthy {
+            store_dir,
+            running_version,
+        })
     }
 
     /// Queue a manual informational release metadata check.
@@ -3179,9 +3522,15 @@ impl ApiWorker {
     }
 
     /// Queue a rollback. Only the user asking for it reaches this.
-    pub(crate) fn rollback_update(&self, store_dir: PathBuf) -> Result<(), WorkerSubmitError> {
-        self.commands
-            .send(WorkerCommand::RollbackUpdate { store_dir })
+    pub(crate) fn rollback_update(
+        &self,
+        request_id: u64,
+        store_dir: PathBuf,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::RollbackUpdate {
+            request_id,
+            store_dir,
+        })
     }
 
     pub(crate) fn quick_connect_start(
@@ -3535,6 +3884,8 @@ struct WorkerSink {
     server_clock: bool,
     /// Where "stay signed in" tokens go. Test sinks use no store unless a test injects one.
     saved_sign_in: SavedSignInStore,
+    /// Abort handles for detached playback-subtitle downloads, tagged by playback generation.
+    subtitle_tasks: Arc<Mutex<Vec<(u64, tokio::task::AbortHandle)>>>,
     #[cfg(feature = "photo-counters")]
     photo_decode_counters: kattri_client_core::photo_grid::DecodeCounters,
 }
@@ -3563,8 +3914,39 @@ impl WorkerSink {
             remote_socket: false,
             server_clock: false,
             saved_sign_in: SavedSignInStore::off(),
+            subtitle_tasks: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "photo-counters")]
             photo_decode_counters: Default::default(),
+        }
+    }
+
+    fn cancel_subtitle_tasks(&self) {
+        if let Ok(mut tasks) = self.subtitle_tasks.lock() {
+            for (_, handle) in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+
+    // Finished downloads need no abort handle; dropping them here keeps the
+    // vec bounded by live downloads instead of growing with every playback.
+    fn prune_finished_subtitle_tasks(&self) {
+        if let Ok(mut tasks) = self.subtitle_tasks.lock() {
+            tasks.retain(|(_, handle)| !handle.is_finished());
+        }
+    }
+
+    fn cancel_subtitle_tasks_for(&self, generation: u64) {
+        if let Ok(mut tasks) = self.subtitle_tasks.lock() {
+            let mut keep = Vec::with_capacity(tasks.len());
+            for (task_generation, handle) in tasks.drain(..) {
+                if task_generation == generation {
+                    handle.abort();
+                } else if !handle.is_finished() {
+                    keep.push((task_generation, handle));
+                }
+            }
+            *tasks = keep;
         }
     }
 }
@@ -3657,6 +4039,25 @@ struct SyncPlayAuth<'a> {
     playback_info_cache: &'a mut Option<CachedPlaybackInfo>,
 }
 
+fn reset_after_reauthentication_required(
+    session: &mut Option<Session>,
+    client: &mut Option<JellyfinClient>,
+    server: &mut Option<ServerIdentity>,
+    playback_info_cache: &mut Option<CachedPlaybackInfo>,
+) {
+    *session = None;
+    *client = None;
+    *server = None;
+    *playback_info_cache = None;
+}
+
+fn reauthentication_required_event(request_id: u64) -> WorkerEvent {
+    WorkerEvent::ReauthenticationRequired {
+        request_id,
+        message: "The server requires you to sign in again.".into(),
+    }
+}
+
 async fn finish_sync_play_action(
     result: Result<(), ApiError>,
     request_id: u64,
@@ -3683,6 +4084,47 @@ async fn finish_sync_play_action(
         }
     };
     send_event(events, ctx, event).await;
+}
+
+/// The sign-in expired while a remote-control request ran. The caller drops the session and
+/// reports it through the existing reauthentication event instead of a page error.
+struct RemoteAuthExpired;
+
+fn remote_sessions_outcome(
+    request_id: u64,
+    result: Result<Vec<jellyfin_api::RemoteSession>, ApiError>,
+) -> Result<WorkerEvent, RemoteAuthExpired> {
+    match result {
+        Ok(sessions) => Ok(WorkerEvent::RemoteSessionsLoaded {
+            request_id,
+            result: Ok(sessions),
+        }),
+        Err(ApiError::ReauthenticationRequired) => Err(RemoteAuthExpired),
+        Err(error) => Ok(WorkerEvent::RemoteSessionsLoaded {
+            request_id,
+            result: Err(error.classify()),
+        }),
+    }
+}
+
+fn remote_control_outcome(
+    request_id: u64,
+    target_session_id: String,
+    result: Result<(), ApiError>,
+) -> Result<WorkerEvent, RemoteAuthExpired> {
+    match result {
+        Ok(()) => Ok(WorkerEvent::RemoteControlFinished {
+            request_id,
+            target_session_id,
+            result: Ok(()),
+        }),
+        Err(ApiError::ReauthenticationRequired) => Err(RemoteAuthExpired),
+        Err(error) => Ok(WorkerEvent::RemoteControlFinished {
+            request_id,
+            target_session_id,
+            result: Err(error.classify()),
+        }),
+    }
 }
 
 async fn execute_command(
@@ -4116,6 +4558,62 @@ async fn execute_command(
                 )
                 .await;
             }
+            WorkerCommand::LinkedRead {
+                request_id,
+                epoch,
+                term,
+                start_index,
+                limit,
+                include_item_types,
+                targets,
+            } => {
+                // One task per server: a slow or offline server never delays
+                // another server's page, and each reply keeps its own tag.
+                let mut tasks = tokio::task::JoinSet::new();
+                for target in targets {
+                    let sink = events.clone();
+                    let device = device_id.to_owned();
+                    let term = term.clone();
+                    let types = include_item_types.clone();
+                    tasks.spawn(async move {
+                        let tag = target.tag().clone();
+                        let event = match linked_read_one(
+                            &target,
+                            &term,
+                            start_index,
+                            limit,
+                            &types,
+                            &sink.saved_sign_in,
+                            &device,
+                        )
+                        .await
+                        {
+                            Ok((origin, server, page)) => WorkerEvent::LinkedPage {
+                                request_id,
+                                epoch,
+                                tag,
+                                origin,
+                                server,
+                                page,
+                            },
+                            Err(error) => WorkerEvent::LinkedPageFailed {
+                                request_id,
+                                epoch,
+                                tag,
+                                error,
+                            },
+                        };
+                        send_event(&sink, &sink.ctx, event).await;
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::LinkedReadFinished { request_id, epoch },
+                )
+                .await;
+            }
             WorkerCommand::RestoreQueueItems {
                 request_id,
                 epoch,
@@ -4141,19 +4639,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4192,19 +4684,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4250,19 +4736,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4271,6 +4751,134 @@ async fn execute_command(
                             WorkerEvent::WatchedStateFailed {
                                 request_id,
                                 item_id,
+                                message: error.to_string(),
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
+            WorkerCommand::PlayedOfflineRecord {
+                request_id,
+                outbox_path,
+                scope,
+                item_id,
+                played,
+                position_ticks,
+            } => {
+                let mut moved_aside = None;
+                // A captured end is recorded only while the account it was
+                // captured under can be checked. Signed out, there is no live
+                // session to check against, so it is refused exactly like an
+                // account switch; the handoff keeps it and retries after the
+                // next sign-in.
+                let result = match played_offline::authorize_scope(
+                    client.as_ref(),
+                    session.as_ref(),
+                    server.as_ref().and_then(|identity| identity.id.as_deref()),
+                    &scope,
+                ) {
+                    Ok(_) => match played_offline::OutboxSession::open(outbox_path, scope) {
+                        Ok(mut outbox) => {
+                            let outcome = PlayedEdit::new(played, position_ticks)
+                                .map_err(played_offline::WorkerOutboxError::Outbox)
+                                .and_then(|edit| outbox.record(&item_id, edit));
+                            moved_aside = outbox.take_moved_aside();
+                            outcome
+                        }
+                        Err(error) => Err(error),
+                    },
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(outcome) => {
+                        let pending = match outcome {
+                            kattri_client_core::played_offline::RecordOutcome::Recorded {
+                                pending,
+                            }
+                            | kattri_client_core::played_offline::RecordOutcome::Unchanged {
+                                pending,
+                            } => pending,
+                        };
+                        send_event(
+                            events,
+                            ctx,
+                            WorkerEvent::PlayedOfflineRecorded {
+                                request_id,
+                                item_id,
+                                played,
+                                pending,
+                                moved_aside,
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        send_event(
+                            events,
+                            ctx,
+                            WorkerEvent::PlayedOfflineFailed {
+                                request_id,
+                                item_id: Some(item_id),
+                                message: error.to_string(),
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
+            WorkerCommand::PlayedOfflineReconcile {
+                request_id,
+                outbox_path,
+                scope,
+            } => {
+                let result = match played_offline::authorize_scope(
+                    client.as_ref(),
+                    session.as_ref(),
+                    server.as_ref().and_then(|identity| identity.id.as_deref()),
+                    &scope,
+                ) {
+                    Ok((client, session)) => {
+                        match played_offline::OutboxSession::open(outbox_path, scope) {
+                            Ok(mut outbox) => {
+                                outbox
+                                    .reconcile(
+                                        client,
+                                        session,
+                                        played_offline::MAX_ACTIONS_PER_RECONNECT,
+                                    )
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(summary) => {
+                        send_event(
+                            events,
+                            ctx,
+                            WorkerEvent::PlayedOfflineReconciled {
+                                request_id,
+                                applied: summary.applied,
+                                reads: summary.reads,
+                                mutations: summary.mutations,
+                                remaining: summary.remaining,
+                                other_pending: summary.other_pending,
+                                blocked: summary.blocked,
+                                moved_aside: summary.moved_aside,
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        send_event(
+                            events,
+                            ctx,
+                            WorkerEvent::PlayedOfflineFailed {
+                                request_id,
+                                item_id: None,
                                 message: error.to_string(),
                             },
                         )
@@ -4305,19 +4913,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4357,19 +4959,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4412,19 +5008,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4470,19 +5060,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4553,19 +5137,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4607,19 +5185,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -4658,6 +5230,77 @@ async fn execute_command(
                     }
                 }
             }
+            WorkerCommand::ListRemoteSessions { request_id } => {
+                let result = match (client.as_ref(), session.as_ref()) {
+                    (Some(client), Some(session)) => client.controllable_sessions(session).await,
+                    _ => Err(ApiError::InvalidConfiguration),
+                };
+                match remote_sessions_outcome(request_id, result) {
+                    Ok(event) => {
+                        let event = session_scoped_event(events.session_scope, event);
+                        send_event(events, ctx, event).await
+                    }
+                    Err(RemoteAuthExpired) => {
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
+                    }
+                }
+            }
+            WorkerCommand::RemoteControl {
+                request_id,
+                target_session_id,
+                action,
+            } => {
+                let result = match (client.as_ref(), session.as_ref()) {
+                    (Some(client), Some(session)) => match &action {
+                        RemoteControlAction::PlayItem {
+                            item_id,
+                            start_position_ticks,
+                        } => {
+                            client
+                                .remote_play_item(
+                                    session,
+                                    &target_session_id,
+                                    item_id,
+                                    *start_position_ticks,
+                                )
+                                .await
+                        }
+                        RemoteControlAction::Pause => {
+                            client.remote_pause(session, &target_session_id).await
+                        }
+                        RemoteControlAction::Resume => {
+                            client.remote_resume(session, &target_session_id).await
+                        }
+                        RemoteControlAction::Seek { position } => {
+                            client
+                                .remote_seek(session, &target_session_id, *position)
+                                .await
+                        }
+                    },
+                    _ => Err(ApiError::InvalidConfiguration),
+                };
+                match remote_control_outcome(request_id, target_session_id, result) {
+                    Ok(event) => {
+                        let event = session_scoped_event(events.session_scope, event);
+                        send_event(events, ctx, event).await
+                    }
+                    Err(RemoteAuthExpired) => {
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
+                    }
+                }
+            }
             WorkerCommand::SyncPlayJoin {
                 request_id,
                 epoch,
@@ -4686,19 +5329,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -4725,19 +5362,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -4773,19 +5404,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -4811,19 +5436,13 @@ async fn execute_command(
                             .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -5011,19 +5630,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -5062,19 +5675,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5277,19 +5884,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5323,19 +5924,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5732,19 +6327,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5787,19 +6376,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5851,19 +6434,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5899,19 +6476,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -5953,19 +6524,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6009,19 +6574,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6066,19 +6625,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6122,19 +6675,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         tracing::debug!(request_id, "similar items request failed");
@@ -6176,19 +6723,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         // Theme media is optional; a failure must not surface as an error banner.
@@ -6233,19 +6774,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6502,19 +7037,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6539,9 +7068,11 @@ async fn execute_command(
                 play_method,
                 start_time_ticks,
                 burn_in_subtitles,
+                subtitle_stream_index_override,
                 live_device_profile,
                 live_tune_started_at,
             } => {
+                let mut external_subtitles = Vec::new();
                 let result = match (client.as_ref(), session.as_ref()) {
                     (Some(client), Some(session)) => match live_device_profile {
                         Some(device_profile) => {
@@ -6556,7 +7087,7 @@ async fn execute_command(
                             .await
                         }
                         None => {
-                            let mut prepared = prepare_playback(PlaybackPreparation {
+                            let prepared = prepare_playback(PlaybackPreparation {
                                 client: Some(client),
                                 session: Some(session),
                                 cached: quality_info_cache
@@ -6569,26 +7100,23 @@ async fn execute_command(
                                 play_method,
                                 start_time_ticks,
                                 burn_in_subtitles,
-                                subtitle_stream_index_override: None,
+                                subtitle_stream_index_override,
                                 relay_http: &mut relay_http,
                             });
-                            if let Ok(ref mut playback) = prepared
+                            if prepared.is_ok()
                                 && let Some(cached) = quality_info_cache
                                     .as_ref()
                                     .filter(|cached| cached.request_id == negotiation_id)
                                     .or(playback_info_cache.as_ref())
                                 && let Some(media_source) = cached.response.media_sources.get(source_index)
                             {
-                                attach_playback_external_subtitles(
-                                    client,
-                                    session,
+                                external_subtitles = playback_external_subtitle_requests(
+                                    request_id,
                                     &item_id,
                                     media_source,
                                     media_source.default_subtitle_stream_index,
                                     burn_in_subtitles && play_method == PlayMethod::Transcode,
-                                    playback,
-                                )
-                                .await;
+                                );
                             }
                             prepared
                         }
@@ -6606,7 +7134,19 @@ async fn execute_command(
                                 playback: Box::new(playback),
                             },
                         )
-                        .await
+                        .await;
+                        if let (Some(client), Some(session)) =
+                            (client.as_ref(), session.as_ref())
+                            && !external_subtitles.is_empty()
+                        {
+                            spawn_playback_external_subtitle_download(
+                                client.clone(),
+                                session.clone(),
+                                events.clone(),
+                                ctx.clone(),
+                                external_subtitles,
+                            );
+                        }
                     }
                     Err(message) => {
                         send_event(
@@ -6667,19 +7207,13 @@ async fn execute_command(
                         .await;
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(_) => {
                         send_event(
@@ -6730,6 +7264,24 @@ async fn execute_command(
                 };
                 match result {
                     Ok((playback, mut rebuilt)) => {
+                        let external_subtitles = playback
+                            .quality_selection
+                            .as_ref()
+                            .and_then(|(source_index, _)| {
+                                rebuilt.response.media_sources.get(*source_index)
+                            })
+                            .map(|source| {
+                                playback_external_subtitle_requests(
+                                    playback_generation,
+                                    &item_id,
+                                    source,
+                                    subtitle_stream_index,
+                                    burn_in_subtitles
+                                        && playback.report_metadata.play_method
+                                            == PlayMethod::Transcode,
+                                )
+                            })
+                            .unwrap_or_default();
                         if quality_info_cache.as_ref().is_some_and(|cached| cached.request_id == negotiation_id) {
                             playback_info_cache = quality_info_cache.take();
                         }
@@ -6746,6 +7298,18 @@ async fn execute_command(
                             },
                         )
                         .await;
+                        if let (Some(client), Some(session)) =
+                            (client.as_ref(), session.as_ref())
+                            && !external_subtitles.is_empty()
+                        {
+                            spawn_playback_external_subtitle_download(
+                                client.clone(),
+                                session.clone(),
+                                events.clone(),
+                                ctx.clone(),
+                                external_subtitles,
+                            );
+                        }
                     }
                     Err(error) => {
                         let message = match error {
@@ -6815,19 +7379,13 @@ async fn execute_command(
                             .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -6843,6 +7401,7 @@ async fn execute_command(
                 }
             }
             WorkerCommand::Disconnect { forget_saved } => {
+                events.cancel_subtitle_tasks();
                 if let Some(saved) = saved_sign_in.take()
                     && forget_saved
                 {
@@ -7215,19 +7774,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(ApiError::Forbidden) => {
                         send_event(
@@ -7272,19 +7825,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7324,19 +7871,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7371,19 +7912,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7418,19 +7953,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7474,19 +8003,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7526,19 +8049,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7584,19 +8101,13 @@ async fn execute_command(
                         .await
                     }
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     Err(error) => {
                         send_event(
@@ -7625,19 +8136,13 @@ async fn execute_command(
                 };
                 match result {
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     result => {
                         send_event(
@@ -7684,19 +8189,13 @@ async fn execute_command(
                 };
                 match result {
                     Err(ApiError::ReauthenticationRequired) => {
-                        session = None;
-                        client = None;
-                        server = None;
-                        playback_info_cache = None;
-                        send_event(
-                            events,
-                            ctx,
-                            WorkerEvent::ReauthenticationRequired {
-                                request_id,
-                                message: "The server requires you to sign in again.".into(),
-                            },
-                        )
-                        .await;
+                        reset_after_reauthentication_required(
+                            &mut session,
+                            &mut client,
+                            &mut server,
+                            &mut playback_info_cache,
+                        );
+                        send_event(events, ctx, reauthentication_required_event(request_id)).await;
                     }
                     result => {
                         send_event(
@@ -7736,13 +8235,16 @@ async fn execute_command(
                     (Some(client), Some(session)) => {
                         let auth = client.session_authorization(session);
                         let base_url = client.server_base_url();
-                        downloads::start_job(
-                            downloads.as_deref(),
-                            session.server_id.as_deref(),
-                            base_url,
-                            &item_id,
-                            &auth,
-                        )
+                        match downloads::session_owner(session) {
+                            Ok(owner) => downloads::start_job(
+                                downloads.as_deref(),
+                                &owner,
+                                base_url,
+                                &item_id,
+                                &auth,
+                            ),
+                            Err(message) => Err(message),
+                        }
                     }
                     _ => Err(downloads::SIGN_IN_MESSAGE),
                 };
@@ -7757,25 +8259,88 @@ async fn execute_command(
                     (Some(client), Some(session)) => {
                         let auth = client.session_authorization(session);
                         let base_url = client.server_base_url();
-                        downloads::resume_event(
-                            downloads.as_deref(),
-                            session.server_id.as_deref(),
-                            base_url,
-                            &item_id,
-                            &auth,
-                        )
+                        match downloads::session_owner(session) {
+                            Ok(owner) => downloads::resume_event(
+                                downloads.as_deref(),
+                                &owner,
+                                base_url,
+                                &item_id,
+                                &auth,
+                            ),
+                            Err(message) => downloads::failure_event(message),
+                        }
                     }
                     _ => downloads::failure_event(downloads::SIGN_IN_MESSAGE),
                 };
                 send_event(events, ctx, event).await;
             }
-            WorkerCommand::ApplyUpdate { job } => {
-                let outcome = update::run_apply(*job).await;
-                send_event(events, ctx, WorkerEvent::UpdateFinished { outcome }).await;
+            WorkerCommand::DownloadPlay {
+                request_id,
+                item_id,
+                row_owner,
+            } => {
+                // Local playback is deliberately not gated on `client`: a committed
+                // download must play while disconnected, and this arm never reads
+                // credentials or builds a server request. A live session still decides the
+                // owner; the saved row is used only while signed out.
+                let event = match session.as_ref() {
+                    Some(session) => match downloads::session_owner(session) {
+                        Ok(owner) => {
+                            downloads::play_event(downloads.as_deref(), request_id, &item_id, &owner)
+                        }
+                        Err(message) => downloads::play_failed(request_id, &item_id, message),
+                    },
+                    None => match row_owner {
+                        Some(owner) => downloads::play_event(
+                            downloads.as_deref(),
+                            request_id,
+                            &item_id,
+                            &owner,
+                        ),
+                        None => downloads::owner_unknown_event(request_id, &item_id),
+                    },
+                };
+                send_event(events, ctx, event).await;
             }
-            WorkerCommand::RollbackUpdate { store_dir } => {
+            WorkerCommand::ApplyUpdate { request_id, job } => {
+                let outcome = update::run_apply(*job).await;
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::UpdateFinished {
+                        request_id,
+                        outcome,
+                    },
+                )
+                .await;
+            }
+            WorkerCommand::RollbackUpdate {
+                request_id,
+                store_dir,
+            } => {
                 let outcome = update::run_rollback(store_dir).await;
-                send_event(events, ctx, WorkerEvent::UpdateFinished { outcome }).await;
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::UpdateFinished {
+                        request_id,
+                        outcome,
+                    },
+                )
+                .await;
+            }
+            WorkerCommand::ReconcileUpdate {
+                store_dir,
+                running_version,
+            } => {
+                let result = update::run_reconcile_startup(store_dir, running_version).await;
+                send_event(events, ctx, WorkerEvent::UpdateReconciled { result }).await;
+            }
+            WorkerCommand::MarkUpdateHealthy {
+                store_dir,
+                running_version,
+            } => {
+                update::run_mark_healthy(store_dir, running_version).await;
             }
             WorkerCommand::CheckLatestRelease { request_id } => {
                 let result = release_check::fetch_latest(env!("CARGO_PKG_VERSION")).await;
@@ -7867,11 +8432,25 @@ async fn run_metadata_op(
         MetadataOp::RemoteImages {
             image_type,
             all_languages,
-        } => MetadataReply::RemoteImages(
-            client
-                .remote_images(session, item_id, image_type, all_languages)
-                .await?,
-        ),
+            start_index,
+            limit,
+        } => {
+            let page = client
+                .remote_images_page(
+                    session,
+                    item_id,
+                    image_type,
+                    all_languages,
+                    start_index,
+                    limit,
+                )
+                .await?;
+            MetadataReply::RemoteImagesPage {
+                start_index: page.start_index,
+                total_record_count: page.total_record_count,
+                images: page.images,
+            }
+        }
         MetadataOp::Download { image_type, url } => {
             client
                 .download_remote_image(session, item_id, image_type, &url)
@@ -7963,6 +8542,9 @@ pub struct DownloadedSubtitle {
     pub title: Option<String>,
     pub language: Option<String>,
     pub select: bool,
+    /// True only when the viewer explicitly chose this subtitle (for example from subtitle
+    /// search), so automatic language memory must not replace that choice.
+    pub user_choice: bool,
 }
 
 /// How often the stream list is read again while the server is still saving a download.
@@ -8037,6 +8619,7 @@ async fn download_remote_subtitle(
                 title: stream.title,
                 language: stream.language,
                 select: true,
+                user_choice: true,
             });
         }
     }
@@ -8192,6 +8775,23 @@ async fn decode_live_tv_logo(
     .map_err(|_| ())?
 }
 
+// Logos are requested at 640x240 and drawn inside roughly 340x96 pt, so they get
+// logo-sized bounds instead of the backdrop decoder's 3840x2160 cap.
+async fn decode_logo(bytes: Vec<u8>, events: &WorkerSink) -> Result<(u32, u32, Vec<u8>), ()> {
+    let permit = events
+        .decoders
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode_logo_artwork(bytes)
+    })
+    .await
+    .map_err(|_| ())?
+}
+
 async fn decode_photo_image(
     bytes: Vec<u8>,
     full_size: bool,
@@ -8314,6 +8914,41 @@ fn decode_live_tv_logo_image(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> 
         return Err(());
     }
     Ok((width, height, rgba))
+}
+
+fn decode_logo_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
+    const MAX_DECODE_DIMENSION: u32 = 1280;
+    const MAX_DECODE_ALLOC: u64 = 16 * 1024 * 1024;
+    const TARGET_WIDTH: u32 = 640;
+    const TARGET_HEIGHT: u32 = 240;
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ())?;
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return Err(());
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| ())?;
+    // A server that ignored the requested size still yields a logo-sized texture.
+    let image = if decoded.width() > TARGET_WIDTH || decoded.height() > TARGET_HEIGHT {
+        decoded.resize(
+            TARGET_WIDTH,
+            TARGET_HEIGHT,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    }
+    .to_rgba8();
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err(());
+    }
+    Ok((width, height, image.into_raw()))
 }
 
 fn decode_primary_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
@@ -8687,7 +9322,7 @@ async fn start_logo_artwork_load(
     else {
         return;
     };
-    if let Ok((width, height, rgba)) = decode_backdrop(bytes, &events, false).await {
+    if let Ok((width, height, rgba)) = decode_logo(bytes, &events).await {
         send_event(
             &events,
             &ctx,
@@ -9307,9 +9942,14 @@ fn prepare_playback(preparation: PlaybackPreparation<'_>) -> Result<PreparedPlay
     }
     .map_err(|error| error.to_string())?;
     let allowed_origin = client.server_origin();
-    if relay_http.is_none() {
-        *relay_http = jellyfin_playback_relay::build_relay_http_client().ok();
-    }
+    let (custom_ca, identity) = client_tls_pem()?;
+    *relay_http = Some(
+        jellyfin_playback_relay::build_relay_http_client_with_tls(
+            custom_ca.as_deref(),
+            identity.as_deref(),
+        )
+        .map_err(|error| error.to_string())?,
+    );
     let (url, relay) = jellyfin_playback_relay::start_relay_with_client(
         allowed_origin.as_str(),
         request,
@@ -9394,78 +10034,148 @@ fn embedded_subtitle_ordinal(
     None
 }
 
-async fn attach_playback_external_subtitles(
-    client: &JellyfinClient,
-    session: &Session,
+const PLAYBACK_EXTERNAL_SUBTITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_PLAYBACK_EXTERNAL_SUBTITLES: usize = 16;
+
+struct PlaybackExternalSubtitleRequest {
+    playback_generation: u64,
+    item_id: String,
+    media_source_id: String,
+    index: i32,
+    codec: String,
+    select: bool,
+    stream: jellyfin_api::ItemSubtitleStream,
+}
+
+/// Collect the external text subtitles for a playback so they can be fetched off the
+/// preparation path. The server-selected stream downloads first; the rest are cached for the
+/// player's subtitle menu without changing the default selection.
+fn playback_external_subtitle_requests(
+    playback_generation: u64,
     item_id: &str,
     media_source: &jellyfin_api::MediaSourceInfo,
     target_subtitle_stream_index: Option<i32>,
     burn_in_active: bool,
-    playback: &mut PreparedPlayback,
-) {
+) -> Vec<PlaybackExternalSubtitleRequest> {
+    if burn_in_active {
+        return Vec::new();
+    }
     let Some(source_id) = media_source.id.as_deref() else {
-        return;
+        return Vec::new();
     };
     let Some(streams) = media_source.media_streams.as_deref() else {
-        return;
+        return Vec::new();
     };
-    const MAX_PLAYBACK_EXTERNAL_SUBTITLES: usize = 16;
-    for stream in streams
+    streams
         .iter()
         .filter(|stream| is_external_text_subtitle(stream))
         .take(MAX_PLAYBACK_EXTERNAL_SUBTITLES)
-    {
-        let Some(index) = stream.index.filter(|index| *index >= 0) else {
-            continue;
-        };
-        let Some(codec) = stream
-            .codec
-            .as_deref()
-            .and_then(jellyfin_api::subtitle_file_format)
-        else {
-            continue;
-        };
-        let item_stream = jellyfin_api::ItemSubtitleStream {
-            media_source_id: source_id.to_owned(),
-            index,
-            codec: codec.clone(),
-            language: stream.language.clone(),
-            title: stream
+        .filter_map(|stream| {
+            let index = stream.index.filter(|index| *index >= 0)?;
+            let codec = stream
+                .codec
+                .as_deref()
+                .and_then(jellyfin_api::subtitle_file_format)?;
+            let title = stream
                 .display_title
                 .clone()
-                .or_else(|| stream.title.clone()),
-            is_external: true,
-            is_text: true,
-        };
-        let bytes = match client
-            .subtitle_stream_file(session, item_id, &item_stream)
+                .or_else(|| stream.title.clone());
+            Some(PlaybackExternalSubtitleRequest {
+                playback_generation,
+                item_id: item_id.to_owned(),
+                media_source_id: source_id.to_owned(),
+                index,
+                codec: codec.clone(),
+                select: target_subtitle_stream_index == Some(index),
+                stream: jellyfin_api::ItemSubtitleStream {
+                    media_source_id: source_id.to_owned(),
+                    index,
+                    codec,
+                    language: stream.language.clone(),
+                    title,
+                    is_external: true,
+                    is_text: true,
+                },
+            })
+        })
+        .collect()
+}
+
+fn spawn_playback_external_subtitle_download(
+    client: JellyfinClient,
+    session: Session,
+    events: WorkerSink,
+    ctx: egui::Context,
+    mut requests: Vec<PlaybackExternalSubtitleRequest>,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    let playback_generation = requests[0].playback_generation;
+    events.cancel_subtitle_tasks_for(playback_generation);
+    requests.sort_by_key(|request| !request.select);
+    let task_events = events.clone();
+    let handle = tokio::spawn(async move {
+        for request in requests {
+            let bytes = match tokio::time::timeout(
+                PLAYBACK_EXTERNAL_SUBTITLE_TIMEOUT,
+                client.subtitle_stream_file(&session, &request.item_id, &request.stream),
+            )
             .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::debug!(%error, index, "external playback subtitle could not be fetched");
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    tracing::debug!(
+                        %error,
+                        index = request.index,
+                        "external playback subtitle could not be fetched"
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        index = request.index,
+                        "external playback subtitle fetch timed out"
+                    );
+                    continue;
+                }
+            };
+            let name = format!(
+                "{}-{}-{}.{}",
+                safe_file_part(&request.item_id),
+                safe_file_part(&request.media_source_id),
+                request.index,
+                request.codec
+            );
+            let written = tokio::task::spawn_blocking(move || write_subtitle_file(&name, &bytes))
+                .await
+                .ok()
+                .flatten();
+            let Some(path) = written else {
                 continue;
-            }
-        };
-        let name = format!(
-            "{}-{}-{}.{}",
-            safe_file_part(item_id),
-            safe_file_part(source_id),
-            index,
-            codec
-        );
-        let written = tokio::task::spawn_blocking(move || write_subtitle_file(&name, &bytes))
-            .await
-            .ok()
-            .flatten();
-        if let Some(path) = written {
-            playback.external_subtitles.push(DownloadedSubtitle {
+            };
+            let subtitle = DownloadedSubtitle {
                 path,
-                title: item_stream.title,
-                language: item_stream.language,
-                select: !burn_in_active && target_subtitle_stream_index == Some(index),
-            });
+                title: request.stream.title,
+                language: request.stream.language,
+                select: request.select,
+                user_choice: false,
+            };
+            send_event(
+                &events,
+                &ctx,
+                WorkerEvent::PlaybackExternalSubtitlesLoaded {
+                    playback_generation: request.playback_generation,
+                    item_id: request.item_id,
+                    subtitles: vec![subtitle],
+                },
+            )
+            .await;
         }
+    });
+    task_events.prune_finished_subtitle_tasks();
+    if let Ok(mut tasks) = task_events.subtitle_tasks.lock() {
+        tasks.push((playback_generation, handle.abort_handle()));
     }
 }
 
@@ -9709,18 +10419,6 @@ async fn prepare_quality_replacement(
         relay_http,
     })
     .map_err(|_| ApiError::InvalidResponse)?;
-    if let Some(media_source) = rebuilt.response.media_sources.get(source_index) {
-        attach_playback_external_subtitles(
-            client,
-            session,
-            &item_id,
-            media_source,
-            subtitle_stream_index,
-            burn_in_subtitles && method == PlayMethod::Transcode,
-            &mut playback,
-        )
-        .await;
-    }
     playback.set_resume_position_ticks(start_time_ticks);
     playback.quality_replacement = true;
     playback.quality_selection = Some((source_index, rebuilt.response.clone()));
@@ -9885,7 +10583,89 @@ async fn handle_items_result(
     }
 }
 
+/// Run one linked target read.
+///
+/// The saved session is resumed for this command only: nothing is stored in
+/// `WorkerState`, so a second server cannot change the active session, its
+/// socket, or its saved sign-in. The origin key is checked against the target
+/// before the page is returned, so an address that answers as another server
+/// never reaches the merge.
+async fn linked_read_one(
+    target: &linked::LinkedServerTarget,
+    term: &str,
+    start_index: u32,
+    limit: u32,
+    include_item_types: &[String],
+    saved_sign_in: &SavedSignInStore,
+    device_id: &str,
+) -> Result<(ServerKey, ServerIdentity, ItemsResponse), linked::LinkedSearchError> {
+    use linked::LinkedSearchError;
+
+    let client = build_client(
+        target.server_url(),
+        target.allow_insecure_remote_http(),
+        device_id,
+    )
+    .map_err(|_| LinkedSearchError::Unavailable)?;
+    let public_info = client
+        .public_system_info()
+        .await
+        .map_err(|_| LinkedSearchError::Unavailable)?;
+    let identity = server_identity(&public_info);
+    let origin = identity
+        .id
+        .as_deref()
+        .and_then(|id| ServerKey::from_guid(id).ok())
+        .ok_or(LinkedSearchError::InvalidResponse)?;
+    if &origin != target.server() {
+        // The configured address answered as another server.
+        return Err(LinkedSearchError::InvalidResponse);
+    }
+    let key = identity
+        .id
+        .as_deref()
+        .and_then(|id| saved_sign_in::credential_key(target.saved_scope(), id, &client))
+        .ok_or(LinkedSearchError::NoSavedSignIn)?;
+    let token = saved_sign_in
+        .load(&key)
+        .ok_or(LinkedSearchError::NoSavedSignIn)?;
+    let resumed = client.resume_session(token.as_str()).await;
+    drop(token);
+    let session = match resumed {
+        Ok(session) => session,
+        Err(ApiError::ReauthenticationRequired) => return Err(LinkedSearchError::Expired),
+        Err(_) => return Err(LinkedSearchError::Unavailable),
+    };
+    let term = term.trim();
+    let query = ItemQuery {
+        recursive: true,
+        start_index,
+        limit: limit.clamp(1, 100),
+        parent_id: target.parent_id().map(str::to_owned),
+        include_item_types: (!include_item_types.is_empty()).then(|| include_item_types.to_vec()),
+        search_term: (!term.is_empty()).then(|| term.to_owned()),
+        enable_total_record_count: Some(true),
+        ..ItemQuery::default()
+    };
+    let page = match client.list_items(&session, &query).await {
+        Ok(page) => page,
+        Err(ApiError::ReauthenticationRequired) => return Err(LinkedSearchError::Expired),
+        Err(_) => return Err(LinkedSearchError::Refused),
+    };
+    Ok((origin, identity, page))
+}
+
 fn server_identity(info: &PublicSystemInfo) -> ServerIdentity {
+    let verdict = kattri_client_core::server_compat::ServerCompatibility::shipped()
+        .classify(info.version.as_deref())
+        .verdict();
+    if verdict != kattri_client_core::server_compat::CompatibilityVerdict::Tested {
+        // The verdict only: the raw version text is server-controlled.
+        tracing::warn!(
+            ?verdict,
+            "server version is outside the recorded tested range"
+        );
+    }
     ServerIdentity {
         name: info
             .server_name
@@ -9948,7 +10728,7 @@ mod remote_action_tests {
                 WorkerEvent::SessionSocketConnected,
             ))
             .unwrap();
-        worker.disconnect_keep_saved().unwrap();
+        worker.disconnect().unwrap();
         sender
             .try_send(session_scoped_event(
                 Some(Epoch::NONE.next()),
@@ -10014,7 +10794,9 @@ async fn send_event(events: &WorkerSink, ctx: &egui::Context, event: WorkerEvent
     ctx.request_repaint();
     let event = if matches!(
         event,
-        WorkerEvent::ReauthenticationRequired { .. } | WorkerEvent::ServerClockSampled { .. }
+        WorkerEvent::ReauthenticationRequired { .. }
+            | WorkerEvent::ServerClockSampled { .. }
+            | WorkerEvent::PlaybackExternalSubtitlesLoaded { .. }
     ) {
         session_scoped_event(events.session_scope, event)
     } else {
@@ -10198,6 +10980,42 @@ mod live_tv_logo_decode_tests {
             .expect("encode oversized PNG fixture");
 
         assert!(decode_live_tv_logo_image(encoded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod logo_artwork_decode_tests {
+    use super::decode_logo_artwork;
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn solid_png(width: u32, height: u32) -> Vec<u8> {
+        let pixels = vec![255_u8; (width * height * 4) as usize];
+        let mut encoded = Vec::new();
+        PngEncoder::new(&mut encoded)
+            .write_image(&pixels, width, height, ExtendedColorType::Rgba8)
+            .expect("encode PNG fixture");
+        encoded
+    }
+
+    #[test]
+    fn decodes_logo_at_requested_size_unchanged() {
+        let (width, height, rgba) =
+            decode_logo_artwork(solid_png(640, 240)).expect("decode requested-size logo");
+        assert_eq!((width, height), (640, 240));
+        assert_eq!(rgba.len(), 640 * 240 * 4);
+    }
+
+    #[test]
+    fn shrinks_oversized_logo_to_requested_bounds() {
+        let (width, height, rgba) =
+            decode_logo_artwork(solid_png(1280, 480)).expect("decode oversized logo");
+        assert_eq!((width, height), (640, 240));
+        assert_eq!(rgba.len(), 640 * 240 * 4);
+    }
+
+    #[test]
+    fn rejects_logo_above_decode_dimension_limit() {
+        assert!(decode_logo_artwork(solid_png(1281, 1)).is_err());
     }
 }
 
@@ -10777,6 +11595,7 @@ mod live_tv_worker_tests {
             play_method: PlayMethod::DirectPlay,
             start_time_ticks: None,
             burn_in_subtitles: false,
+            subtitle_stream_index_override: None,
             live_device_profile: Some(Box::new(profile)),
             live_tune_started_at: Some(std::time::Instant::now()),
         }
@@ -11127,5 +11946,547 @@ mod live_tv_worker_tests {
         assert_eq!(metadata.media_source_id.as_deref(), Some("source-1"));
         assert_eq!(resume_ticks, Some(123));
         fixture.abort();
+    }
+}
+
+#[cfg(test)]
+mod subtitle_task_pruning_tests {
+    use super::WorkerSink;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn prune_finished_subtitle_tasks_keeps_active_downloads() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let sink = WorkerSink::for_test(sender);
+
+        let finished = tokio::spawn(async {});
+        let finished_handle = finished.abort_handle();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let pending = tokio::spawn(async move {
+            let _ = release_rx.await;
+        });
+        let pending_handle = pending.abort_handle();
+
+        {
+            let mut tasks = sink.subtitle_tasks.lock().expect("lock subtitle tasks");
+            tasks.push((1, finished_handle));
+            tasks.push((2, pending_handle));
+        }
+        finished.await.expect("finished task completes");
+
+        sink.prune_finished_subtitle_tasks();
+
+        {
+            let tasks = sink.subtitle_tasks.lock().expect("lock subtitle tasks");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].0, 2);
+            assert!(!tasks[0].1.is_finished());
+        }
+
+        let _ = release_tx.send(());
+        pending.await.expect("pending task completes after release");
+    }
+}
+
+#[cfg(test)]
+mod playback_external_subtitle_tests {
+    use super::{WorkerCommand, WorkerEvent, WorkerSink, WorkerState, execute_command};
+    use jellyfin_api::{ClientConfig, JellyfinClient, PlayMethod, PlaybackInfoRequest};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
+    use tokio::task::JoinHandle;
+
+    struct SubtitleFixture {
+        url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        subtitle_request: tokio_mpsc::UnboundedReceiver<String>,
+        release: Arc<Semaphore>,
+        task: JoinHandle<()>,
+    }
+
+    impl SubtitleFixture {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind subtitle fixture");
+            let address = listener.local_addr().expect("fixture address");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let captured = requests.clone();
+            let (request_tx, subtitle_request) = tokio_mpsc::unbounded_channel();
+            let release = Arc::new(Semaphore::new(0));
+            let task_release = release.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let captured = captured.clone();
+                    let request_tx = request_tx.clone();
+                    let release = task_release.clone();
+                    tokio::spawn(async move {
+                        serve(stream, captured, request_tx, release).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://{address}"),
+                requests,
+                subtitle_request,
+                release,
+                task,
+            }
+        }
+    }
+
+    async fn serve(
+        mut stream: TcpStream,
+        requests: Arc<Mutex<Vec<String>>>,
+        request_tx: tokio_mpsc::UnboundedSender<String>,
+        release: Arc<Semaphore>,
+    ) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let Ok(read) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end.saturating_add(content_length) {
+            let Ok(read) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let path = headers
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        if let Ok(mut captured) = requests.lock() {
+            captured.push(path.clone());
+        }
+
+        let (status, content_type, body): (u16, &str, Vec<u8>) =
+            if path.contains("/Users/AuthenticateByName") {
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "User": {"Id": "test-user", "Name": "test"},
+                        "AccessToken": "test-token",
+                    }))
+                    .expect("serialize auth response"),
+                )
+            } else if path.contains("/PlaybackInfo") {
+                (
+                    200,
+                    "application/json",
+                    serde_json::to_vec(&json!({
+                        "MediaSources": [{
+                            "Id": "source-1",
+                            "Container": "mp4",
+                            "SupportsDirectPlay": true,
+                            "SupportsDirectStream": true,
+                            "SupportsTranscoding": false,
+                            "DefaultSubtitleStreamIndex": 2,
+                            "MediaStreams": [
+                                {"Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080},
+                                {"Type": "Audio", "Codec": "aac", "Channels": 2, "Index": 1},
+                                {
+                                    "Type": "Subtitle",
+                                    "Codec": "srt",
+                                    "Index": 2,
+                                    "IsExternal": true,
+                                    "DeliveryMethod": "External",
+                                    "IsTextSubtitleStream": true,
+                                    "DisplayTitle": "English",
+                                    "Language": "eng"
+                                },
+                                {
+                                    "Type": "Subtitle",
+                                    "Codec": "srt",
+                                    "Index": 3,
+                                    "IsExternal": true,
+                                    "DeliveryMethod": "External",
+                                    "IsTextSubtitleStream": true,
+                                    "DisplayTitle": "French",
+                                    "Language": "fra"
+                                }
+                            ]
+                        }],
+                        "PlaySessionId": "play-session",
+                    }))
+                    .expect("serialize playback info"),
+                )
+            } else if path.contains("/Subtitles/") {
+                let _ = request_tx.send(path.clone());
+                let Ok(_permit) = release.acquire().await else {
+                    return;
+                };
+                (
+                    200,
+                    "application/x-subrip",
+                    b"1\n00:00:00,000 --> 00:00:01,000\nhello\n".to_vec(),
+                )
+            } else {
+                (404, "application/json", b"{}".to_vec())
+            };
+        let reason = match status {
+            200 => "OK",
+            404 => "Not Found",
+            _ => "Error",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+    }
+
+    async fn authenticated_client(base_url: &str) -> (JellyfinClient, jellyfin_api::Session) {
+        let client = JellyfinClient::new(
+            ClientConfig::new(base_url, "worker-test", "fixture", "device", "test")
+                .expect("valid fixture client config"),
+        )
+        .expect("construct fixture client");
+        let session = client
+            .authenticate("test", "test")
+            .await
+            .expect("authenticate to fixture");
+        (client, session)
+    }
+
+    #[tokio::test]
+    async fn prepared_playback_is_not_blocked_by_slow_external_subtitle_downloads() {
+        let mut fixture = SubtitleFixture::start().await;
+        let (client, session) = authenticated_client(&fixture.url).await;
+        let mut state = WorkerState {
+            client: Some(client),
+            session: Some(session),
+            ..WorkerState::default()
+        };
+        let (event_sender, mut events) = tokio_mpsc::channel(8);
+        let sink = WorkerSink::for_test(event_sender);
+
+        execute_command(
+            WorkerCommand::PlaybackInfo {
+                request_id: 7,
+                epoch: kattri_client_core::epoch::Epoch::NONE,
+                item_id: "item-1".into(),
+                is_audio: false,
+                request: Box::new(PlaybackInfoRequest::default()),
+            },
+            &mut state,
+            &sink,
+            "device",
+        )
+        .await;
+        let info = events.recv().await.expect("playback info event");
+        assert!(matches!(
+            info,
+            WorkerEvent::PlaybackInfoLoaded { request_id: 7, .. }
+        ));
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_command(
+                WorkerCommand::PreparePlayback {
+                    request_id: 8,
+                    negotiation_id: 7,
+                    item_id: "item-1".into(),
+                    source_index: 0,
+                    play_method: PlayMethod::DirectPlay,
+                    start_time_ticks: None,
+                    burn_in_subtitles: false,
+                    subtitle_stream_index_override: None,
+                    live_device_profile: None,
+                    live_tune_started_at: None,
+                },
+                &mut state,
+                &sink,
+                "device",
+            ),
+        )
+        .await
+        .expect("PlaybackPrepared must not wait for external subtitles");
+
+        let prepared = events.recv().await.expect("prepared event");
+        let WorkerEvent::PlaybackPrepared {
+            request_id,
+            item_id,
+            mut playback,
+        } = prepared
+        else {
+            panic!("expected PlaybackPrepared");
+        };
+        assert_eq!(request_id, 8);
+        assert_eq!(item_id, "item-1");
+        assert!(
+            playback.take_external_subtitles().is_empty(),
+            "prepared playback must not carry synchronously downloaded subtitles"
+        );
+
+        let requested =
+            tokio::time::timeout(Duration::from_secs(2), fixture.subtitle_request.recv())
+                .await
+                .expect("subtitle request should start after preparation")
+                .expect("subtitle request stream");
+        assert!(requested.contains("/Subtitles/2/Stream.srt"));
+
+        fixture.release.add_permits(1);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(event @ WorkerEvent::PlaybackExternalSubtitlesLoaded { .. }) => {
+                        break event;
+                    }
+                    Some(_) => {}
+                    None => panic!("worker event stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("external subtitle event");
+        let WorkerEvent::PlaybackExternalSubtitlesLoaded {
+            playback_generation,
+            item_id,
+            subtitles,
+        } = loaded
+        else {
+            unreachable!();
+        };
+        assert_eq!(playback_generation, 8);
+        assert_eq!(item_id, "item-1");
+        assert_eq!(subtitles.len(), 1);
+        assert!(subtitles[0].select);
+        assert!(!subtitles[0].user_choice);
+        assert_eq!(subtitles[0].language.as_deref(), Some("eng"));
+        let _ = std::fs::remove_file(&subtitles[0].path);
+
+        let next_request =
+            tokio::time::timeout(Duration::from_secs(2), fixture.subtitle_request.recv())
+                .await
+                .expect("remaining subtitle request should follow")
+                .expect("subtitle request stream");
+        assert!(next_request.contains("/Subtitles/3/Stream.srt"));
+        fixture.release.add_permits(1);
+        let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(event @ WorkerEvent::PlaybackExternalSubtitlesLoaded { .. }) => {
+                        break event;
+                    }
+                    Some(_) => {}
+                    None => panic!("worker event stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("second external subtitle event");
+        let WorkerEvent::PlaybackExternalSubtitlesLoaded {
+            playback_generation,
+            item_id,
+            subtitles,
+        } = loaded
+        else {
+            unreachable!();
+        };
+        assert_eq!(playback_generation, 8);
+        assert_eq!(item_id, "item-1");
+        assert_eq!(subtitles.len(), 1);
+        assert!(!subtitles[0].select);
+        assert!(!subtitles[0].user_choice);
+        assert_eq!(subtitles[0].language.as_deref(), Some("fra"));
+        let _ = std::fs::remove_file(&subtitles[0].path);
+
+        let paths = fixture.requests.lock().expect("fixture requests").clone();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("/Subtitles/2/Stream.srt"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.contains("/Subtitles/3/Stream.srt"))
+        );
+        fixture.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod devices_command_tests {
+    use super::{
+        ApiError, ApiWorker, CommandQueue, RemoteAuthExpired, RemoteControlAction,
+        RemoteControlKind, WorkerCommand, WorkerEvent, remote_control_outcome,
+        remote_sessions_outcome,
+    };
+    use jellyfin_api::ErrorClass;
+    use std::sync::{Arc, Mutex};
+
+    fn worker_with_command_receiver() -> (ApiWorker, Arc<CommandQueue>) {
+        let commands = Arc::new(CommandQueue::default());
+        let command_rx = commands.clone();
+        let (_events, event_rx) = tokio::sync::mpsc::channel(32);
+        (
+            ApiWorker {
+                commands,
+                events: Mutex::new(event_rx),
+                thread: None,
+                #[cfg(feature = "photo-counters")]
+                photo_decode_counters: Default::default(),
+            },
+            command_rx,
+        )
+    }
+
+    #[test]
+    fn list_and_control_commands_carry_their_request_and_target() {
+        let (worker, commands) = worker_with_command_receiver();
+        assert_eq!(worker.list_remote_sessions(7), Ok(()));
+        assert!(matches!(
+            commands.recv(),
+            Ok(WorkerCommand::ListRemoteSessions { request_id: 7 })
+        ));
+
+        let action = RemoteControlAction::Seek {
+            position: jellyfin_api::JellyfinTicks::from_ticks(42),
+        };
+        assert_eq!(
+            worker.remote_control(8, "target-session".to_owned(), action.clone()),
+            Ok(())
+        );
+        assert!(matches!(
+            commands.recv(),
+            Ok(WorkerCommand::RemoteControl {
+                request_id: 8,
+                target_session_id,
+                action: queued,
+            }) if target_session_id == "target-session" && queued == action
+        ));
+    }
+
+    #[test]
+    fn remote_control_kind_names_each_action() {
+        assert_eq!(
+            RemoteControlAction::PlayItem {
+                item_id: "item".to_owned(),
+                start_position_ticks: None,
+            }
+            .kind(),
+            RemoteControlKind::PlayItem
+        );
+        assert_eq!(RemoteControlAction::Pause.kind(), RemoteControlKind::Pause);
+        assert_eq!(
+            RemoteControlAction::Resume.kind(),
+            RemoteControlKind::Resume
+        );
+        assert_eq!(
+            RemoteControlAction::Seek {
+                position: jellyfin_api::JellyfinTicks::from_ticks(1),
+            }
+            .kind(),
+            RemoteControlKind::Seek
+        );
+    }
+
+    #[test]
+    fn a_list_failure_keeps_its_typed_error_class() {
+        let Ok(WorkerEvent::RemoteSessionsLoaded { request_id, result }) =
+            remote_sessions_outcome(3, Err(ApiError::HttpStatus(reqwest::StatusCode::NOT_FOUND)))
+        else {
+            panic!("expected a list event");
+        };
+        assert_eq!(request_id, 3);
+        assert_eq!(result, Err(ErrorClass::NotFound));
+    }
+
+    #[test]
+    fn command_failures_are_typed_and_never_local_playback() {
+        let cases = [
+            (ApiError::Forbidden, ErrorClass::Forbidden),
+            (
+                ApiError::HttpStatus(reqwest::StatusCode::NOT_FOUND),
+                ErrorClass::NotFound,
+            ),
+            (
+                ApiError::Unavailable {
+                    status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    retry_after: None,
+                },
+                ErrorClass::ServerUnavailable,
+            ),
+            (ApiError::Unreachable, ErrorClass::Offline),
+            (ApiError::Timeout, ErrorClass::Timeout),
+        ];
+        for (error, expected) in cases {
+            let Ok(WorkerEvent::RemoteControlFinished {
+                request_id,
+                target_session_id,
+                result,
+            }) = remote_control_outcome(4, "target".to_owned(), Err(error))
+            else {
+                panic!("expected a command event");
+            };
+            assert_eq!(request_id, 4);
+            assert_eq!(target_session_id, "target");
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[test]
+    fn an_expired_sign_in_resolves_to_reauthentication_instead_of_a_row_error() {
+        assert!(matches!(
+            remote_sessions_outcome(5, Err(ApiError::ReauthenticationRequired)),
+            Err(RemoteAuthExpired)
+        ));
+        assert!(matches!(
+            remote_control_outcome(
+                6,
+                "target".to_owned(),
+                Err(ApiError::ReauthenticationRequired)
+            ),
+            Err(RemoteAuthExpired)
+        ));
+    }
+
+    #[test]
+    fn a_successful_command_reports_the_target_and_no_playback() {
+        let Ok(WorkerEvent::RemoteControlFinished {
+            request_id,
+            target_session_id,
+            result,
+        }) = remote_control_outcome(9, "target".to_owned(), Ok(()))
+        else {
+            panic!("expected a command event");
+        };
+        assert_eq!(request_id, 9);
+        assert_eq!(target_session_id, "target");
+        assert_eq!(result, Ok(()));
     }
 }

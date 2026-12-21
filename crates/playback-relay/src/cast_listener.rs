@@ -31,9 +31,9 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::{
-    CAPABILITY_BYTES, RelayError, RelayHandle, RelayPlaybackUrl, TimeoutPolicy,
+    CAPABILITY_BYTES, HttpClient, RelayError, RelayHandle, RelayPlaybackUrl, TimeoutPolicy,
     constant_time_equal, copy_selected_headers, empty_response, random_hex,
-    selected_response_headers, spawn_server_thread_with_policy, start_relay,
+    selected_response_headers, spawn_server_thread_with_policy, start_relay_with_client,
 };
 
 /// Refusal reasons kept for the owner of a listener. The log is bounded so a
@@ -171,8 +171,19 @@ pub fn start_cast_media_listener(
     allowed_server_origin: &str,
     source_request: PlaybackSourceRequest,
 ) -> Result<(CastMediaUrl, CastMediaListener), CastListenerError> {
+    start_cast_media_listener_with_client(lan_address, allowed_server_origin, source_request, None)
+}
+
+/// Start the cast media listener using a pre-built upstream HTTP client, so a private CA
+/// and client identity configured for the Jellyfin server also apply to the cast relay.
+pub fn start_cast_media_listener_with_client(
+    lan_address: IpAddr,
+    allowed_server_origin: &str,
+    source_request: PlaybackSourceRequest,
+    http: Option<HttpClient>,
+) -> Result<(CastMediaUrl, CastMediaListener), CastListenerError> {
     check_cast_bind_address(lan_address)?;
-    let (relay_url, relay) = start_relay(allowed_server_origin, source_request)?;
+    let (relay_url, relay) = start_relay_with_client(allowed_server_origin, source_request, http)?;
     start_front(lan_address, None, relay_url, relay)
 }
 

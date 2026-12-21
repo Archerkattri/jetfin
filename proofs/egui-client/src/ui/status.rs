@@ -1,6 +1,6 @@
 //! Non-blocking connection notice shared by every client screen.
 
-use super::ui_text;
+use super::{direction, ui_text};
 use egui::{RichText, Ui};
 use jellyfin_api::ErrorClass;
 use kattri_i18n::ids;
@@ -15,7 +15,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     ui.horizontal(|ui| {
         ui.add_space(20.0);
         ui.label(RichText::new(message(class)).color(colors.text));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(direction::trailing(egui::Align::Center), |ui| {
             let action = if class == ErrorClass::AuthExpired {
                 ui_text(ids::STATUS_ACTION_SIGN_IN_AGAIN)
             } else {

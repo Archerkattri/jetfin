@@ -1,0 +1,21 @@
+Jetfin brings your Jellyfin media server to Android TV with a native interface built for the big screen and a remote control.
+
+Browse your movie, show and music libraries, open item details, and play media with the five-way D-pad. Select opens the on-screen keyboard in text fields, so you can enter a server address and sign in without a touchscreen or mouse. Playback is rendered by libmpv.
+
+Features
+
+- Native Rust and OpenGL interface; no WebView
+- D-pad navigation designed for TV remotes
+- Movies, shows, collections, music and Live TV browsing where supported by your Jellyfin server
+- On-screen keyboard for server addresses, usernames and passwords
+- Private app storage for settings and caches
+
+Requirements
+
+- A 64-bit ARM Android TV device running Android 9 (API 28) or newer with OpenGL ES 3.0
+- A Jellyfin server reachable from your TV
+- A TV device with the Leanback launcher; phones, tablets and Vega OS Fire TV devices are not supported by this package
+
+Notes
+
+Jetfin is an independent client and is not affiliated with or endorsed by the Jellyfin project. The app does not include media or host a Jellyfin server.

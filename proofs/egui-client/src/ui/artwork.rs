@@ -31,13 +31,14 @@ pub fn media_card_scaled(
     let poster_height = 188.0 * scale;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let art_rect = Rect::from_min_size(rect.min, egui::vec2(width, poster_height));
+    let radius = theme::corner_radius(theme::RADIUS_CARD);
     // A library page can hold a thousand cards; only the ones on screen are painted.
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
 
         if let Some(texture) = item.artwork_texture.as_ref() {
             painter.add(
-                egui::epaint::RectShape::filled(art_rect, CornerRadius::same(10), Color32::WHITE)
+                egui::epaint::RectShape::filled(art_rect, radius, Color32::WHITE)
                     .with_texture(texture.id(), cover_uv(texture.size_vec2(), art_rect.size())),
             );
         } else {
@@ -79,14 +80,14 @@ pub fn media_card_scaled(
         if response.has_focus() {
             painter.rect_stroke(
                 art_rect,
-                CornerRadius::same(10),
-                Stroke::new(2.5, colors.focus),
+                radius,
+                Stroke::new(theme::FOCUS_RING_WIDTH, colors.focus),
                 egui::StrokeKind::Inside,
             );
         } else if selected || response.hovered() {
             painter.rect_stroke(
                 art_rect,
-                CornerRadius::same(10),
+                radius,
                 Stroke::new(if selected { 2.0 } else { 1.5 }, colors.accent),
                 egui::StrokeKind::Inside,
             );
@@ -149,7 +150,7 @@ pub fn paint_artwork(painter: &egui::Painter, rect: Rect, art: ArtworkPalette) {
     }
     clipped.rect_filled(
         rect,
-        CornerRadius::same(10),
+        theme::corner_radius(theme::RADIUS_CARD),
         Color32::from_rgba_unmultiplied(0, 0, 0, 7),
     );
 }
@@ -200,7 +201,7 @@ fn rounded_rect_points(rect: Rect, radius: f32) -> Vec<egui::Pos2> {
 }
 
 fn paint_vertical_gradient(painter: &egui::Painter, rect: Rect, top: [u8; 3], bottom: [u8; 3]) {
-    let points = rounded_rect_points(rect, 10.0);
+    let points = rounded_rect_points(rect, theme::RADIUS_CARD);
     if points.len() < 3 || rect.height() <= 0.0 {
         return;
     }
@@ -250,6 +251,7 @@ fn horizon(painter: &egui::Painter, rect: Rect, art: ArtworkPalette) {
     );
     let radius = rect.width().min(rect.height()) * 0.24;
     painter.circle_filled(center, radius, theme::color(art.detail));
+    let bottom_radius = theme::corner_radius(theme::RADIUS_CARD);
     painter.rect_filled(
         Rect::from_min_max(
             egui::pos2(rect.left(), rect.top() + rect.height() * 0.62),
@@ -258,8 +260,8 @@ fn horizon(painter: &egui::Painter, rect: Rect, art: ArtworkPalette) {
         CornerRadius {
             nw: 0,
             ne: 0,
-            sw: 10,
-            se: 10,
+            sw: bottom_radius.sw,
+            se: bottom_radius.se,
         },
         Color32::from_rgba_unmultiplied(10, 22, 31, 150),
     );
@@ -336,7 +338,7 @@ fn peaks(painter: &egui::Painter, rect: Rect, art: ArtworkPalette) {
         egui::pos2(left + rect.width() * 0.55, base - rect.height() * 0.22),
         egui::pos2(right, rect.top() + rect.height() * 0.39),
     ];
-    append_bottom_rounded_corners(&mut back, rect, 10.0);
+    append_bottom_rounded_corners(&mut back, rect, theme::RADIUS_CARD);
     painter.add(egui::Shape::convex_polygon(
         back,
         theme::color(art.shape),
@@ -347,7 +349,7 @@ fn peaks(painter: &egui::Painter, rect: Rect, art: ArtworkPalette) {
         egui::pos2(left + rect.width() * 0.43, base - rect.height() * 0.58),
         egui::pos2(right, base - rect.height() * 0.12),
     ];
-    append_bottom_rounded_corners(&mut foreground, rect, 10.0);
+    append_bottom_rounded_corners(&mut foreground, rect, theme::RADIUS_CARD);
     painter.add(egui::Shape::convex_polygon(
         foreground,
         Color32::from_rgba_unmultiplied(8, 18, 25, 180),

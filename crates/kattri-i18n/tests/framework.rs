@@ -354,3 +354,59 @@ fn second_locale_file_changes_label_text() {
         "untranslated ids fall back to en-US"
     );
 }
+
+// ---- direction, templates and the RTL pseudo-locale ----
+
+#[test]
+fn direction_comes_from_the_requested_locale_even_when_text_falls_back() {
+    use kattri_i18n::Direction;
+
+    let en = match english() {
+        Ok(c) => c,
+        Err(err) => panic!("shipped catalog should parse: {err}"),
+    };
+    let mut rtl = match Translator::new(&locale("ar-XB"), std::slice::from_ref(&en)) {
+        Ok(t) => t,
+        Err(err) => panic!("translator should build: {err}"),
+    };
+    assert_eq!(rtl.direction(), Direction::Rtl);
+    assert_eq!(
+        rtl.text(ids::CONNECT_BUTTON_SUBMIT, &[]),
+        "Connect to Jellyfin",
+        "no Arabic catalog: the English text is used"
+    );
+    let ltr = match Translator::new(&locale("de-DE"), &[en]) {
+        Ok(t) => t,
+        Err(err) => panic!("translator should build: {err}"),
+    };
+    assert_eq!(ltr.direction(), Direction::Ltr);
+    assert_eq!(LocaleId::en_us().direction(), Direction::Ltr);
+    assert_eq!(locale("he-IL").direction(), Direction::Rtl);
+}
+
+#[test]
+fn template_returns_the_raw_source_from_the_winning_catalog() {
+    let en = catalog("en-US", "a = English {x}\nb = English B\n");
+    let de = catalog("de", "a = Deutsch {x}\n");
+    let translator = match Translator::new(&locale("de-AT"), &[en, de]) {
+        Ok(t) => t,
+        Err(err) => panic!("translator should build: {err}"),
+    };
+    assert_eq!(translator.template("a"), Some("Deutsch {x}"));
+    assert_eq!(translator.template("b"), Some("English B"));
+    assert_eq!(translator.template("missing"), None);
+}
+
+#[test]
+fn rtl_pseudo_catalog_covers_every_pilot_id_with_a_valid_template() {
+    let pseudo = match kattri_i18n::pseudo_rtl() {
+        Ok(c) => c,
+        Err(err) => panic!("pseudo catalog should build: {err}"),
+    };
+    assert_eq!(pseudo.locale(), &LocaleId::pseudo_rtl());
+    assert_eq!(pseudo.direction(), kattri_i18n::Direction::Rtl);
+    for id in ids::ALL {
+        let template = pseudo.get(id).unwrap_or_else(|| panic!("{id} missing"));
+        validate(template).unwrap_or_else(|err| panic!("{id}: {err}"));
+    }
+}

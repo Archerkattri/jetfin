@@ -10,24 +10,24 @@ pub mod cast_listener;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
-    future::IntoFuture,
     hash::{Hash, Hasher},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener},
     ops::Range,
-    sync::{Arc, Mutex, mpsc},
-    thread::{self, JoinHandle as ThreadJoinHandle},
+    sync::{Arc, Mutex, OnceLock, mpsc},
+    thread,
     time::Duration,
 };
 
 use axum::{
     Router,
     body::Body,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Request as ExtractedRequest, State},
     http::{
         HeaderMap, Method, Request, Response, StatusCode,
         header::{self, HeaderName, HeaderValue},
     },
+    middleware::{self, Next},
     routing::any,
 };
 use futures_util::{Stream, StreamExt, stream};
@@ -36,9 +36,9 @@ pub use reqwest::Client as HttpClient;
 use reqwest::redirect::Policy;
 use thiserror::Error;
 use tokio::{
-    runtime::Builder as RuntimeBuilder,
-    sync::oneshot,
-    time::{Instant, timeout},
+    runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle},
+    sync::watch,
+    time::timeout,
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -77,17 +77,142 @@ impl TimeoutPolicy {
 /// intentionally usable by a local media engine; its `Debug` representation
 /// is redacted and its storage is zeroized on drop.
 pub fn build_relay_http_client() -> Result<HttpClient, RelayError> {
-    build_relay_http_client_with_timeout(TimeoutPolicy::DEFAULT.read_idle)
+    shared_relay_http_client(TimeoutPolicy::DEFAULT.read_idle, None, None)
 }
 
-fn build_relay_http_client_with_timeout(read_idle: Duration) -> Result<HttpClient, RelayError> {
-    HttpClient::builder()
+/// Build a relay client carrying the configured private CA and client identity for mTLS
+/// servers. The client is cached by TLS material so switching servers cannot reuse the old
+/// trust configuration.
+pub fn build_relay_http_client_with_tls(
+    custom_ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
+) -> Result<HttpClient, RelayError> {
+    shared_relay_http_client(
+        TimeoutPolicy::DEFAULT.read_idle,
+        custom_ca_pem,
+        client_identity_pem,
+    )
+}
+
+fn pem_has_label(pem: &[u8], label: &[u8]) -> bool {
+    pem.windows(label.len()).any(|window| window == label)
+}
+
+fn build_relay_http_client_with_timeout(
+    read_idle: Duration,
+    custom_ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
+) -> Result<HttpClient, RelayError> {
+    let mut builder = HttpClient::builder()
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(read_idle)
+        .read_timeout(read_idle);
+    if let Some(pem) = custom_ca_pem {
+        if !pem_has_label(pem, b"BEGIN CERTIFICATE") {
+            return Err(RelayError::ClientInitialization);
+        }
+        let certificate =
+            reqwest::Certificate::from_pem(pem).map_err(|_| RelayError::ClientInitialization)?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    if let Some(pem) = client_identity_pem {
+        if !pem_has_label(pem, b"BEGIN CERTIFICATE") || !pem_has_label(pem, b"PRIVATE KEY") {
+            return Err(RelayError::ClientInitialization);
+        }
+        let identity =
+            reqwest::Identity::from_pem(pem).map_err(|_| RelayError::ClientInitialization)?;
+        builder = builder.identity(identity);
+    }
+    builder
         .build()
         .map_err(|_| RelayError::ClientInitialization)
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct RelayClientKey {
+    read_idle: Duration,
+    ca_hash: u64,
+    identity_hash: u64,
+}
+
+fn pem_hash(pem: Option<&[u8]>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    pem.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// One long-lived runtime hosts every relay session and its pooled HTTP client.
+/// Rebuilding a runtime per playback discarded pooled connections and could reuse
+/// connections whose driver task belonged to a dead runtime.
+struct SharedRelayRuntime {
+    handle: RuntimeHandle,
+    clients: Mutex<HashMap<RelayClientKey, HttpClient>>,
+}
+
+fn shared_relay_runtime() -> Result<&'static SharedRelayRuntime, RelayError> {
+    static SHARED_RUNTIME: OnceLock<Result<SharedRelayRuntime, RelayError>> = OnceLock::new();
+    let runtime = SHARED_RUNTIME.get_or_init(|| {
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let _runtime_thread = thread::Builder::new()
+            .name("jellyfin-playback-relay-runtime".to_owned())
+            .spawn(move || {
+                let runtime = match RuntimeBuilder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(_) => {
+                        let _ = ready_sender.send(Err(RelayError::RuntimeInitialization));
+                        return;
+                    }
+                };
+                let handle = runtime.handle().clone();
+                if ready_sender.send(Ok(handle)).is_err() {
+                    return;
+                }
+                runtime.block_on(std::future::pending::<()>());
+            })
+            .map_err(|_| RelayError::ThreadStartFailed)?;
+        match ready_receiver.recv() {
+            Ok(Ok(handle)) => Ok(SharedRelayRuntime {
+                handle,
+                clients: Mutex::new(HashMap::new()),
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(RelayError::ServerFailed),
+        }
+    });
+    match runtime {
+        Ok(runtime) => Ok(runtime),
+        Err(RelayError::RuntimeInitialization) => Err(RelayError::RuntimeInitialization),
+        Err(RelayError::ThreadStartFailed) => Err(RelayError::ThreadStartFailed),
+        Err(_) => Err(RelayError::ServerFailed),
+    }
+}
+
+fn shared_relay_http_client(
+    read_idle: Duration,
+    custom_ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
+) -> Result<HttpClient, RelayError> {
+    let runtime = shared_relay_runtime()?;
+    let key = RelayClientKey {
+        read_idle,
+        ca_hash: pem_hash(custom_ca_pem),
+        identity_hash: pem_hash(client_identity_pem),
+    };
+    if let Ok(clients) = runtime.clients.lock()
+        && let Some(client) = clients.get(&key)
+    {
+        return Ok(client.clone());
+    }
+    let client = {
+        let _entered = runtime.handle.enter();
+        build_relay_http_client_with_timeout(read_idle, custom_ca_pem, client_identity_pem)?
+    };
+    let mut clients = runtime
+        .clients
+        .lock()
+        .map_err(|_| RelayError::ClientInitialization)?;
+    Ok(clients.entry(key).or_insert(client).clone())
 }
 
 /// Start one isolated relay for a negotiated source.
@@ -171,6 +296,54 @@ where
     spawn_server_thread_with_policy_and_client(listener, timeout_policy, None, router_factory)
 }
 
+async fn wait_for_shutdown(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn cancel_on_shutdown(
+    State(cancel): State<watch::Receiver<bool>>,
+    request: ExtractedRequest,
+    next: Next,
+) -> Response<Body> {
+    let mut cancel = cancel;
+    let response = tokio::select! {
+        response = next.run(request) => response,
+        _ = wait_for_shutdown(&mut cancel) => {
+            return empty_response(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    let (parts, body) = response.into_parts();
+    let body_stream = body.into_data_stream();
+    let cancel_stream = stream::unfold(
+        (body_stream, cancel, false),
+        |(mut body_stream, mut cancel, cancelled)| async move {
+            if cancelled {
+                return None;
+            }
+            let item = tokio::select! {
+                item = body_stream.next() => item.map(|result| {
+                    result.map_err(|_| io::Error::other("relay response stream failed"))
+                }),
+                _ = wait_for_shutdown(&mut cancel) => {
+                    return Some((
+                        Err(io::Error::other("relay is shutting down")),
+                        (body_stream, cancel, true),
+                    ));
+                }
+            };
+            item.map(|item| (item, (body_stream, cancel, false)))
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(cancel_stream))
+}
+
 fn spawn_server_thread_with_policy_and_client<F>(
     listener: StdTcpListener,
     timeout_policy: TimeoutPolicy,
@@ -183,65 +356,58 @@ where
     listener
         .set_nonblocking(true)
         .map_err(|_| RelayError::BindFailed)?;
-    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
+    let runtime = shared_relay_runtime()?;
+    let client = match http {
+        Some(client) => client,
+        None => shared_relay_http_client(timeout_policy.read_idle, None, None)?,
+    };
+    let (shutdown_sender, _) = watch::channel(false);
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-    let thread = thread::Builder::new()
-        .name("jellyfin-playback-relay".to_owned())
-        .spawn(move || {
-            let runtime = match RuntimeBuilder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(_) => {
-                    let _ = ready_sender.send(Err(RelayError::RuntimeInitialization));
-                    return Err(RelayError::RuntimeInitialization);
-                }
-            };
-
-            runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
-                    Err(_) => {
-                        let _ = ready_sender.send(Err(RelayError::BindFailed));
-                        return Err(RelayError::BindFailed);
-                    }
-                };
-                let client = match http {
-                    Some(client) => client,
-                    None => match build_relay_http_client_with_timeout(timeout_policy.read_idle) {
-                        Ok(client) => client,
-                        Err(_) => {
-                            let _ = ready_sender.send(Err(RelayError::ClientInitialization));
-                            return Err(RelayError::ClientInitialization);
-                        }
-                    },
-                };
-                let router = router_factory(client);
-                let server = axum::serve(
-                    listener,
-                    router.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .into_future();
-                if ready_sender.send(Ok(())).is_err() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = server => result.map_err(|_| RelayError::ServerFailed),
-                    _ = shutdown_receiver => Ok(()),
-                }
-            })
-        })
-        .map_err(|_| RelayError::ThreadStartFailed)?;
+    let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
+    let cancel_receiver = shutdown_sender.subscribe();
+    let shutdown_receiver = shutdown_sender.subscribe();
+    let relay_task = runtime.handle.spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(_) => {
+                let _ = ready_sender.send(Err(RelayError::BindFailed));
+                let _ = completion_sender.send(Err(RelayError::BindFailed));
+                return;
+            }
+        };
+        let router = router_factory(client).layer(middleware::from_fn_with_state(
+            cancel_receiver,
+            cancel_on_shutdown,
+        ));
+        let mut shutdown_receiver = shutdown_receiver;
+        let shutdown_signal = async move {
+            wait_for_shutdown(&mut shutdown_receiver).await;
+        };
+        let server = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal);
+        if ready_sender.send(Ok(())).is_err() {
+            let _ = completion_sender.send(Ok(()));
+            return;
+        }
+        let result = server.await.map_err(|_| RelayError::ServerFailed);
+        let _ = completion_sender.send(result);
+    });
 
     match ready_receiver.recv() {
         Ok(Ok(())) => Ok(RelayHandle {
             shutdown_sender: Some(shutdown_sender),
-            thread: Some(thread),
+            completion: Some(completion_receiver),
+            task: Some(relay_task),
         }),
         Ok(Err(error)) => {
-            let _ = thread.join();
+            let _ = completion_receiver.recv();
             Err(error)
         }
         Err(_) => {
-            let _ = thread.join();
+            let _ = completion_receiver.recv();
             Err(RelayError::ServerFailed)
         }
     }
@@ -270,35 +436,49 @@ impl fmt::Debug for RelayPlaybackUrl {
     }
 }
 
-/// Owns the relay thread and runtime. Dropping the handle requests shutdown;
-/// call [`RelayHandle::shutdown`] to stop it and join the serving thread.
+/// Owns one relay session task on the shared relay runtime. Dropping the handle
+/// requests shutdown; call [`RelayHandle::shutdown`] to stop it and wait for the
+/// listener and outstanding requests to be cancelled.
 pub struct RelayHandle {
-    shutdown_sender: Option<oneshot::Sender<()>>,
-    thread: Option<ThreadJoinHandle<Result<(), RelayError>>>,
+    shutdown_sender: Option<watch::Sender<bool>>,
+    completion: Option<mpsc::Receiver<Result<(), RelayError>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RelayHandle {
-    /// Stop the local listener and cancel outstanding relay requests.
+    /// Stop the local listener and cancel outstanding relay requests. If a downstream client
+    /// stops reading and blocks graceful connection shutdown, force-cancel the server task so
+    /// the listener and sockets are released promptly instead of hanging for the full timeout.
     pub fn shutdown(mut self) -> Result<(), RelayError> {
         if let Some(sender) = self.shutdown_sender.take() {
-            let _ = sender.send(());
+            let _ = sender.send(true);
         }
-        let Some(thread) = self.thread.take() else {
+        let Some(completion) = self.completion.take() else {
             return Ok(());
         };
-        match thread.join() {
+        match completion.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(error),
-            _ => Err(RelayError::ShutdownFailed),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+                // Wait for cancellation to drop the task and its sockets; a disconnected
+                // channel confirms that outcome.
+                let _ = completion.recv_timeout(Duration::from_secs(1));
+                Ok(())
+            }
         }
     }
 
-    /// Test-only inert handle with no backing relay thread.
+    /// Test-only inert handle with no backing relay session.
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test() -> Self {
         Self {
             shutdown_sender: None,
-            thread: None,
+            completion: None,
+            task: None,
         }
     }
 }
@@ -306,7 +486,7 @@ impl RelayHandle {
 impl Drop for RelayHandle {
     fn drop(&mut self) {
         if let Some(sender) = self.shutdown_sender.take() {
-            let _ = sender.send(());
+            let _ = sender.send(true);
         }
     }
 }
@@ -562,7 +742,6 @@ async fn relay_handler(
         return empty_response(StatusCode::BAD_GATEWAY);
     };
 
-    let response_deadline = Instant::now() + state.timeout_policy.response_start;
     let upstream = match timeout(
         state.timeout_policy.response_start,
         state
@@ -645,18 +824,7 @@ async fn relay_handler(
         return response;
     }
     let selected_headers = selected_response_headers(upstream.headers());
-    let mut upstream_stream = upstream.bytes_stream();
-    let first_chunk_timeout = response_deadline.saturating_duration_since(Instant::now());
-    let first_chunk = match timeout(first_chunk_timeout, upstream_stream.next()).await {
-        Ok(Some(Ok(chunk))) => Some(Ok(chunk)),
-        Ok(Some(Err(error))) if error.is_timeout() => {
-            return response_for_error(RelayError::UpstreamTimeout);
-        }
-        Ok(Some(Err(_))) => return response_for_error(RelayError::UpstreamUnavailable),
-        Ok(None) => None,
-        Err(_) => return response_for_error(RelayError::UpstreamTimeout),
-    };
-    let upstream_stream = stream::iter(first_chunk).chain(upstream_stream);
+    let upstream_stream = upstream.bytes_stream();
     if is_manifest {
         let content_type = selected_headers.get(header::CONTENT_TYPE).cloned();
         let body = match read_limited_manifest(upstream_stream).await {
@@ -812,7 +980,7 @@ fn validate_source_headers(
         }
         let name = HeaderName::from_bytes(raw_name.as_bytes())
             .map_err(|_| RelayError::InvalidSourceHeader)?;
-        if forbidden_source_header(&name) || !names.insert(name.clone()) {
+        if source_header_refused(&name, raw_value) || !names.insert(name.clone()) {
             return Err(RelayError::InvalidSourceHeader);
         }
         if name == header::AUTHORIZATION {
@@ -847,8 +1015,18 @@ fn forbidden_source_header(name: &HeaderName) -> bool {
             | "upgrade"
             | "content-length"
             | "expect"
-            | "accept-encoding"
     )
+}
+
+/// Whether a server-required header cannot be forwarded safely by the relay.
+///
+/// The relay owns the upstream request framing, so hop-by-hop and routing headers are
+/// refused. It also always sends `Accept-Encoding: identity` so manifest rewriting sees
+/// uncompressed bodies; a requirement for identity is therefore satisfiable, but any other
+/// encoding value is refused instead of being silently overridden.
+fn source_header_refused(name: &HeaderName, value: &str) -> bool {
+    forbidden_source_header(name)
+        || (name == header::ACCEPT_ENCODING && !value.trim().eq_ignore_ascii_case("identity"))
 }
 
 async fn read_limited_manifest<S, B>(mut stream: S) -> Result<Zeroizing<Vec<u8>>, RelayError>
@@ -919,18 +1097,16 @@ fn parse_allowed_origin(value: &str) -> Result<Url, RelayError> {
     Ok(origin)
 }
 
-/// Return whether a host names the loopback interface, a local network name,
-/// or a private or link-local address.
+/// Return whether a host names the loopback interface, a localhost name,
+/// or a private or link-local address. `.local` is not local: any LAN peer
+/// can answer mDNS.
 fn is_local_network_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
     let lowercase = host.to_ascii_lowercase();
-    if lowercase == "localhost"
-        || lowercase.ends_with(".localhost")
-        || lowercase.ends_with(".local")
-    {
+    if lowercase == "localhost" || lowercase.ends_with(".localhost") {
         return true;
     }
     match host.parse::<IpAddr>() {
@@ -973,6 +1149,7 @@ fn rewrite_manifest(
         return Err(RelayError::ManifestTooLarge);
     }
     let text = std::str::from_utf8(bytes).map_err(|_| RelayError::InvalidManifest)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let base_url = Url::parse(playlist_url.as_str()).map_err(|_| RelayError::InvalidManifest)?;
     validate_upstream_url(&base_url, allowed_origin).map_err(|_| RelayError::InvalidManifest)?;
 
@@ -1344,7 +1521,7 @@ fn constant_time_equal(left: &str, right: &str) -> bool {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use tokio::time::sleep;
+    use tokio::{sync::oneshot, time::sleep};
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 
@@ -1503,6 +1680,43 @@ mod tests {
             .no_proxy()
             .build()
             .expect("fixture HTTP client")
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_when_downstream_client_stops_reading() {
+        use std::io::Write;
+
+        let router = Router::new().route(
+            "/large",
+            axum::routing::get(|| async {
+                let chunks = (0..512).map(|_| Ok::<_, io::Error>(vec![b'x'; 64 * 1024]));
+                Response::new(Body::from_stream(stream::iter(chunks)))
+            }),
+        );
+        let (url, relay, upstream) =
+            start_timeout_fixture(router, "large", TimeoutPolicy::DEFAULT).await;
+        let address = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .expect("fixture URL has an authority");
+        let request_path = &url[url.find("/r/").expect("fixture path")..];
+        let mut client = std::net::TcpStream::connect(address).expect("raw fixture client");
+        write!(
+            client,
+            "GET {request_path} HTTP/1.1\r\nHost: {address}\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .expect("write fixture request");
+        // Do not read the response: the large body fills the socket buffer and backpressures
+        // the relay connection until shutdown has to cancel it.
+        sleep(Duration::from_millis(400)).await;
+        let started = std::time::Instant::now();
+        relay.shutdown().expect("forced shutdown should succeed");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "shutdown should not wait for the stalled peer"
+        );
+        drop(client);
+        upstream.abort();
     }
 
     #[tokio::test]
@@ -1706,7 +1920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_first_body_chunk_fails_within_response_start_deadline() {
+    async fn headers_return_before_a_stalled_first_body_chunk_and_body_errors_stream() {
         let router = Router::new().route(
             "/body",
             axum::routing::get(|| async {
@@ -1717,16 +1931,23 @@ mod tests {
             }),
         );
         let policy = TimeoutPolicy {
-            response_start: Duration::from_millis(150),
-            read_idle: Duration::from_millis(500),
+            response_start: Duration::from_millis(500),
+            read_idle: Duration::from_millis(150),
         };
         let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
 
         let response = timeout(Duration::from_secs(2), fixture_client().get(url).send())
             .await
-            .expect("relay should bound the stalled first body chunk")
-            .expect("relay should return a gateway response");
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            .expect("headers should be returned without waiting for the first body chunk")
+            .expect("relay should return upstream headers");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_result = timeout(Duration::from_secs(2), response.bytes())
+            .await
+            .expect("idle timeout should bound the stalled first body chunk");
+        assert!(
+            body_result.is_err(),
+            "a stalled upstream body must surface as a stream error"
+        );
 
         relay.shutdown().expect("relay fixture should stop");
         upstream.abort();
@@ -1985,15 +2206,19 @@ mod tests {
 
     #[tokio::test]
     async fn long_stream_completes_when_each_read_arrives_within_idle_window() {
+        const CHUNK_COUNT: u8 = 12;
+        const CHUNK_DELAY: Duration = Duration::from_millis(100);
+        const IDLE_WINDOW: Duration = Duration::from_secs(1);
+
         let router = Router::new().route(
             "/body",
             axum::routing::get(|| async {
                 let chunks = stream::unfold(0_u8, |index| async move {
-                    if index == 5 {
+                    if index == CHUNK_COUNT {
                         return None;
                     }
                     if index > 0 {
-                        sleep(Duration::from_millis(75)).await;
+                        sleep(CHUNK_DELAY).await;
                     }
                     Some((Ok::<_, io::Error>(vec![b'a' + index]), index + 1))
                 });
@@ -2001,12 +2226,13 @@ mod tests {
             }),
         );
         let policy = TimeoutPolicy {
-            response_start: Duration::from_millis(500),
-            read_idle: Duration::from_millis(200),
+            response_start: Duration::from_secs(2),
+            // The full body outlasts this budget while each planned gap is much shorter.
+            read_idle: IDLE_WINDOW,
         };
         let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
 
-        let response = timeout(Duration::from_secs(3), async {
+        let response = timeout(Duration::from_secs(5), async {
             fixture_client()
                 .get(url)
                 .send()
@@ -2018,7 +2244,7 @@ mod tests {
         })
         .await
         .expect("total stream duration may exceed the idle window");
-        assert_eq!(&response[..], b"abcde");
+        assert_eq!(&response[..], b"abcdefghijkl");
 
         relay.shutdown().expect("relay fixture should stop");
         upstream.abort();
@@ -2387,6 +2613,26 @@ mod tests {
     }
 
     #[test]
+    fn required_accept_encoding_is_limited_to_identity_the_relay_sends() {
+        let accept_encoding = HeaderName::from_static("accept-encoding");
+        assert!(!source_header_refused(&accept_encoding, "identity"));
+        assert!(!source_header_refused(&accept_encoding, " Identity "));
+        assert!(source_header_refused(&accept_encoding, "gzip"));
+        assert!(source_header_refused(
+            &HeaderName::from_static("connection"),
+            "keep-alive"
+        ));
+
+        let source_headers = vec![SecretHeader {
+            name: accept_encoding,
+            value: Zeroizing::new("identity".to_owned()),
+        }];
+        let forwarded = upstream_request_headers(&HeaderMap::new(), &source_headers)
+            .expect("identity accept-encoding is forwardable");
+        assert_eq!(forwarded.get(header::ACCEPT_ENCODING).unwrap(), "identity");
+    }
+
+    #[test]
     fn accepts_only_an_origin_without_path_or_credentials() {
         assert!(parse_allowed_origin("https://jellyfin.example:8920/").is_ok());
         assert!(parse_allowed_origin("https://jellyfin.example:8920/base/").is_err());
@@ -2445,6 +2691,112 @@ mod tests {
         handle
             .shutdown()
             .expect("owned runtime should stop and join");
+    }
+
+    #[tokio::test]
+    async fn consecutive_relay_sessions_reuse_the_shared_runtime_client_and_connection() {
+        let observed_peers = Arc::new(Mutex::new(Vec::new()));
+        let upstream_listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind upstream fixture");
+        let upstream_port = upstream_listener
+            .local_addr()
+            .expect("upstream fixture address")
+            .port();
+        let upstream_router = Router::new().route(
+            "/media.mkv",
+            axum::routing::get({
+                let observed_peers = Arc::clone(&observed_peers);
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+                    let observed_peers = Arc::clone(&observed_peers);
+                    async move {
+                        if let Ok(mut peers) = observed_peers.lock() {
+                            peers.push(peer);
+                        }
+                        Response::new(Body::from("shared-runtime-media"))
+                    }
+                }
+            }),
+        );
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(
+                upstream_listener,
+                upstream_router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("upstream fixture should serve");
+        });
+
+        let allowed_origin = Url::parse(&format!("http://127.0.0.1:{upstream_port}/"))
+            .expect("valid upstream origin");
+        let upstream_url = allowed_origin
+            .join("media.mkv")
+            .expect("valid upstream media URL");
+        for _ in 0..2 {
+            let mut aliases = AliasTable::default();
+            let resource_id = aliases
+                .insert_initial(SecretUrl::from_url(upstream_url.clone()))
+                .expect("create media alias");
+            let capability = random_hex(CAPABILITY_BYTES).expect("random test capability");
+            let route_capability = capability.clone();
+            let route_origin = allowed_origin.clone();
+            let relay_listener = StdTcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+                .expect("bind relay fixture");
+            let relay_port = relay_listener
+                .local_addr()
+                .expect("relay fixture address")
+                .port();
+            let relay_handle = spawn_server_thread_with_policy(
+                relay_listener,
+                TimeoutPolicy::DEFAULT,
+                move |client| {
+                    let state = Arc::new(RelayState {
+                        allowed_origin: route_origin,
+                        capability: route_capability,
+                        aliases: Mutex::new(aliases),
+                        source_headers: Vec::new(),
+                        client,
+                        timeout_policy: TimeoutPolicy::DEFAULT,
+                    });
+                    Router::new()
+                        .route("/r/{capability}/{resource_id}", any(relay_handler))
+                        .with_state(state)
+                },
+            )
+            .expect("relay fixture should start");
+            let relay_url = format!(
+                "http://127.0.0.1:{relay_port}/r/{}/{resource_id}",
+                capability.as_str()
+            );
+            let body = timeout(Duration::from_secs(2), async {
+                let response = fixture_client()
+                    .get(relay_url)
+                    .send()
+                    .await
+                    .expect("relay request should complete");
+                assert_eq!(response.status(), StatusCode::OK);
+                response
+                    .bytes()
+                    .await
+                    .expect("relay body should be readable")
+            })
+            .await
+            .expect("relay session should not hang on a stale runtime");
+            assert_eq!(&body[..], b"shared-runtime-media");
+            relay_handle.shutdown().expect("relay fixture should stop");
+            sleep(Duration::from_millis(20)).await;
+        }
+
+        let peers = observed_peers
+            .lock()
+            .expect("observed upstream peers")
+            .clone();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(
+            peers[0], peers[1],
+            "consecutive sessions should reuse the shared client's pooled upstream connection"
+        );
+        upstream_task.abort();
     }
 
     #[tokio::test]

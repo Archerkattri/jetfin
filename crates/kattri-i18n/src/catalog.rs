@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::I18nError;
+use crate::direction::Direction;
 use crate::locale::LocaleId;
 use crate::template;
 
@@ -63,6 +64,11 @@ impl Catalog {
 
     pub fn locale(&self) -> &LocaleId {
         &self.locale
+    }
+
+    /// Writing direction of this catalog's locale.
+    pub fn direction(&self) -> Direction {
+        self.locale.direction()
     }
 
     pub fn len(&self) -> usize {

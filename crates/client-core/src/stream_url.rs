@@ -237,13 +237,10 @@ fn valid_hostname(host: &str) -> bool {
         })
 }
 
-/// Same rule as `servers.rs`: localhost names, `.localhost` and `.local` names, and loopback,
-/// private, or link-local addresses.
+/// Same rule as `servers.rs`: localhost names, `.localhost` names, and loopback,
+/// private, or link-local addresses. `.local` is not local: any LAN peer can answer mDNS.
 fn is_local_host(host: &Host) -> bool {
-    if host.text == "localhost"
-        || host.text.ends_with(".localhost")
-        || host.text.ends_with(".local")
-    {
+    if host.text == "localhost" || host.text.ends_with(".localhost") {
         return true;
     }
     match host.ip {
@@ -309,7 +306,6 @@ mod tests {
             "http://172.20.1.9/",
             "http://192.168.1.20:8096/",
             "http://169.254.10.10/",
-            "http://jellyfin.local/",
             "http://app.localhost/",
             "http://[::1]:8096/",
             "http://[fd00::5]/",
@@ -322,6 +318,7 @@ mod tests {
             "http://8.8.8.8/",
             "http://172.32.0.1/",
             "http://[2001:db8::1]/",
+            "http://jellyfin.local/",
             "http://jellyfin/",
         ] {
             assert_eq!(

@@ -1,5 +1,5 @@
 //! Downloads page: one row per download job with its state, an optional notice,
-//! and pause and resume controls.
+//! and play, pause and resume controls.
 //!
 //! The page is a view. It performs no disk or network I/O. A click becomes a
 //! [`DownloadIntent`] for the caller to send to the worker. The button rules
@@ -14,17 +14,37 @@ use kattri_client_core::downloads::{DownloadJob, DownloadState};
 use kattri_downloads::messages::Notice;
 use kattri_i18n::ids;
 
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 
 /// Rows laid out by one call to [`show`]. The job list comes from the caller, so it is bounded.
 pub(crate) const MAX_ROWS: usize = 200;
 /// Titles come from the server. Long names are cut so one row cannot take the page.
 const MAX_TITLE_CHARS: usize = 256;
+/// Shown when a row was saved without a user: Play would have no proven owner.
+const OWNER_UNKNOWN_HINT: &str = "Download again";
+/// Shown when another account owns the row and is signed in.
+const SIGN_OUT_HINT: &str = "Sign out to play this download";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadAction {
+    Play,
     Pause,
     Resume,
+}
+
+/// The saved owner of the row a control belongs to. Owned, because an intent outlives the row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowOwner {
+    pub server_id: String,
+    /// `None` only for a job saved before user ownership was recorded.
+    pub user_id: Option<String>,
+}
+
+/// The signed-in account, when one exists, for comparing with a row's saved owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SessionOwner<'a> {
+    pub server_id: &'a str,
+    pub user_id: &'a str,
 }
 
 /// A control the user pressed. The caller forwards it to the worker. Public because the app's
@@ -33,18 +53,32 @@ pub enum DownloadAction {
 pub struct DownloadIntent {
     pub id: String,
     pub action: DownloadAction,
+    /// The saved owner of the row. A play intent is never built from an item ID alone.
+    pub owner: RowOwner,
 }
 
 /// One job as the page shows it. Borrowed from the caller; no URL is carried here.
 pub(crate) struct DownloadRow<'a> {
     pub id: &'a str,
     pub title: &'a str,
+    /// The saved server and user of the download.
+    pub server_id: &'a str,
+    pub user_id: Option<&'a str>,
     pub job: &'a DownloadJob,
     /// True while a transfer thread owns the job.
     pub running: bool,
     pub notice: Option<Notice>,
     /// Exact failure text, shown when a job is in `Failed`.
     pub failure: Option<&'static str>,
+}
+
+impl DownloadRow<'_> {
+    fn owner(&self) -> RowOwner {
+        RowOwner {
+            server_id: self.server_id.to_owned(),
+            user_id: self.user_id.map(str::to_owned),
+        }
+    }
 }
 
 /// The text shown for one job, computed without any UI state.
@@ -57,6 +91,7 @@ pub(crate) struct StatusLines {
 /// Which buttons a row offers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Controls {
+    pub play: bool,
     pub pause: bool,
     pub resume: bool,
 }
@@ -96,29 +131,49 @@ pub(crate) fn status_lines(state: DownloadState, notice: Option<Notice>) -> Stat
 /// clones and leave the job unchanged.
 pub(crate) fn controls(job: &DownloadJob, running: bool) -> Controls {
     Controls {
+        // Play is only offered for an idle committed job. The manager still re-checks the
+        // file, and refuses an incomplete or damaged one with an explicit reason.
+        play: !running && job.snapshot().state == DownloadState::Committed,
         pause: running || can_pause(job),
         resume: !running && can_resume(job),
     }
 }
 
 fn can_pause(job: &DownloadJob) -> bool {
-    job.clone().pause().is_ok()
+    matches!(
+        job.snapshot().state,
+        DownloadState::Negotiating | DownloadState::Downloading
+    ) && job.clone().pause().is_ok()
 }
 
 fn can_resume(job: &DownloadJob) -> bool {
-    job.clone().resume().is_ok()
+    match job.snapshot().state {
+        DownloadState::Paused => job.clone().resume().is_ok(),
+        DownloadState::NeedsAuth => job.clone().credentials_restored().is_ok(),
+        DownloadState::Verifying => job.clone().restart_verification().is_ok(),
+        DownloadState::Queued => true,
+        _ => false,
+    }
 }
 
-/// Applies a pause or resume through the existing `DownloadJob` transitions. The page only
-/// builds intents, so the tests use this to check the button rules against the model.
+/// Applies a pause or resume the same way the worker will. The page only builds intents,
+/// so the tests use this to check the button rules against the model: a resumed job may be
+/// queued already, waiting for credentials, or restored in `Verifying`.
 #[cfg(test)]
 pub(crate) fn apply_action(
     job: &mut DownloadJob,
     action: DownloadAction,
 ) -> Result<(), DownloadTransitionError> {
     match action {
+        // Play hands the file to the player; it does not change the job.
+        DownloadAction::Play => Ok(()),
         DownloadAction::Pause => job.pause(),
-        DownloadAction::Resume => job.resume(),
+        DownloadAction::Resume => match job.snapshot().state {
+            DownloadState::Queued => Ok(()),
+            DownloadState::NeedsAuth => job.credentials_restored(),
+            DownloadState::Verifying => job.restart_verification(),
+            _ => job.resume(),
+        },
     }
 }
 
@@ -126,68 +181,146 @@ fn display_title(title: &str) -> String {
     title.chars().take(MAX_TITLE_CHARS).collect()
 }
 
-pub(crate) fn show(ui: &mut Ui, rows: &[DownloadRow<'_>], colors: Palette) -> Vec<DownloadIntent> {
+/// The saved owner as one muted line. The job list stores IDs, not server or user names.
+pub(crate) fn owner_label(server_id: &str, user_id: Option<&str>) -> String {
+    match user_id {
+        Some(user_id) => format!("{server_id} / {user_id}"),
+        None => format!("{server_id} / no saved user"),
+    }
+}
+
+/// Why Play is not offered for this row beyond its job state.
+///
+/// A row without a saved user has no proven owner, so it is refused even while signed in. A
+/// row owned by another server or user is refused while that account is signed in: signing
+/// out makes the saved row the only identity, and the manager then admits it.
+pub(crate) fn play_hint(
+    server_id: &str,
+    user_id: Option<&str>,
+    session: Option<SessionOwner<'_>>,
+) -> Option<&'static str> {
+    match user_id {
+        None => Some(OWNER_UNKNOWN_HINT),
+        Some(user_id) => match session {
+            Some(session) if session.server_id != server_id || session.user_id != user_id => {
+                Some(SIGN_OUT_HINT)
+            }
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn show(
+    ui: &mut Ui,
+    rows: &[DownloadRow<'_>],
+    colors: Palette,
+    session: Option<SessionOwner<'_>>,
+) -> Vec<DownloadIntent> {
     let mut intents = Vec::new();
     ui.label(
         RichText::new(ui_text(ids::DOWNLOADS_HEADING))
             .color(colors.text)
             .strong()
-            .size(28.0),
+            .size(26.0),
     );
-    ui.add_space(6.0);
+    ui.add_space(theme::SPACE_SM);
     if rows.is_empty() {
-        ui.label(RichText::new(ui_text(ids::DOWNLOADS_EMPTY)).color(colors.muted));
+        ui.add_space(70.0);
+        ui.vertical_centered(|ui| {
+            super::empty_state_panel(ui, colors, ui_text(ids::DOWNLOADS_EMPTY), "");
+        });
         return intents;
     }
-    for row in rows.iter().take(MAX_ROWS) {
+    let control_radius = theme::corner_radius(theme::RADIUS_CONTROL);
+    for (index, row) in rows.iter().take(MAX_ROWS).enumerate() {
+        if index > 0 {
+            ui.add_space(theme::SPACE_SM);
+        }
         let state = row.job.snapshot().state;
         let status = status_lines(state, row.notice);
         let controls = controls(row.job, row.running);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(display_title(row.title))
-                        .color(colors.text)
-                        .strong()
-                        .size(16.0),
-                );
-                ui.label(
-                    RichText::new(row_label(state, row.running))
-                        .color(colors.muted)
-                        .strong(),
-                );
-                if ui
-                    .add_enabled(
-                        controls.pause,
-                        egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PAUSE)),
-                    )
-                    .clicked()
-                {
-                    intents.push(DownloadIntent {
-                        id: row.id.to_owned(),
-                        action: DownloadAction::Pause,
+        let hint = play_hint(row.server_id, row.user_id, session);
+        let owner = row.owner();
+        egui::Frame::new()
+            .fill(colors.panel)
+            .stroke(egui::Stroke::new(1.0, colors.divider))
+            .corner_radius(theme::corner_radius(theme::RADIUS_CARD))
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(display_title(row.title))
+                                .color(colors.text)
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.label(
+                            RichText::new(row_label(state, row.running))
+                                .color(colors.muted)
+                                .size(12.5),
+                        );
+                        ui.label(
+                            RichText::new(owner_label(row.server_id, row.user_id))
+                                .color(colors.muted)
+                                .size(12.0),
+                        );
                     });
+                    ui.add_space(theme::SPACE_SM);
+                    if ui
+                        .add_enabled(
+                            controls.play && hint.is_none(),
+                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PLAY))
+                                .corner_radius(control_radius),
+                        )
+                        .clicked()
+                    {
+                        intents.push(DownloadIntent {
+                            id: row.id.to_owned(),
+                            action: DownloadAction::Play,
+                            owner: owner.clone(),
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            controls.pause,
+                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PAUSE))
+                                .corner_radius(control_radius),
+                        )
+                        .clicked()
+                    {
+                        intents.push(DownloadIntent {
+                            id: row.id.to_owned(),
+                            action: DownloadAction::Pause,
+                            owner: owner.clone(),
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            controls.resume,
+                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_RESUME))
+                                .corner_radius(control_radius),
+                        )
+                        .clicked()
+                    {
+                        intents.push(DownloadIntent {
+                            id: row.id.to_owned(),
+                            action: DownloadAction::Resume,
+                            owner: owner.clone(),
+                        });
+                    }
+                });
+                if let Some(hint) = hint {
+                    ui.label(RichText::new(hint).size(12.5).color(colors.muted));
                 }
-                if ui
-                    .add_enabled(
-                        controls.resume,
-                        egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_RESUME)),
-                    )
-                    .clicked()
-                {
-                    intents.push(DownloadIntent {
-                        id: row.id.to_owned(),
-                        action: DownloadAction::Resume,
-                    });
+                if let Some(notice) = status.notice {
+                    ui.label(RichText::new(notice).size(12.5).color(colors.muted));
+                }
+                if let Some(failure) = row.failure {
+                    ui.label(RichText::new(failure).size(12.5).color(colors.danger));
                 }
             });
-            if let Some(notice) = status.notice {
-                ui.label(RichText::new(notice).color(colors.muted));
-            }
-            if let Some(failure) = row.failure {
-                ui.label(RichText::new(failure).color(colors.danger));
-            }
-        });
     }
     intents
 }
@@ -195,7 +328,7 @@ pub(crate) fn show(ui: &mut Ui, rows: &[DownloadRow<'_>], colors: Palette) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kattri_client_core::downloads::{RangeResponse, Validators};
+    use kattri_client_core::downloads::{DownloadSnapshot, RangeResponse, Validators};
 
     const SPEC_NOTICE: &str = "This server does not support resuming downloads. The download started again from the beginning.";
 
@@ -281,6 +414,7 @@ mod tests {
         assert_eq!(
             controls(&job, true),
             Controls {
+                play: false,
                 pause: true,
                 resume: false,
             }
@@ -294,6 +428,7 @@ mod tests {
         assert_eq!(
             controls(&job, false),
             Controls {
+                play: false,
                 pause: false,
                 resume: true,
             }
@@ -346,6 +481,32 @@ mod tests {
     }
 
     #[test]
+    fn committed_idle_job_offers_play_and_nothing_else() {
+        let mut job = downloading_at(10);
+        job.finish_download().expect("finish");
+        job.commit_verified().expect("commit");
+        assert_eq!(
+            controls(&job, false),
+            Controls {
+                play: true,
+                pause: false,
+                resume: false,
+            }
+        );
+        assert_eq!(
+            controls(&job, true),
+            Controls {
+                play: false,
+                pause: true,
+                resume: false,
+            },
+            "a running transfer is not handed to the player"
+        );
+        apply_action(&mut job, DownloadAction::Play).expect("play leaves the job unchanged");
+        assert_eq!(job.snapshot().state, DownloadState::Committed);
+    }
+
+    #[test]
     fn button_probes_do_not_change_the_job() {
         let job = downloading_at(4);
         let before = job.clone();
@@ -359,5 +520,109 @@ mod tests {
         let long = "a".repeat(MAX_TITLE_CHARS + 44);
         assert_eq!(display_title(&long).chars().count(), MAX_TITLE_CHARS);
         assert_eq!(display_title("Short"), "Short");
+    }
+
+    /// A restored job whose body finished: `Verifying` with every byte durable.
+    fn verifying_at(total: u64) -> DownloadJob {
+        DownloadJob::from_snapshot(DownloadSnapshot {
+            state: DownloadState::Verifying,
+            validators: Validators {
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            },
+            expected_total_length: Some(total),
+            durable_offset: total,
+        })
+        .expect("completed body restores")
+    }
+
+    #[test]
+    fn restored_verifying_job_offers_resume_and_restarts_verification() {
+        let mut job = verifying_at(10);
+        assert_eq!(
+            controls(&job, false),
+            Controls {
+                play: false,
+                pause: false,
+                resume: true,
+            }
+        );
+        apply_action(&mut job, DownloadAction::Resume).expect("verification restarts");
+        assert_eq!(job.snapshot().state, DownloadState::Queued);
+        assert_eq!(job.snapshot().durable_offset, 10, "no byte is lost");
+        assert_eq!(job.snapshot().expected_total_length, Some(10));
+    }
+
+    #[test]
+    fn queued_job_offers_resume_without_a_transition() {
+        let mut job = DownloadJob::new();
+        assert_eq!(
+            controls(&job, false),
+            Controls {
+                play: false,
+                pause: false,
+                resume: true,
+            }
+        );
+        apply_action(&mut job, DownloadAction::Resume).expect("queued is already resumable");
+        assert_eq!(job.snapshot().state, DownloadState::Queued);
+    }
+
+    #[test]
+    fn needs_auth_job_offers_resume_after_credentials() {
+        let mut job = DownloadJob::new();
+        job.require_auth().expect("auth required");
+        assert_eq!(
+            controls(&job, false),
+            Controls {
+                play: false,
+                pause: false,
+                resume: true,
+            }
+        );
+        apply_action(&mut job, DownloadAction::Resume).expect("credentials restored");
+        assert_eq!(job.snapshot().state, DownloadState::Queued);
+    }
+
+    #[test]
+    fn a_row_without_a_saved_user_never_offers_play() {
+        let session = SessionOwner {
+            server_id: "server-1",
+            user_id: "user-1",
+        };
+        assert_eq!(play_hint("server-1", None, None), Some(OWNER_UNKNOWN_HINT));
+        assert_eq!(
+            play_hint("server-1", None, Some(session)),
+            Some(OWNER_UNKNOWN_HINT),
+            "a signed-in account is never assigned to an unowned row"
+        );
+    }
+
+    #[test]
+    fn another_account_blocks_play_with_a_sign_out_hint() {
+        let session = SessionOwner {
+            server_id: "server-1",
+            user_id: "user-1",
+        };
+        assert_eq!(play_hint("server-1", Some("user-1"), Some(session)), None);
+        assert_eq!(
+            play_hint("server-2", Some("user-1"), Some(session)),
+            Some(SIGN_OUT_HINT)
+        );
+        assert_eq!(
+            play_hint("server-1", Some("user-2"), Some(session)),
+            Some(SIGN_OUT_HINT)
+        );
+    }
+
+    #[test]
+    fn signed_out_rows_with_a_saved_owner_stay_playable() {
+        assert_eq!(play_hint("server-1", Some("user-1"), None), None);
+    }
+
+    #[test]
+    fn the_owner_line_shows_the_saved_ids_and_never_a_name() {
+        assert_eq!(owner_label("server-1", Some("user-1")), "server-1 / user-1");
+        assert_eq!(owner_label("server-1", None), "server-1 / no saved user");
     }
 }

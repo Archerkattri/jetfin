@@ -1,3 +1,9 @@
+kattri (1.0.12-1) unstable; urgency=medium
+
+  * Harden playback, SyncPlay, downloads, profiles, updater, TLS/SSRF, Roku source/packaging and release documentation; refresh third-party notices and packaging URLs.
+
+ -- Kattri maintainers <maintainers@kattri.invalid>  Wed, 16 Dec 2026 00:00:00 +0000
+
 kattri (1.0.11-1) unstable; urgency=medium
 
   * Rename macOS app bundle and DMG volume to Jetfin.app and support silent in-place .app updates from DMG.

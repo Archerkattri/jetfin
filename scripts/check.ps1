@@ -57,6 +57,11 @@ Write-Host '==> [qa-harness] offline click-through assertion checks'
 $results += [pscustomobject]@{ Name = 'qa-harness'; Code = $LASTEXITCODE }
 
 Write-Host ''
+Write-Host '==> [roku-package] validate and package Roku sideload channel'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '..\packaging\roku\package_roku.ps1')
+$results += [pscustomobject]@{ Name = 'roku-package'; Code = $LASTEXITCODE }
+
+Write-Host ''
 Write-Host '================ check summary ================'
 $overall = 0
 foreach ($r in $results) {

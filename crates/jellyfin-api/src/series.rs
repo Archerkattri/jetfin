@@ -62,6 +62,10 @@ impl JellyfinClient {
                         ("parentId", series_id.to_owned()),
                         ("includeItemTypes", "Season".to_owned()),
                         ("recursive", "false".to_owned()),
+                        ("enableUserData", "true".to_owned()),
+                        ("enableImages", "true".to_owned()),
+                        ("imageTypeLimit", "1".to_owned()),
+                        ("enableImageTypes", "Primary,Backdrop,Logo".to_owned()),
                     ],
                 )
                 .await
@@ -112,6 +116,7 @@ impl JellyfinClient {
                         ("parentId", season_id.to_owned()),
                         ("includeItemTypes", "Episode".to_owned()),
                         ("recursive", "false".to_owned()),
+                        ("enableUserData", "true".to_owned()),
                         ("fields", "Overview,PrimaryImageAspectRatio".to_owned()),
                     ],
                 )
@@ -171,6 +176,7 @@ impl JellyfinClient {
                         ("parentId", season_id.to_owned()),
                         ("includeItemTypes", "Episode".to_owned()),
                         ("recursive", "false".to_owned()),
+                        ("enableUserData", "true".to_owned()),
                         ("fields", "Overview,PrimaryImageAspectRatio".to_owned()),
                         ("startIndex", start_index),
                         ("limit", limit),

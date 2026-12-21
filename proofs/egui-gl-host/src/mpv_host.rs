@@ -617,6 +617,51 @@ fn resume_position_seconds(ticks: Option<i64>) -> Option<f64> {
         .map(|ticks| ticks as f64 / 10_000_000.0)
 }
 
+/// The allowlisted mpv `start` write for a pre-load resume position. `None` resets the option so
+/// a later non-resume file does not inherit the previous file's resume time.
+fn start_time_option(seconds: Option<f64>) -> Result<ValidatedOption, MpvOptionError> {
+    match seconds {
+        Some(seconds) => validate("start", OptionValue::Float(seconds)),
+        None => validate("start", OptionValue::Text("none")),
+    }
+}
+
+fn queue_start_time<Q: CommandQueue + ?Sized>(
+    queue: &Q,
+    seconds: Option<f64>,
+) -> Result<(), &'static str> {
+    let option = start_time_option(seconds).map_err(|_| "The saved resume position is invalid.")?;
+    queue
+        .enqueue(&["set", option.name, &option.value])
+        .map_err(|_| "Could not apply the saved resume position.")
+}
+
+fn resume_position_reached(position: Option<f64>, target: f64) -> bool {
+    // A pre-load `start` seek can land slightly ahead of the target (keyframe/snap) and
+    // playback only moves forward; treating a past target as settled avoids blocking the
+    // playback report forever.
+    position.is_some_and(|position| position >= target - 1.0)
+}
+
+fn resume_target_past_duration(target: f64, duration_seconds: Option<f64>) -> bool {
+    duration_seconds.is_some_and(|duration| duration > 0.0 && target >= duration - 1.0)
+}
+
+/// Whether the pre-load resume wait is over. The position check covers the normal landing;
+/// the duration check covers a saved target past the end of the file, where the position can
+/// never reach the target. The duration arm matters when the Duration property arrived
+/// before FileLoaded settled the position (or before the pending resume was recorded), so
+/// no later Duration change fires to clear the wait: the settle at FileLoaded and the
+/// three-second deadline in `expire_resume_deadline` are the fallbacks for that order.
+fn resume_settled(
+    position_seconds: Option<f64>,
+    duration_seconds: Option<f64>,
+    target: f64,
+) -> bool {
+    resume_position_reached(position_seconds, target)
+        || resume_target_past_duration(target, duration_seconds)
+}
+
 fn take_track_reply(
     pending: &mut Vec<(u64, TrackMenuKind)>,
     memory: &mut Vec<(u64, TrackMemoryEvent)>,
@@ -641,6 +686,12 @@ fn playback_end_status(error: i32) -> String {
 
 fn playback_end_failed(reason: EndFileReason) -> bool {
     reason == EndFileReason::Error
+}
+
+/// A quality replacement normally keeps the Jellyfin report session across the end/start pair.
+/// An error end stops it instead, so a failed replacement cannot leave the report open.
+fn end_preserves_report(preserve_report: bool, reason: EndFileReason) -> bool {
+    preserve_report && !playback_end_failed(reason)
 }
 
 fn playback_can_start_report(
@@ -795,6 +846,42 @@ pub(crate) struct ItemLoadSettings<'a> {
     pub(crate) default_embedded_subtitle_ordinal: Option<usize>,
 }
 
+/// One-shot state for applying remembered audio after the first track inventory. The item record
+/// with the series ID can arrive after the inventory, so an attempt without a series stays open
+/// until the series arrives or the viewer picks a track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RememberedAudioState {
+    #[default]
+    Pending,
+    AppliedWithoutSeries,
+    Applied,
+    UserChose,
+}
+
+impl RememberedAudioState {
+    fn begin_apply(&mut self, has_series: bool) -> bool {
+        match self {
+            Self::Pending | Self::AppliedWithoutSeries => {
+                *self = if has_series {
+                    Self::Applied
+                } else {
+                    Self::AppliedWithoutSeries
+                };
+                true
+            }
+            Self::Applied | Self::UserChose => false,
+        }
+    }
+
+    fn awaiting_series(&self) -> bool {
+        matches!(self, Self::Pending | Self::AppliedWithoutSeries)
+    }
+
+    fn lock_user_choice(&mut self) {
+        *self = Self::UserChose;
+    }
+}
+
 /// Per-item state for segment skip (M2-08) and remembered tracks (M2-10). Reset on each load.
 #[derive(Default)]
 struct ItemPlaybackState {
@@ -804,10 +891,11 @@ struct ItemPlaybackState {
     /// Series GUID for an episode. `None` for movies and other non-series items.
     series_id: Option<String>,
     language_memory: SeriesLanguageMemory,
-    /// The remembered tracks are applied once per item, after the first inventory.
-    remembered_tracks_applied: bool,
+    remembered_audio: RememberedAudioState,
     /// The user's track choice waiting for its libmpv reply: (command id, event).
     pending_track_memory: Vec<(u64, TrackMemoryEvent)>,
+    /// Accepted user choices waiting for the item's late series record; dropped with the item.
+    deferred_track_memory: Vec<TrackMemoryEvent>,
     /// External subtitle files from Jellyfin PlaybackInfo, queued via `sub-add` on load.
     external_subtitles: Vec<DownloadedSubtitle>,
     /// Whether an external subtitle was marked as selected by Jellyfin's default index.
@@ -826,6 +914,8 @@ struct PendingMediaLoad<T> {
     /// Reporting metadata for the file this load will start. It travels with the load so a
     /// `StartFile` for one entry can never consume another entry's metadata.
     report_metadata: Option<PlaybackReportMetadata>,
+    /// Quality replacements keep the same Jellyfin viewing session across the mpv end/start pair.
+    preserve_report: bool,
 }
 
 struct MediaLoadState<T> {
@@ -874,6 +964,7 @@ pub(crate) enum RelayLoadError {
 pub(crate) struct RelayLoadOptions {
     pub(crate) generation: u64,
     pub(crate) preserve_paused: Option<bool>,
+    pub(crate) preserve_report: bool,
 }
 
 pub(crate) enum PlaybackLifecycle {
@@ -999,9 +1090,10 @@ pub(crate) struct MpvHost<'session> {
     report_started_at: Option<Instant>,
     report_nonzero_sent: bool,
     pending_resume_seconds: Option<f64>,
+    /// After FileLoaded, stop waiting for the pre-load seek to reach the saved position.
+    resume_settle_deadline: Option<Instant>,
     pending_post_load_paused: Option<bool>,
     pending_retry_track: Option<(TrackMenuKind, TrackSelection)>,
-    resume_seek_command: Option<u64>,
     playback_seek_pending: bool,
     next_report_generation: u64,
     report_scheduler: Option<PlaybackReportScheduler>,
@@ -1113,6 +1205,38 @@ pub(crate) enum VideoFrameSizeRequest {
     Unavailable,
 }
 
+/// The `loadfile` arguments for an admitted stream address. The full address goes only to
+/// libmpv; UI state and logs use [`StreamUrl::redacted`].
+fn stream_url_load_arguments(url: &StreamUrl) -> [&str; 3] {
+    ["loadfile", url.as_str(), "replace"]
+}
+
+/// User-visible status for a direct stream load. It never includes the path or query.
+fn stream_url_load_status(url: &StreamUrl) -> String {
+    format!("Loading stream {}", url.redacted())
+}
+
+/// Queues the stream address's `loadfile` and returns its libmpv command id. `MpvSession`
+/// implements it; tests use a recording queue to check the exact arguments without libmpv.
+trait StreamUrlQueue {
+    fn queue_loadfile(&self, arguments: &[&str]) -> Result<u64, MpvError>;
+}
+
+impl StreamUrlQueue for MpvSession {
+    fn queue_loadfile(&self, arguments: &[&str]) -> Result<u64, MpvError> {
+        self.command(arguments).map(CommandId::get)
+    }
+}
+
+fn queue_stream_url_load<Q: StreamUrlQueue + ?Sized>(
+    queue: &Q,
+    url: &StreamUrl,
+) -> Result<u64, &'static str> {
+    queue
+        .queue_loadfile(&stream_url_load_arguments(url))
+        .map_err(|_| "Could not queue the stream address in libmpv.")
+}
+
 impl<'session> MpvHost<'session> {
     pub(crate) fn new(
         session: Option<&'session MpvSession>,
@@ -1164,9 +1288,9 @@ impl<'session> MpvHost<'session> {
                 report_started_at: None,
                 report_nonzero_sent: false,
                 pending_resume_seconds: None,
+                resume_settle_deadline: None,
                 pending_post_load_paused: None,
                 pending_retry_track: None,
-                resume_seek_command: None,
                 playback_seek_pending: false,
                 next_report_generation: 0,
                 report_scheduler: playback_report_scheduler(true),
@@ -1273,9 +1397,9 @@ impl<'session> MpvHost<'session> {
                     report_started_at: None,
                     report_nonzero_sent: false,
                     pending_resume_seconds: None,
+                    resume_settle_deadline: None,
                     pending_post_load_paused: None,
                     pending_retry_track: None,
-                    resume_seek_command: None,
                     playback_seek_pending: false,
                     next_report_generation: 0,
                     report_scheduler: playback_report_scheduler(true),
@@ -1349,9 +1473,9 @@ impl<'session> MpvHost<'session> {
             report_started_at: None,
             report_nonzero_sent: false,
             pending_resume_seconds: None,
+            resume_settle_deadline: None,
             pending_post_load_paused: None,
             pending_retry_track: None,
-            resume_seek_command: None,
             playback_seek_pending: false,
             next_report_generation: 0,
             report_scheduler: playback_report_scheduler(true),
@@ -1383,30 +1507,37 @@ impl<'session> MpvHost<'session> {
         }
     }
 
-    /// Queue the local file from the command line. The decode and layout settings come from the
-    /// same accessors as the relay path. hwdec and the layout writes are queued before loadfile
-    /// because mpv reads them when the file opens (M2-20, M2-22).
+    /// Queue a local file: the command-line file at startup, or a committed download when
+    /// `generation` is set.
+    ///
+    /// The decode and layout settings come from the same accessors as the relay path. hwdec
+    /// and the layout writes are queued before loadfile because mpv reads them when the file
+    /// opens (M2-20, M2-22). A `generation` correlates the later FileLoaded and EndFile events
+    /// with the app request; it does not add reporting metadata, so local playback never
+    /// starts a server report.
     pub(crate) fn load_local_media(
         &mut self,
         local_media: Result<Option<String>, String>,
+        generation: Option<u64>,
         video: &VideoSettings,
         subtitles: &SubtitleSettings,
-    ) {
-        let Some(session) = self.session else {
-            return;
-        };
+    ) -> Result<(), &'static str> {
         match local_media {
             Ok(Some(path)) => {
+                let Some(session) = self.session else {
+                    return Err("The player is not available.");
+                };
                 if self.media_load.pending.is_some() {
                     self.status = "A media load is already pending.".into();
-                    return;
+                    return Err("A media load is already pending.");
                 }
                 if let Err(error) = self.sync_controller.reset_subtitle_delay(session) {
                     self.sync_feedback = subtitle_delay_error(error);
                 }
                 queue_hwdec(session, video.decode_mode);
-                if let Ok(option) = validate("start", OptionValue::Text("none")) {
-                    let _ = session.command(&["set", option.name, &option.value]);
+                if let Err(error) = queue_start_time(session, None) {
+                    self.status = error.into();
+                    return Err(error);
                 }
                 for (setting, options) in local_file_layout_options(video, subtitles) {
                     queue_validated(session, setting, options);
@@ -1416,22 +1547,30 @@ impl<'session> MpvHost<'session> {
                     Ok(command) => {
                         self.media_load.pending = Some(PendingMediaLoad {
                             command_id: command.get(),
-                            generation: None,
+                            generation,
                             relay: None,
                             resume_seconds: None,
                             post_load_paused: None,
                             item: ItemPlaybackState::default(),
                             report_metadata: None,
+                            preserve_report: false,
                         });
                         self.file_loading = true;
                         self.first_frame_rendered = false;
                         self.status = "Loading local media".into();
+                        Ok(())
                     }
-                    Err(error) => self.status = format!("Could not queue local media: {error}"),
+                    Err(error) => {
+                        self.status = format!("Could not queue local media: {error}");
+                        Err("Could not queue local media.")
+                    }
                 }
             }
-            Ok(None) => {}
-            Err(error) => self.status = error,
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.status = error;
+                Err("The local media path was rejected.")
+            }
         }
     }
 
@@ -1441,7 +1580,9 @@ impl<'session> MpvHost<'session> {
         &mut self,
         session: &MpvSession,
         load: &ItemLoadSettings<'_>,
+        resume_seconds: Option<f64>,
     ) -> Result<(), &'static str> {
+        queue_start_time(session, resume_seconds)?;
         self.display_match = load
             .video
             .refresh_rate_auto_switch
@@ -1509,22 +1650,21 @@ impl<'session> MpvHost<'session> {
         let Some(session) = self.session else {
             return Err("libmpv is unavailable.");
         };
-        self.queue_load_settings(session, &load)?;
-        let command = session
-            .command(&["loadfile", url.as_str(), "replace"])
-            .map_err(|_| "Could not queue the stream address in libmpv.")?;
+        self.queue_load_settings(session, &load, None)?;
+        let command_id = queue_stream_url_load(session, url)?;
         self.media_load.pending = Some(PendingMediaLoad {
-            command_id: command.get(),
+            command_id,
             generation: None,
             relay: None,
             resume_seconds: None,
             post_load_paused: None,
             item: ItemPlaybackState::default(),
             report_metadata: None,
+            preserve_report: false,
         });
         self.file_loading = true;
         self.first_frame_rendered = false;
-        self.status = format!("Loading stream {}", url.redacted());
+        self.status = stream_url_load_status(url);
         self.sync_controller.reset();
         self.policy.reset_item();
         self.pending_retry_track = None;
@@ -1558,7 +1698,7 @@ impl<'session> MpvHost<'session> {
         } else {
             None
         };
-        self.queue_load_settings(session, &load)
+        self.queue_load_settings(session, &load, resume_seconds)
             .map_err(RelayLoadError::Failed)?;
         let (pause_before_load, pause_after_load) = replacement_pause_plan(options.preserve_paused);
         if pause_before_load.is_some() {
@@ -1601,6 +1741,7 @@ impl<'session> MpvHost<'session> {
                 ..ItemPlaybackState::default()
             },
             report_metadata: Some(report_metadata),
+            preserve_report: options.preserve_report,
         });
         self.file_loading = true;
         self.first_frame_rendered = false;
@@ -1631,6 +1772,7 @@ impl<'session> MpvHost<'session> {
         let Some(session) = self.session else {
             return;
         };
+        self.expire_resume_deadline();
         retry_pending_restore(session, &mut self.policy.pending_sid_restore);
         self.refresh_media_info(session);
         while let Some(event) = session.try_event() {
@@ -1680,10 +1822,13 @@ impl<'session> MpvHost<'session> {
                     } else {
                         "Media is loaded in libmpv".into()
                     };
-                    self.apply_resume_position(session);
-                    if self.resume_seek_command.is_none() {
-                        self.apply_pending_post_load_paused(session);
+                    self.settle_resume_position();
+                    if self.pending_resume_seconds.is_some()
+                        && self.resume_settle_deadline.is_none()
+                    {
+                        self.resume_settle_deadline = Some(Instant::now() + Duration::from_secs(3));
                     }
+                    self.apply_pending_post_load_paused(session);
                     self.maybe_start_playback_report();
                     if self.display_match.is_some() {
                         self.content_rate_request = session.request_stream_snapshot().ok();
@@ -1733,6 +1878,11 @@ impl<'session> MpvHost<'session> {
                     }
                 }
                 EventKind::StartFile { playlist_entry_id } => {
+                    let preserve_report = self
+                        .media_load
+                        .pending
+                        .as_ref()
+                        .is_some_and(|load| load.preserve_report);
                     self.file_loaded = false;
                     self.file_loading = true;
                     self.first_frame_rendered = false;
@@ -1744,10 +1894,13 @@ impl<'session> MpvHost<'session> {
                     self.video_frame_size = None;
                     self.video_frame_result = None;
                     self.playback_restart_seen = false;
-                    self.stop_playback_report(false);
+                    if !preserve_report {
+                        self.stop_playback_report(false);
+                    }
                     if let Some(load) = self.media_load.started(playlist_entry_id) {
                         self.active_generation = load.generation;
                         self.pending_resume_seconds = load.resume_seconds;
+                        self.resume_settle_deadline = None;
                         self.pending_post_load_paused = load.post_load_paused;
                         self.item = load.item;
                         self.report_metadata = load.report_metadata;
@@ -1761,10 +1914,11 @@ impl<'session> MpvHost<'session> {
                     } else {
                         StreamOpening::Idle
                     };
-                    self.report_session = self.next_report_session();
-                    self.report_started_at = None;
-                    self.report_nonzero_sent = false;
-                    self.resume_seek_command = None;
+                    if !preserve_report {
+                        self.report_session = self.next_report_session();
+                        self.report_started_at = None;
+                        self.report_nonzero_sent = false;
+                    }
                     self.playback_seek_pending = false;
                     self.controls.clear();
                     self.chapter_list_request = None;
@@ -1782,6 +1936,11 @@ impl<'session> MpvHost<'session> {
                     reason,
                     playlist_entry_id,
                 } => {
+                    let preserve_report = self
+                        .media_load
+                        .pending
+                        .as_ref()
+                        .is_some_and(|load| load.preserve_report);
                     if !self.media_load.ended(playlist_entry_id) {
                         continue;
                     }
@@ -1817,9 +1976,16 @@ impl<'session> MpvHost<'session> {
                     self.file_loading = false;
                     self.first_frame_rendered = false;
                     self.playback_restart_seen = false;
-                    self.stop_playback_report(playback_end_failed(reason));
+                    let failed = playback_end_failed(reason);
+                    if !end_preserves_report(preserve_report, reason) {
+                        self.stop_playback_report(failed);
+                    }
+                    if failed && let Some(load) = self.media_load.pending.as_mut() {
+                        // The preserved session was stopped; a later start must open a fresh one.
+                        load.preserve_report = false;
+                    }
                     self.pending_resume_seconds = None;
-                    self.resume_seek_command = None;
+                    self.resume_settle_deadline = None;
                     self.playback_seek_pending = false;
                     self.controls.clear();
                     self.chapter_list_request = None;
@@ -1896,30 +2062,6 @@ impl<'session> MpvHost<'session> {
                         self.status =
                             format!("Could not start media (libmpv error {}).", event.error);
                     }
-                }
-                EventKind::CommandReply if Some(event.request_id) == self.resume_seek_command => {
-                    self.resume_seek_command = None;
-                    if event.error < 0 {
-                        self.controls_feedback = Some(ControlsFeedback::error(format!(
-                            "Could not seek to the saved resume position (libmpv error {}).",
-                            event.error
-                        )));
-                        self.pending_resume_seconds = None;
-                        self.maybe_start_playback_report();
-                    }
-                    self.apply_pending_post_load_paused(session);
-                }
-                EventKind::CommandSubmissionFailed
-                    if Some(event.request_id) == self.resume_seek_command =>
-                {
-                    self.resume_seek_command = None;
-                    self.controls_feedback = Some(ControlsFeedback::error(format!(
-                        "Could not queue the saved resume seek (libmpv error {}).",
-                        event.error
-                    )));
-                    self.pending_resume_seconds = None;
-                    self.maybe_start_playback_report();
-                    self.apply_pending_post_load_paused(session);
                 }
                 EventKind::CommandReply | EventKind::CommandSubmissionFailed
                     if self
@@ -2115,12 +2257,12 @@ impl<'session> MpvHost<'session> {
                 {
                     self.controls
                         .apply_observation(change.property, change.value);
-                    if let PlaybackPropertyValue::TimePosition(Some(seconds)) = change.value
-                        && self
-                            .pending_resume_seconds
-                            .is_some_and(|target| (seconds - target).abs() < 1.0)
+                    if let PlaybackPropertyValue::TimePosition(seconds) = change.value
+                        && let Some(target) = self.pending_resume_seconds
+                        && resume_position_reached(seconds, target)
                     {
                         self.pending_resume_seconds = None;
+                        self.resume_settle_deadline = None;
                         self.playback_seek_pending = false;
                     }
                     self.maybe_start_playback_report();
@@ -2146,6 +2288,20 @@ impl<'session> MpvHost<'session> {
                 {
                     self.controls
                         .apply_observation(change.property, change.value);
+                    if let Some(target) = self.pending_resume_seconds
+                        && resume_settled(
+                            self.controls.position_seconds,
+                            self.controls
+                                .duration()
+                                .map(|duration| duration.as_secs_f64()),
+                            target,
+                        )
+                    {
+                        self.pending_resume_seconds = None;
+                        self.resume_settle_deadline = None;
+                        self.playback_seek_pending = false;
+                        self.maybe_start_playback_report();
+                    }
                 }
                 EventKind::PropertyChange(change)
                     if Some(change.observation_id) == self.playback_speed_observation
@@ -2243,8 +2399,9 @@ impl<'session> MpvHost<'session> {
             return true;
         }
         for (name, value) in self.audio_filter_ledger.changed_writes(&pairs) {
-            if session.command(&["set", name, &value]).is_err() {
-                tracing::warn!(setting = name, "audio filter write was not queued");
+            match session.command(&["set", name, &value]) {
+                Ok(_) => self.audio_filter_ledger.mark_applied(name, value),
+                Err(_) => tracing::warn!(setting = name, "audio filter write was not queued"),
             }
         }
         self.audio_filter_applied_at = Some(now);
@@ -2581,6 +2738,31 @@ impl<'session> MpvHost<'session> {
         );
     }
 
+    /// Attach a series ID from the item record that arrived after the host took playback.
+    /// Future track choices then record against the series, and a not-yet-applied memory can use it.
+    pub(crate) fn update_series_id(&mut self, generation: u64, series_id: String) {
+        if self.active_generation == Some(generation) {
+            if self.item.series_id.is_none() {
+                self.item.series_id = Some(series_id.clone());
+                let deferred = std::mem::take(&mut self.item.deferred_track_memory);
+                for event in deferred {
+                    self.track_memory_events
+                        .push((Some(series_id.clone()), event));
+                }
+                if self.item.remembered_audio.awaiting_series()
+                    && let Some(session) = self.session
+                {
+                    self.apply_remembered_tracks(session);
+                }
+            }
+        } else if let Some(load) = self.media_load.pending.as_mut()
+            && load.generation == Some(generation)
+            && load.item.series_id.is_none()
+        {
+            load.item.series_id = Some(series_id);
+        }
+    }
+
     fn reset_subtitle_state(&mut self) {
         self.sync_controller.reset();
         self.policy.reset_item();
@@ -2594,77 +2776,83 @@ impl<'session> MpvHost<'session> {
         self.queue_track_inventory_request();
     }
 
-    /// Apply the series' remembered audio and subtitle tracks once per item (M2-10). A movie
-    /// has no series, so it applies nothing. A missing match leaves the server default in place.
+    /// Apply the series' remembered audio and subtitle tracks (M2-10). Audio is applied once
+    /// per item; subtitle memory is re-evaluated when the inventory changes (for example when
+    /// external subtitles arrive later) until the viewer explicitly chooses a subtitle track.
+    /// A movie has no series, so it applies nothing. A missing match leaves the server default
+    /// in place.
     fn apply_remembered_tracks(&mut self, session: &MpvSession) {
-        if self.item.remembered_tracks_applied {
-            return;
-        }
         let Some(inventory) = self.track_inventory.as_ref() else {
             return;
         };
-        self.item.remembered_tracks_applied = true;
-        let audio = track_candidates(inventory, TrackKind::Audio);
-        let subtitles = track_candidates(inventory, TrackKind::Subtitle);
-        let audio_languages: Vec<_> = audio.iter().map(|(_, language)| language.clone()).collect();
-        let remembered = self.item.series_id.as_deref().and_then(|series| {
-            match self
-                .item
-                .language_memory
-                .choose_audio(series, &audio_languages)
-            {
-                AudioChoice::Track(index) => audio.get(index),
-                AudioChoice::KeepDefault => None,
-            }
-        });
-        let audio_choice = remembered
-            .or_else(|| {
-                audio.iter().find(|(_, language)| {
-                    language
-                        .language()
-                        .is_some_and(|code| matches!(code.as_str(), "en" | "eng"))
-                })
-            })
-            .or_else(|| audio.first())
-            .map(|(choice, _)| *choice);
-        let subtitle_languages: Vec<TrackLanguage> = subtitles
-            .iter()
-            .map(|(_, language)| language.clone())
-            .collect();
-        let subtitle_choice =
-            self.item
-                .series_id
-                .as_deref()
-                .map_or(SubtitleChoice::KeepDefault, |series| {
-                    self.item
-                        .language_memory
-                        .choose_subtitle(series, &subtitle_languages)
-                });
-        let audio_apply = match audio_choice {
-            Some(TrackSelection::Track(id))
-                if inventory.audio_selection() != TrackSelectionState::Track(id) =>
-            {
-                Some(TrackSelection::Track(id))
-            }
-            _ => None,
-        };
-        let subtitle_apply = match subtitle_choice {
-            SubtitleChoice::Track(index) => subtitles.get(index).map(|(selection, _)| *selection),
-            SubtitleChoice::Off => Some(TrackSelection::Disabled),
-            SubtitleChoice::KeepDefault => {
-                if !self.item.had_selected_external_subtitle
-                    && let Some(ordinal) = self.item.default_embedded_subtitle_ordinal
-                    && let Some(track) = inventory
-                        .subtitle_tracks()
-                        .filter(|track| track.external != Some(true))
-                        .nth(ordinal)
-                    && inventory.subtitle_selection() != TrackSelectionState::Track(track.id)
+        let apply_audio = self
+            .item
+            .remembered_audio
+            .begin_apply(self.item.series_id.is_some());
+        let audio_apply = if apply_audio {
+            let audio = track_candidates(inventory, TrackKind::Audio);
+            let audio_languages: Vec<_> =
+                audio.iter().map(|(_, language)| language.clone()).collect();
+            let remembered = self.item.series_id.as_deref().and_then(|series| {
+                match self
+                    .item
+                    .language_memory
+                    .choose_audio(series, &audio_languages)
                 {
-                    Some(TrackSelection::Track(track.id))
-                } else {
-                    None
+                    AudioChoice::Track(index) => audio.get(index),
+                    AudioChoice::KeepDefault => None,
                 }
+            });
+            match remembered.map(|(choice, _)| *choice) {
+                Some(selection @ TrackSelection::Track(id))
+                    if inventory.audio_selection() != TrackSelectionState::Track(id) =>
+                {
+                    Some(selection)
+                }
+                _ => None,
             }
+        } else {
+            None
+        };
+        let subtitle_apply = if self.policy.subtitle_user_choice {
+            None
+        } else {
+            let subtitles = track_candidates(inventory, TrackKind::Subtitle);
+            let subtitle_languages: Vec<TrackLanguage> = subtitles
+                .iter()
+                .map(|(_, language)| language.clone())
+                .collect();
+            let subtitle_choice =
+                self.item
+                    .series_id
+                    .as_deref()
+                    .map_or(SubtitleChoice::KeepDefault, |series| {
+                        self.item
+                            .language_memory
+                            .choose_subtitle(series, &subtitle_languages)
+                    });
+            let desired = match subtitle_choice {
+                SubtitleChoice::Track(index) => {
+                    subtitles.get(index).map(|(selection, _)| *selection)
+                }
+                SubtitleChoice::Off => Some(TrackSelection::Disabled),
+                SubtitleChoice::KeepDefault => {
+                    if !self.item.had_selected_external_subtitle
+                        && let Some(ordinal) = self.item.default_embedded_subtitle_ordinal
+                        && let Some(track) = inventory
+                            .subtitle_tracks()
+                            .filter(|track| track.external != Some(true))
+                            .nth(ordinal)
+                    {
+                        Some(TrackSelection::Track(track.id))
+                    } else {
+                        None
+                    }
+                }
+            };
+            desired.filter(|selection| {
+                !selection_matches_state(inventory.subtitle_selection(), *selection)
+            })
         };
         if let Some(selection) = audio_apply {
             self.apply_remembered_selection(session, TrackMenuKind::Audio, selection);
@@ -2813,8 +3001,11 @@ impl<'session> MpvHost<'session> {
         }
         // Only a choice libmpv accepted is remembered.
         if let Some(event) = memory {
-            self.track_memory_events
-                .push((self.item.series_id.clone(), event));
+            if let Some(series) = self.item.series_id.clone() {
+                self.track_memory_events.push((Some(series), event));
+            } else {
+                self.item.deferred_track_memory.push(event);
+            }
         }
         if let Some(metadata) = self.report_metadata.as_mut() {
             match kind {
@@ -2872,6 +3063,10 @@ impl<'session> MpvHost<'session> {
                         .push((command_id.get(), event));
                 }
                 self.track_feedback = None;
+                if matches!(kind, TrackMenuKind::Audio) {
+                    // A viewer's audio pick must not be replaced by remembered audio later.
+                    self.item.remembered_audio.lock_user_choice();
+                }
                 if matches!(kind, TrackMenuKind::Subtitle) {
                     self.policy.subtitle_user_choice = true;
                     // A viewer's choice must not be overwritten by a restore queued earlier.
@@ -2909,45 +3104,43 @@ impl<'session> MpvHost<'session> {
         }
     }
 
-    fn apply_resume_position(&mut self, session: &MpvSession) {
-        let Some(target_seconds) = self.pending_resume_seconds else {
+    /// The pre-load `start` option puts mpv at the saved position without a second seek. Once
+    /// mpv reports a position within one second of the target, or the known duration shows
+    /// the target is past the end of the file, the resume wait is done. Called at FileLoaded;
+    /// the duration arm covers a Duration property that arrived before FileLoaded (and
+    /// therefore before this settle) with no later Duration change to clear the wait.
+    fn settle_resume_position(&mut self) {
+        let Some(target) = self.pending_resume_seconds else {
             return;
         };
-        if self
-            .controls
-            .position_seconds
-            .is_some_and(|position| (position - target_seconds).abs() < 1.0)
-        {
+        if resume_settled(
+            self.controls.position_seconds,
+            self.controls
+                .duration()
+                .map(|duration| duration.as_secs_f64()),
+            target,
+        ) {
             self.pending_resume_seconds = None;
-            return;
+            self.resume_settle_deadline = None;
+            self.playback_seek_pending = false;
         }
+    }
 
-        let Some(requested) = duration_from_seconds(target_seconds) else {
-            self.pending_resume_seconds = None;
-            self.controls_feedback = Some(ControlsFeedback::error(
-                "The saved resume position is invalid.",
-            ));
+    /// When the resume settle deadline expires, so the event loop can wake for it even while
+    /// paused and idle (no frames are scheduled). `None` when no resume wait is pending.
+    pub(crate) fn resume_deadline(&self) -> Option<Instant> {
+        self.resume_settle_deadline
+    }
+
+    fn expire_resume_deadline(&mut self) {
+        let Some(deadline) = self.resume_settle_deadline else {
             return;
         };
-        let target = match self.controls.duration() {
-            Some(duration) if !duration.is_zero() => seek_target(
-                Duration::ZERO,
-                Some(duration),
-                SeekRequest::Absolute(requested),
-            )
-            .unwrap_or(requested),
-            _ => requested,
-        };
-        self.pending_resume_seconds = Some(target.as_secs_f64());
-
-        match session.seek_absolute(target.as_secs_f64()) {
-            Ok(command) => self.resume_seek_command = Some(command.get()),
-            Err(error) => {
-                self.pending_resume_seconds = None;
-                self.controls_feedback = Some(ControlsFeedback::error(format!(
-                    "Could not apply the saved resume position: {error}"
-                )));
-            }
+        if Instant::now() >= deadline {
+            self.pending_resume_seconds = None;
+            self.resume_settle_deadline = None;
+            self.playback_seek_pending = false;
+            self.maybe_start_playback_report();
         }
     }
 
@@ -3254,18 +3447,41 @@ impl<'session> MpvHost<'session> {
         self.select_track(TrackMenuKind::Audio, selection);
     }
 
-    /// Load a subtitle file downloaded for the playing item and select it, then refresh the
-    /// track list. The file is local, so libmpv still sees no server address or credential.
+    /// Whether the current playback already burns a server subtitle into the video.
+    fn burn_in_active(&self) -> bool {
+        self.report_metadata
+            .as_ref()
+            .or_else(|| self.pending_report_metadata())
+            .is_some_and(|metadata| {
+                metadata.play_method == jellyfin_api::PlayMethod::Transcode
+                    && metadata.subtitle_stream_index.is_some()
+            })
+    }
+
+    /// Load a subtitle file downloaded for the playing item, selecting it when requested, then
+    /// refresh the track list. The file is local, so libmpv still sees no server address or
+    /// credential. During active server burn-in the new subtitle is loaded as cached only, so
+    /// selecting it in mpv cannot render a second subtitle over the burned-in one.
     pub(crate) fn add_external_subtitle(
         &mut self,
         path: &std::path::Path,
         title: Option<&str>,
         language: Option<&str>,
+        select: bool,
+        user_choice: bool,
     ) {
         let Some(session) = self.session else {
             return;
         };
-        self.queue_external_subtitle(session, path, title, language, true, true);
+        let burn_in = self.burn_in_active();
+        let select = select && !burn_in;
+        if burn_in && user_choice {
+            self.track_feedback = Some(
+                "Subtitles are burned into this video. Choose the burned subtitle from the subtitle menu."
+                    .into(),
+            );
+        }
+        self.queue_external_subtitle(session, path, title, language, select, user_choice);
     }
 
     fn queue_external_subtitle(
@@ -3996,6 +4212,17 @@ fn secondary_refusal_message(refusal: SecondaryRefusal) -> &'static str {
 
 /// The tracks of one kind, in inventory order, with the selection that picks each one and its
 /// language for the per-series memory.
+fn selection_matches_state(state: TrackSelectionState, selection: TrackSelection) -> bool {
+    match (state, selection) {
+        (TrackSelectionState::Automatic, TrackSelection::Automatic)
+        | (TrackSelectionState::Disabled, TrackSelection::Disabled) => true,
+        (TrackSelectionState::Track(current), TrackSelection::Track(candidate)) => {
+            current == candidate
+        }
+        _ => false,
+    }
+}
+
 fn track_candidates(
     inventory: &TrackInventory,
     kind: TrackKind,
@@ -4312,6 +4539,37 @@ mod tests {
     }
 
     #[test]
+    fn failed_replacement_end_stops_the_preserved_report() {
+        assert!(!end_preserves_report(true, EndFileReason::Error));
+        assert!(end_preserves_report(true, EndFileReason::Stop));
+        assert!(end_preserves_report(true, EndFileReason::Eof));
+        assert!(!end_preserves_report(false, EndFileReason::Stop));
+    }
+
+    #[test]
+    fn remembered_audio_retries_after_a_late_series_until_the_viewer_chooses() {
+        use super::RememberedAudioState;
+
+        let mut state = RememberedAudioState::default();
+        // First inventory before the item record: apply nothing, but stay open for the series.
+        assert!(state.begin_apply(false));
+        assert_eq!(state, RememberedAudioState::AppliedWithoutSeries);
+        assert!(state.awaiting_series());
+        // The late series ID retries remembered audio exactly once.
+        assert!(state.begin_apply(true));
+        assert_eq!(state, RememberedAudioState::Applied);
+        assert!(!state.awaiting_series());
+        assert!(!state.begin_apply(true));
+
+        let mut chosen = RememberedAudioState::default();
+        assert!(chosen.begin_apply(false));
+        chosen.lock_user_choice();
+        assert!(!chosen.awaiting_series());
+        assert!(!chosen.begin_apply(true));
+        assert_eq!(chosen, RememberedAudioState::UserChose);
+    }
+
+    #[test]
     fn handoff_lifecycle_queue_preserves_end_before_loaded_across_frames() {
         for batched in [false, true] {
             let mut state = MediaLoadState {
@@ -4325,6 +4583,7 @@ mod tests {
                     post_load_paused: None,
                     item: ItemPlaybackState::default(),
                     report_metadata: None,
+                    preserve_report: false,
                 }),
             };
             let mut events = std::collections::VecDeque::new();
@@ -4500,6 +4759,7 @@ mod tests {
                 post_load_paused: None,
                 item: ItemPlaybackState::default(),
                 report_metadata: None,
+                preserve_report: false,
             }),
         };
         assert!(state.ended(Some(11)));
@@ -4533,6 +4793,7 @@ mod tests {
                 post_load_paused: None,
                 item: ItemPlaybackState::default(),
                 report_metadata: None,
+                preserve_report: false,
             }),
         };
         assert!(state.reject_command(41).is_none());
@@ -4570,6 +4831,7 @@ mod tests {
                 post_load_paused: None,
                 item: ItemPlaybackState::default(),
                 report_metadata: Some(metadata),
+                preserve_report: false,
             }),
         };
 
@@ -4602,6 +4864,7 @@ mod tests {
                     ..Default::default()
                 },
                 report_metadata: None,
+                preserve_report: false,
             }),
         };
         state.load_segments(&mut active, "new", vec![]);
@@ -4639,6 +4902,44 @@ mod tests {
         assert!(!playback_can_start_report(Some(false), false, true, false));
         assert!(!playback_can_start_report(Some(false), true, false, false));
         assert!(!playback_can_start_report(Some(false), true, true, true));
+    }
+
+    #[test]
+    fn pre_load_start_option_is_allowlisted_and_clears_with_none() {
+        let resume = start_time_option(Some(8.0)).expect("resume start is valid");
+        assert_eq!(resume.name, "start");
+        assert_eq!(resume.value, "+8.000");
+        let cleared = start_time_option(None).expect("start=none is valid");
+        assert_eq!(cleared.name, "start");
+        assert_eq!(cleared.value, "none");
+        assert!(start_time_option(Some(-1.0)).is_err());
+        assert!(start_time_option(Some(f64::NAN)).is_err());
+        assert!(resume_position_reached(Some(8.0), 8.0));
+        assert!(resume_position_reached(Some(8.9), 8.0));
+        assert!(resume_position_reached(Some(9.5), 8.0));
+        assert!(!resume_position_reached(Some(6.9), 8.0));
+        assert!(!resume_position_reached(None, 8.0));
+        assert!(resume_target_past_duration(99.0, Some(100.0)));
+        assert!(!resume_target_past_duration(8.0, Some(100.0)));
+        assert!(!resume_target_past_duration(99.0, None));
+        assert!(!resume_target_past_duration(0.0, Some(0.0)));
+    }
+
+    #[test]
+    fn resume_settle_covers_target_past_duration_when_duration_arrives_first() {
+        // Regression for the Duration-before-FileLoaded order (PB-01 probe): the duration is
+        // already known at settle time and no later Duration change will fire, while the
+        // position can never reach a target beyond the end of the file.
+        assert!(resume_settled(Some(100.0), Some(100.0), 130.0));
+        assert!(resume_settled(None, Some(100.0), 130.0));
+        assert!(resume_settled(Some(0.0), Some(100.0), 99.5));
+        // A target inside the file still waits for its position.
+        assert!(!resume_settled(Some(0.0), Some(100.0), 50.0));
+        assert!(!resume_settled(None, Some(100.0), 50.0));
+        assert!(!resume_settled(None, None, 50.0));
+        // Unknown duration and an unreached position keep waiting for the settle deadline.
+        assert!(!resume_settled(Some(10.0), None, 50.0));
+        assert!(resume_settled(Some(49.5), None, 50.0));
     }
 
     #[test]
@@ -5366,6 +5667,31 @@ mod pre_load_tests {
         }
     }
 
+    #[test]
+    fn ass_override_is_trimmed_and_the_scale_border_choice_is_written() {
+        let subtitles = SubtitleSettings {
+            ass_scale_border_and_shadow: false,
+            ass_style_override: Some("  strip  ".to_owned()),
+            ..SubtitleSettings::default()
+        };
+        let got = local_file_written(&VideoSettings::default(), &subtitles);
+        assert!(
+            got.contains(&(
+                "sub-ass-style-overrides",
+                "ScaledBorderAndShadow=no".to_owned()
+            )),
+            "scale-border choice missing from {got:?}"
+        );
+        assert!(
+            got.contains(&("sub-ass-override", "strip".to_owned())),
+            "trimmed override missing from {got:?}"
+        );
+        assert!(
+            got.iter().all(|(_, value)| !value.contains("  strip  ")),
+            "untrimmed override reached the writes: {got:?}"
+        );
+    }
+
     /// A command queue that records writes instead of talking to libmpv.
     #[derive(Default)]
     struct RecordingQueue {
@@ -5417,5 +5743,201 @@ mod pre_load_tests {
         let written = queue.writes().len();
         assert!(!sync.sync(&queue, &changed));
         assert_eq!(queue.writes().len(), written);
+    }
+
+    #[test]
+    fn runtime_ass_override_change_writes_the_override_option() {
+        let baseline = SubtitleSettings::default();
+        let mut sync = SubtitleStyleSync::default();
+        sync.seed(&baseline);
+        let queue = RecordingQueue::default();
+        let changed = SubtitleSettings {
+            ass_style_override: Some("force".to_owned()),
+            ..baseline.clone()
+        };
+        assert!(sync.sync(&queue, &changed));
+        let writes = queue.writes();
+        assert!(
+            writes
+                .iter()
+                .any(|write| write == "set sub-ass-override force"),
+            "override write missing from {writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|write| write == "set sub-ass-style-overrides ScaledBorderAndShadow=yes"),
+            "scale-border write missing from {writes:?}"
+        );
+    }
+
+    #[test]
+    fn pre_load_resume_start_is_written_through_the_allowlist() {
+        let queue = RecordingQueue::default();
+        queue_start_time(&queue, Some(12.5)).expect("resume start admitted");
+        queue_start_time(&queue, None).expect("start reset admitted");
+        assert_eq!(queue.writes(), vec!["set start +12.500", "set start none"]);
+        assert!(queue_start_time(&queue, Some(-1.0)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stream_url_tests {
+    use super::*;
+    use kattri_client_core::stream_url::StreamUrlError;
+    use std::cell::RefCell;
+    use std::net::TcpListener;
+
+    #[derive(Default)]
+    struct RecordingStreamQueue {
+        queued: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl RecordingStreamQueue {
+        fn queued(&self) -> Vec<Vec<String>> {
+            self.queued.borrow().clone()
+        }
+    }
+
+    impl StreamUrlQueue for RecordingStreamQueue {
+        fn queue_loadfile(&self, arguments: &[&str]) -> Result<u64, MpvError> {
+            self.queued.borrow_mut().push(
+                arguments
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            );
+            Ok(42)
+        }
+    }
+
+    struct RefusingStreamQueue;
+
+    impl StreamUrlQueue for RefusingStreamQueue {
+        fn queue_loadfile(&self, _arguments: &[&str]) -> Result<u64, MpvError> {
+            Err(MpvError::CommandQueueFull)
+        }
+    }
+
+    #[test]
+    fn stream_url_errors_and_debug_never_echo_userinfo_or_query_secrets() {
+        let cases = [
+            (
+                "https://alice:hunter2@media.example/Videos/7?api_key=querysecret",
+                StreamUrlError::Userinfo,
+            ),
+            (
+                "https://media.example/Videos/7?access_token=tokensecret",
+                StreamUrlError::CredentialParameter,
+            ),
+            (
+                "file:///private/media.mkv",
+                StreamUrlError::UnsupportedScheme,
+            ),
+            (
+                "rtsp://camera.example/live",
+                StreamUrlError::UnsupportedScheme,
+            ),
+            (
+                "http://media.example/live",
+                StreamUrlError::InsecureRemoteHttp,
+            ),
+        ];
+        for (input, expected) in cases {
+            let error = StreamUrl::parse(input).expect_err("address must be refused");
+            assert_eq!(error, expected, "{input}");
+            let display = error.to_string();
+            assert!(!display.contains(input));
+            for secret in [
+                "alice",
+                "hunter2",
+                "querysecret",
+                "tokensecret",
+                "api_key",
+                "access_token",
+                "media.example",
+                "camera.example",
+                "/private/media.mkv",
+                "/Videos/7",
+            ] {
+                assert!(
+                    !display.contains(secret),
+                    "{secret:?} leaked in error for {input}: {display}"
+                );
+            }
+        }
+        let refused_redirect =
+            StreamUrl::parse("https://media.example/redirect?to=https://other.example/stream")
+                .expect_err("embedded URLs are refused");
+        assert_eq!(refused_redirect, StreamUrlError::UrlInParameter);
+        assert!(!refused_redirect.to_string().contains("other.example"));
+    }
+
+    #[test]
+    fn stream_url_debug_and_status_use_the_redacted_form() {
+        let url =
+            StreamUrl::parse("https://media.example:8920/Videos/42/stream?static=true&start=10")
+                .expect("valid stream address");
+        assert_eq!(url.redacted(), "https://media.example:8920/…");
+        let debug = format!("{url:?}");
+        assert_eq!(debug, "StreamUrl(https://media.example:8920/…)");
+        let status = stream_url_load_status(&url);
+        assert_eq!(status, "Loading stream https://media.example:8920/…");
+        for hidden in ["Videos", "42", "static=true", "start=10"] {
+            assert!(!debug.contains(hidden), "{hidden:?} leaked in {debug}");
+            assert!(!status.contains(hidden), "{hidden:?} leaked in {status}");
+        }
+    }
+
+    #[test]
+    fn loopback_http_stream_url_is_admitted_and_queues_loadfile_with_redacted_state() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback test listener");
+        let port = listener
+            .local_addr()
+            .expect("loopback listener address")
+            .port();
+        let raw = format!("http://127.0.0.1:{port}/Videos/secret-item/stream?static=true&start=10");
+        let url = StreamUrl::parse(&raw).expect("loopback HTTP is admitted");
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host(), "127.0.0.1");
+        assert_eq!(url.port(), Some(port));
+
+        let queue = RecordingStreamQueue::default();
+        let command_id = queue_stream_url_load(&queue, &url).expect("loadfile queued");
+        assert_eq!(command_id, 42);
+        assert_eq!(
+            queue.queued(),
+            vec![vec![
+                "loadfile".to_owned(),
+                raw.clone(),
+                "replace".to_owned()
+            ]]
+        );
+
+        let status = stream_url_load_status(&url);
+        assert_eq!(status, format!("Loading stream http://127.0.0.1:{port}/…"));
+        let debug = format!("{url:?}");
+        for hidden in ["Videos", "secret-item", "static=true", "start=10"] {
+            assert!(
+                !status.contains(hidden),
+                "{hidden:?} leaked in status: {status}"
+            );
+            assert!(
+                !debug.contains(hidden),
+                "{hidden:?} leaked in debug: {debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_refusal_uses_a_fixed_message_without_echoing_the_address() {
+        let url = StreamUrl::parse("http://127.0.0.1:8096/Videos/42/stream?static=true")
+            .expect("loopback HTTP is admitted");
+        let error = queue_stream_url_load(&RefusingStreamQueue, &url)
+            .expect_err("queue refusal must be reported");
+        assert_eq!(error, "Could not queue the stream address in libmpv.");
+        for secret in ["127.0.0.1", "8096", "Videos", "42", "static=true"] {
+            assert!(!error.contains(secret), "{secret:?} leaked in {error}");
+        }
     }
 }

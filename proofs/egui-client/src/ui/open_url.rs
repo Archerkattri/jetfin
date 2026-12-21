@@ -59,7 +59,10 @@ struct DialogAction {
 /// AccessKit pass, but the widgets themselves are unchanged.
 fn dialog_body(ui: &mut egui::Ui, open: &mut OpenUrlState) -> DialogAction {
     let mut action = DialogAction::default();
-    ui.set_min_width(420.0);
+    // At a high interface scale the viewport shrinks in points; cap the field row to the
+    // screen so the dialog stays usable instead of running off the edge.
+    let available = (ui.ctx().content_rect().width() - 24.0).max(240.0);
+    ui.set_min_width(420.0_f32.min(available));
     ui.label(ui_text(ids::OPEN_URL_NOTE));
     ui.add_space(8.0);
     let field = ui.add(

@@ -11,9 +11,9 @@
 #                   passes dist-macos, so the output is
 #                   dist-macos/JellyfinKattri-<version>.pkg.
 #
-# Output: <output-dir>/JellyfinKattri-<version>.pkg. Exactly one file is
-# written, with no checksum sidecar, because signing a product archive happens
-# after this script and would change its bytes.
+# Output: <output-dir>/JellyfinKattri-<version>.pkg and
+# <output-dir>/JellyfinKattri-<version>.pkg.sha256. If a later step signs or
+# notarizes the product archive, regenerate the checksum after that step.
 #
 # Architecture: the package is architecture-neutral and needs no per-arch
 # variant. The payload is the .app exactly as given, so one .pkg installs on
@@ -33,10 +33,9 @@
 #
 # Payload layout: pkgbuild --root stages a directory whose single entry is the
 # app bundle, and --install-location /Applications places that entry directly in
-# /Applications. The generated postinstall script clears the
-# com.apple.quarantine attribute from the installed app with /usr/bin/xattr,
-# best effort, without network access, and always exits 0 so a missing tool or
-# attribute can never fail the installation.
+# /Applications. The postinstall script does not strip com.apple.quarantine:
+# Gatekeeper must assess the signed/notarized app normally rather than have the
+# installer bypass it.
 #
 # Requires macOS (pkgbuild, productbuild, ditto, lipo, pkgutil) and the Xcode
 # Command Line Tools. The version is used for the component and product versions
@@ -73,7 +72,7 @@ if [[ "$APP_PATH" != *.app ]]; then
   exit 1
 fi
 if [[ "$(basename "$APP_PATH")" != "$APP_BASENAME" ]]; then
-  echo "error: '$APP_PATH' must be named '$APP_BASENAME'; the postinstall script clears quarantine on the installed copy of that bundle" >&2
+  echo "error: '$APP_PATH' must be named '$APP_BASENAME'; the payload installs that bundle name into /Applications" >&2
   exit 1
 fi
 if [[ ! -f "$APP_PATH/Contents/Info.plist" ]]; then
@@ -120,15 +119,8 @@ ditto "$APP_PATH" "$PAYLOAD_ROOT/$APP_BASENAME"
 
 cat > "$SCRIPTS_DIR/postinstall" <<'POSTINSTALL'
 #!/bin/sh
-# Runs as root after the payload is installed. Clearing the quarantine bit lets a
-# notarized or ad-hoc signed build launch without the unidentified-developer
-# prompt. Best effort: no network access, and the installation must succeed even
-# when xattr is unavailable or the attribute is already absent.
-set -u
-APP="/Applications/Jetfin.app"
-if [ -d "$APP" ] && [ -x /usr/bin/xattr ]; then
-  /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-fi
+# Runs as root after the payload is installed. Do not remove com.apple.quarantine:
+# Gatekeeper must evaluate the signed and notarized bundle normally.
 exit 0
 POSTINSTALL
 chmod 755 "$SCRIPTS_DIR/postinstall"
@@ -167,5 +159,15 @@ if command -v pkgutil >/dev/null 2>&1; then
   fi
 fi
 
+if ! command -v shasum >/dev/null 2>&1; then
+  echo "error: shasum is not on PATH; cannot write $PKG_NAME.sha256" >&2
+  exit 1
+fi
+(
+  cd "$OUT_DIR"
+  shasum -a 256 "$PKG_NAME" > "$PKG_NAME.sha256"
+)
+
 echo "==> built $OUT"
+echo "==> wrote $(cd "$OUT_DIR" && pwd)/$PKG_NAME.sha256"
 echo "$OUT"

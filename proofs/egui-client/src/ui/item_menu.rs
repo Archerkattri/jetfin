@@ -27,6 +27,8 @@ pub(crate) type MenuPlaylists = Arc<Vec<(String, String)>>;
 pub(crate) enum ItemMenuAction {
     Play,
     PlayFromStart,
+    /// Send this item to another Jellyfin session through the Devices page.
+    PlayOn,
     Open,
     GoToSeries,
     SetPlayed(bool),
@@ -54,6 +56,8 @@ pub(crate) enum ItemMenuAction {
     EditImages,
     /// Users allowed to manage subtitles: search and download subtitles for a video.
     SearchSubtitles,
+    /// Remove this card from its Home row. Local only; the row offers Undo.
+    RemoveFromHome,
 }
 
 /// Entries offered for `item`, in menu order. Folders and playlists only open; series and
@@ -78,6 +82,7 @@ pub(crate) fn entries(item: &MediaItem) -> Vec<ItemMenuAction> {
     if item.resumable {
         entries.push(ItemMenuAction::PlayFromStart);
     }
+    entries.push(ItemMenuAction::PlayOn);
     entries.push(ItemMenuAction::Open);
     if item.series_id.is_some() && item.kind != MediaKind::Series {
         entries.push(ItemMenuAction::GoToSeries);
@@ -99,6 +104,13 @@ pub(crate) fn entries(item: &MediaItem) -> Vec<ItemMenuAction> {
     entries
 }
 
+/// The normal entries plus the caller's contextual ones, in that order.
+fn menu_entries(item: &MediaItem, extra: &[ItemMenuAction]) -> Vec<ItemMenuAction> {
+    let mut actions = entries(item);
+    actions.extend_from_slice(extra);
+    actions
+}
+
 /// A single music track; albums share [`MediaKind::Audio`] but cannot join the queue as one.
 pub(crate) fn is_track(item: &MediaItem) -> bool {
     item.kind == MediaKind::Audio && item.remote_type.as_deref() == Some("Audio")
@@ -116,6 +128,7 @@ fn label(action: ItemMenuAction) -> &'static str {
     ui_text(match action {
         ItemMenuAction::Play => ids::ITEM_MENU_PLAY,
         ItemMenuAction::PlayFromStart => ids::ITEM_MENU_PLAY_FROM_START,
+        ItemMenuAction::PlayOn => ids::ITEM_MENU_PLAY_ON,
         ItemMenuAction::Open => ids::ITEM_MENU_OPEN,
         ItemMenuAction::GoToSeries => ids::ITEM_MENU_GO_TO_SERIES,
         ItemMenuAction::SetPlayed(true) => ids::ITEM_MENU_MARK_PLAYED,
@@ -134,6 +147,7 @@ fn label(action: ItemMenuAction) -> &'static str {
         ItemMenuAction::Identify => ids::ITEM_MENU_IDENTIFY,
         ItemMenuAction::EditImages => ids::ITEM_MENU_EDIT_IMAGES,
         ItemMenuAction::SearchSubtitles => ids::ITEM_MENU_SEARCH_SUBTITLES,
+        ItemMenuAction::RemoveFromHome => "Remove from row",
     })
 }
 
@@ -223,7 +237,16 @@ fn choose(ui: &egui::Ui, item: &MediaItem, action: ItemMenuAction, list_id: Opti
 /// Shows the menu when `response` is secondary-clicked, or focused and Shift+F10 or the Menu
 /// key is pressed, and records the chosen entry.
 pub(crate) fn attach(response: &egui::Response, item: &MediaItem) {
-    menu_popup(response).show(|ui| show(ui, item));
+    attach_with_entries(response, item, &[]);
+}
+
+/// [`attach`] plus entries only valid in the caller's context, such as Remove from row on Home.
+pub(crate) fn attach_with_entries(
+    response: &egui::Response,
+    item: &MediaItem,
+    extra: &[ItemMenuAction],
+) {
+    menu_popup(response).show(|ui| show(ui, item, extra));
 }
 
 /// The card's context menu. Opened from the keyboard it sits under the card instead of at the
@@ -268,18 +291,21 @@ pub(crate) fn menu_row(ui: &mut egui::Ui, text: &str) -> egui::Response {
     if ui.is_rect_visible(rect) {
         if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
             let fill = if response.is_pointer_button_down_on() {
-                colors.raised
+                colors.active
             } else {
-                colors.raised.gamma_multiply(0.85)
+                colors.hover
             };
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(8), fill);
+            ui.painter().rect_filled(
+                rect,
+                crate::theme::corner_radius(crate::theme::RADIUS_CONTROL),
+                fill,
+            );
         }
         if response.has_focus() {
             ui.painter().rect_stroke(
                 rect,
-                egui::CornerRadius::same(8),
-                egui::Stroke::new(1.5, colors.focus),
+                crate::theme::corner_radius(crate::theme::RADIUS_CONTROL),
+                egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
                 egui::StrokeKind::Inside,
             );
         }
@@ -312,13 +338,13 @@ pub(crate) fn menu_separator(ui: &mut egui::Ui) {
     }
 }
 
-fn show(ui: &mut egui::Ui, item: &MediaItem) {
+fn show(ui: &mut egui::Ui, item: &MediaItem, extra: &[ItemMenuAction]) {
     let colors = crate::theme::active_palette();
     ui.set_min_width(210.0);
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
     ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
-    ui.visuals_mut().widgets.hovered.weak_bg_fill = colors.raised.gamma_multiply(0.85);
+    ui.visuals_mut().widgets.hovered.weak_bg_fill = colors.hover;
     ui.visuals_mut().widgets.hovered.bg_stroke = egui::Stroke::NONE;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -326,7 +352,7 @@ fn show(ui: &mut egui::Ui, item: &MediaItem) {
         ui.label(egui::RichText::new(&item.title).strong().color(colors.text));
     });
     menu_separator(ui);
-    for action in entries(item) {
+    for action in menu_entries(item, extra) {
         if menu_row(ui, label(action)).clicked() {
             choose(ui, item, action, None);
             ui.close();
@@ -426,10 +452,12 @@ pub(crate) fn card_actions(ui: &mut egui::Ui, card: &egui::Response, item: &Medi
         card.contains_pointer(),
         card.has_focus(),
         item,
+        &[],
     )
 }
 
 /// Renders the hover/focus `⋯` menu and `✓` mark-played overlay buttons inside `card_rect`.
+/// `extra` adds context-only entries to the `⋯` menu.
 pub(crate) fn card_rect_actions(
     ui: &mut egui::Ui,
     card_id: egui::Id,
@@ -437,6 +465,7 @@ pub(crate) fn card_rect_actions(
     card_hovered: bool,
     card_has_focus: bool,
     item: &MediaItem,
+    extra: &[ItemMenuAction],
 ) -> bool {
     let more_rect = egui::Rect::from_min_size(
         card_rect.right_top() + egui::vec2(-33.0, 5.0),
@@ -457,16 +486,17 @@ pub(crate) fn card_rect_actions(
     let paint = |response: &egui::Response, glyph: &str, name: &str| {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         let fill = if response.hovered() || response.has_focus() {
-            colors.raised
+            colors.hover
         } else {
             colors.panel.gamma_multiply(0.92)
         };
-        ui.painter().rect_filled(response.rect, 6.0, fill);
+        let radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
+        ui.painter().rect_filled(response.rect, radius, fill);
         if response.has_focus() {
             ui.painter().rect_stroke(
                 response.rect,
-                6.0,
-                egui::Stroke::new(1.5, colors.focus),
+                radius,
+                egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
                 egui::StrokeKind::Inside,
             );
         }
@@ -481,7 +511,7 @@ pub(crate) fn card_rect_actions(
     paint(&more, "⋯", ui_text(ids::SHELL_NAV_MORE));
     egui::Popup::menu(&more)
         .id(popup_id)
-        .show(|ui| show(ui, item));
+        .show(|ui| show(ui, item, extra));
     let mut handled = more.clicked();
     let action = ItemMenuAction::SetPlayed(!item.played);
     if entries(item).contains(&action) {
@@ -518,6 +548,7 @@ mod tests {
             [
                 ItemMenuAction::Play,
                 ItemMenuAction::PlayFromStart,
+                ItemMenuAction::PlayOn,
                 ItemMenuAction::Open,
                 ItemMenuAction::GoToSeries,
                 ItemMenuAction::SetPlayed(true),
@@ -554,6 +585,16 @@ mod tests {
     }
 
     #[test]
+    fn play_on_is_offered_for_playable_items_but_not_folders_or_books() {
+        let movie = item(serde_json::json!({"Id": "m", "Name": "Film", "Type": "Movie"}));
+        assert!(entries(&movie).contains(&ItemMenuAction::PlayOn));
+        let folder = item(serde_json::json!({"Id": "f", "Name": "F", "Type": "Folder"}));
+        assert!(!entries(&folder).contains(&ItemMenuAction::PlayOn));
+        let book = item(serde_json::json!({"Id": "b", "Name": "Notes", "Type": "Book"}));
+        assert!(!entries(&book).contains(&ItemMenuAction::PlayOn));
+    }
+
+    #[test]
     fn a_search_result_offers_the_menu_a_catalog_card_does() {
         // Search hands the menu a server DTO, so it converts on demand. The entries must match
         // what the same item shows as a library card.
@@ -565,6 +606,7 @@ mod tests {
             entries(&MediaItem::from_api(dto)),
             [
                 ItemMenuAction::Play,
+                ItemMenuAction::PlayOn,
                 ItemMenuAction::Open,
                 ItemMenuAction::SetPlayed(true),
                 ItemMenuAction::SetFavorite(true),
@@ -603,7 +645,9 @@ mod tests {
                     if focus {
                         response.request_focus();
                     }
-                    opened = menu_popup(&response).show(|ui| show(ui, &card)).is_some();
+                    opened = menu_popup(&response)
+                        .show(|ui| show(ui, &card, &[]))
+                        .is_some();
                 },
             );
             output.textures_delta.clear();
@@ -639,6 +683,17 @@ mod tests {
         let view =
             item(serde_json::json!({"Id": "v", "Name": "Films", "Type": "CollectionFolder"}));
         assert_eq!(admin_entries(&view), [ItemMenuAction::RefreshMetadata]);
+    }
+
+    #[test]
+    fn remove_from_home_is_offered_only_through_context_entries() {
+        let movie = item(serde_json::json!({"Id": "m", "Name": "Film", "Type": "Movie"}));
+        assert!(!entries(&movie).contains(&ItemMenuAction::RemoveFromHome));
+        assert_eq!(
+            menu_entries(&movie, &[ItemMenuAction::RemoveFromHome]).last(),
+            Some(&ItemMenuAction::RemoveFromHome)
+        );
+        assert_eq!(menu_entries(&movie, &[]), entries(&movie));
     }
 
     #[test]

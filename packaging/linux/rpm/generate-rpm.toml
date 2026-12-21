@@ -14,7 +14,7 @@
 name = "kattri"
 summary = "Native Jellyfin client"
 license = "GPL-3.0-only"
-url = "https://github.com/Archerkattri/jellyfin-kattri"
+url = "https://github.com/Archerkattri/jetfin"
 assets = [
     # The release workflow writes this stripped copy of the release binary.
     { source = "target/kattri-stripped", dest = "/usr/bin/kattri", mode = "755" },

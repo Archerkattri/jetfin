@@ -11,23 +11,24 @@ targets = [
     { triple = "aarch64-pc-windows-msvc" },
     { triple = "aarch64-apple-darwin" },
     { triple = "x86_64-apple-darwin" },
+    { triple = "aarch64-linux-android" },
+    { triple = "x86_64-linux-android" },
 ]
-all-features = false
+all-features = true
 no-default-features = false
 
 [advisories]
 version = 2
 # Each ignored advisory needs an identifier and a reason, and should name an expiry
-# date in the reason. None are ignored yet.
-# Reviewed 2026-10-22 (M5-19). The three zbus-family advisories have no safe upgrade.
+# date in the reason.
+# Reviewed 2026-12-16. The three zbus-family advisories have no safe upgrade yet.
 # They reach the Linux build only, through egui-winit -> accesskit_winit -> accesskit_unix
-# -> atspi 0.29 -> zbus 5 (zbus_names, zvariant, zvariant_derive). Owner decision needed:
-# accept until egui/accesskit release a zbus 6 build, or replace the accessibility stack.
-# Re-check by 2027-01-22.
+# -> atspi 0.29 -> zbus 5 (zbus_names 4.3.5, zvariant 5.15.1, zvariant_derive 5.15.1).
+# Re-check by 2027-01-22 for a zbus 6 release from egui/accesskit or a stack replacement.
 ignore = [
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Owner decision; re-check by 2027-01-22." },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Owner decision; re-check by 2027-01-22." },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Owner decision; re-check by 2027-01-22." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.5 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.1 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.1 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
 ]
 
 [licenses]
@@ -35,8 +36,7 @@ version = 2
 # License expressions accepted for dependencies. Each entry is an SPDX identifier.
 # "Apache-2.0 WITH LLVM-exception" covers the wasmtime and cranelift crates (27 of them).
 # Added 2026-10-22 by owner decision: the plugin runtime is kept for 1.0, and the license
-# review is deferred to the owner's legal work (open item L1, a release blocker in
-# docs/BLOCKERS.md). The release stays blocked until that review is recorded.
+# review was closed by the owner decision recorded 2026-11-15 (docs/DECISIONS.md).
 allow = [
     "Apache-2.0 WITH LLVM-exception",
     # Permissive, the usual Rust dependency licenses.
@@ -50,6 +50,8 @@ allow = [
     # Boost Software License 1.0, permissive, used by clipboard-win (Windows clipboard).
     # Added 2026-10-22 (M5-19). FSF lists it as GPL-compatible; not fetched in this review.
     "BSL-1.0",
+    # Community Data License Agreement Permissive 2.0, used by webpki-root-certs data.
+    "CDLA-Permissive-2.0",
     # Unicode license used by the ICU data crates.
     "Unicode-3.0",
     # zlib, permissive.

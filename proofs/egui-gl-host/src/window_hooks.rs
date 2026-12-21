@@ -159,6 +159,74 @@ impl SaveDebounce {
     }
 }
 
+/// Quiet time after a PiP transition is applied during which a second toggle is queued instead
+/// of applied at once. The OS applies the resize/fullscreen change asynchronously, so an
+/// immediate second transition can have its resize dropped; queueing one toggle and applying
+/// it once the window has settled avoids losing it (PB-19).
+pub(crate) const PIP_TOGGLE_SETTLE: Duration = Duration::from_millis(350);
+
+/// Gate for PiP toggles (PB-19). The pure model in `kattri_client_core::pip` flips state
+/// synchronously, but the native window applies a transition over the following frames.
+/// [`Self::request`] returns true when a toggle may be applied now; during the settle window
+/// it records one queued toggle instead, and a further request cancels that queued toggle
+/// (three rapid toggles net to one). [`Self::note_applied`] arms the settle window after a
+/// transition is applied and supersedes any queued toggle. [`Self::take_due`] hands the
+/// queued toggle back once the settle has elapsed. The caller passes time in, so tests use
+/// simulated instants.
+#[derive(Debug)]
+pub(crate) struct PipToggleGate {
+    settle: Duration,
+    deadline: Option<Instant>,
+    queued: bool,
+}
+
+impl PipToggleGate {
+    pub(crate) fn new(settle: Duration) -> Self {
+        Self {
+            settle,
+            deadline: None,
+            queued: false,
+        }
+    }
+
+    /// Ask to toggle PiP now. Returns true when the toggle may be applied immediately.
+    pub(crate) fn request(&mut self, now: Instant) -> bool {
+        match self.deadline {
+            Some(deadline) if now < deadline => {
+                self.queued = !self.queued;
+                false
+            }
+            _ => {
+                self.queued = false;
+                true
+            }
+        }
+    }
+
+    /// Record that a transition was just applied: the settle window starts now and any
+    /// queued toggle is superseded by the state that was applied.
+    pub(crate) fn note_applied(&mut self, now: Instant) {
+        self.deadline = Some(now.checked_add(self.settle).unwrap_or(now));
+        self.queued = false;
+    }
+
+    /// Returns true once when a queued toggle's settle window has elapsed.
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
+        if self.queued && self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.queued = false;
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// When a queued toggle becomes due, so the event loop can wake for it.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.queued.then_some(self.deadline).flatten()
+    }
+}
+
 /// The remembered window from the settings `window` section, or `None` when no valid geometry is
 /// saved (first run, or a damaged value). The caller then keeps the default placement.
 pub(crate) fn saved_from_settings(window: &WindowSettings) -> Option<SavedWindow> {
@@ -170,8 +238,8 @@ pub(crate) fn saved_from_settings(window: &WindowSettings) -> Option<SavedWindow
         height: i32::try_from(geometry.height).ok(),
         monitor_name: geometry.monitor.clone(),
         maximized: None,
-        // Startup is always windowed; the window is then maximized. A saved fullscreen flag
-        // would otherwise cover the taskbar on launch, which is not the desktop behaviour.
+        // Placement restore stays windowed; the separate Start in fullscreen preference is
+        // applied by the host after this call. The restored placement keeps its maximized state.
         fullscreen: Some(false),
     })
 }
@@ -181,12 +249,14 @@ pub(crate) fn saved_from_settings(window: &WindowSettings) -> Option<SavedWindow
 /// minimized window can report a 1x1 client area, which must never become the next launch's size.
 pub(crate) fn is_storable(saved: &SavedWindow) -> bool {
     !saved.maximized
+        && !saved.fullscreen
         && saved.width >= kattri_client_core::window_state::MIN_RESTORABLE_SIDE
         && saved.height >= kattri_client_core::window_state::MIN_RESTORABLE_SIDE
 }
 
 /// Place the window from the saved geometry before it is shown (M2-14). Without a saved value the
 /// window keeps its built-in size and the platform's position, as it did before this feature.
+/// A saved placement owns its maximized state; only the first-run default opens maximized.
 pub(crate) fn restore_at_startup(
     window: &Window,
     event_loop: &ActiveEventLoop,
@@ -195,13 +265,107 @@ pub(crate) fn restore_at_startup(
     match saved {
         Some(saved) => {
             let monitors = monitor_infos(event_loop);
-            apply_placement(window, &plan_placement(Some(saved), &monitors));
+            let placement = plan_placement(Some(saved), &monitors);
+            #[cfg(windows)]
+            let placement = clamp_restored_placement_to_work_area(window, event_loop, placement);
+            apply_placement(window, &placement);
         }
-        None => window.set_maximized(true),
+        None => {
+            // First run: open maximized; the host applies Start in fullscreen separately.
+            window.set_maximized(true);
+        }
     }
-    // Open maximized but never fullscreen: the taskbar stays visible and the platform frame
-    // still controls the window. Fullscreen remains a player action.
-    window.set_maximized(true);
+}
+
+/// Keep a restored window's client rectangle and frame inside the Windows work area. A window
+/// restored partially off-screen made the compositor path use substantially more CPU during
+/// playback than the same window fully on-screen, so clamp saved geometry without changing the
+/// pure placement policy or the saved settings.
+#[cfg(windows)]
+fn clamp_restored_placement_to_work_area(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
+    placement: Placement,
+) -> Placement {
+    let Placement::Window {
+        rect,
+        monitor_name,
+        maximized: false,
+        fullscreen: false,
+    } = &placement
+    else {
+        return placement;
+    };
+    let Some(work_area) = monitor_work_area(event_loop, monitor_name) else {
+        return placement;
+    };
+    let inner = window.inner_size();
+    let outer = window.outer_size();
+    let frame_width = outer.width.saturating_sub(inner.width);
+    let frame_height = outer.height.saturating_sub(inner.height);
+    Placement::Window {
+        monitor_name: monitor_name.clone(),
+        rect: fit_to_work_area(*rect, frame_width, frame_height, work_area),
+        maximized: false,
+        fullscreen: false,
+    }
+}
+
+#[cfg(windows)]
+fn monitor_work_area(event_loop: &ActiveEventLoop, monitor_name: &str) -> Option<PixelRect> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use winit::platform::windows::MonitorHandleExtWindows;
+
+    let handle = event_loop
+        .available_monitors()
+        .find(|handle| handle.name().as_deref() == Some(monitor_name))?;
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = u32::try_from(std::mem::size_of::<MONITORINFO>()).ok()?;
+    // SAFETY: the HMONITOR comes from the live monitor handle and `info` is a valid out pointer.
+    if unsafe { GetMonitorInfoW(handle.hmonitor() as _, &mut info) } == 0 {
+        return None;
+    }
+    let width = u32::try_from(i64::from(info.rcWork.right) - i64::from(info.rcWork.left)).ok()?;
+    let height = u32::try_from(i64::from(info.rcWork.bottom) - i64::from(info.rcWork.top)).ok()?;
+    Some(PixelRect {
+        x: info.rcWork.left,
+        y: info.rcWork.top,
+        width,
+        height,
+    })
+}
+
+/// Fit an outer window rectangle (client `rect` plus frame) into `work_area`, shrinking the
+/// client only when it cannot fit and shifting it back inside along each axis.
+#[cfg(any(windows, test))]
+fn fit_to_work_area(
+    rect: PixelRect,
+    frame_width: u32,
+    frame_height: u32,
+    work_area: PixelRect,
+) -> PixelRect {
+    let work_left = i64::from(work_area.x);
+    let work_top = i64::from(work_area.y);
+    let work_right = work_left + i64::from(work_area.width);
+    let work_bottom = work_top + i64::from(work_area.height);
+    let frame_width = i64::from(frame_width);
+    let frame_height = i64::from(frame_height);
+    let max_width = (i64::from(work_area.width) - frame_width).max(1);
+    let max_height = (i64::from(work_area.height) - frame_height).max(1);
+    let width = i64::from(rect.width).min(max_width).max(1);
+    let height = i64::from(rect.height).min(max_height).max(1);
+    let outer_width = width + frame_width;
+    let outer_height = height + frame_height;
+    let max_x = (work_right - outer_width).max(work_left);
+    let max_y = (work_bottom - outer_height).max(work_top);
+    let x = i64::from(rect.x).clamp(work_left, max_x);
+    let y = i64::from(rect.y).clamp(work_top, max_y);
+    PixelRect {
+        x: i32::try_from(x).unwrap_or(work_area.x),
+        y: i32::try_from(y).unwrap_or(work_area.y),
+        width: u32::try_from(width).unwrap_or(1),
+        height: u32::try_from(height).unwrap_or(1),
+    }
 }
 
 /// Monitors in the form the window model reads. The primary is the one winit reports as primary.
@@ -428,6 +592,60 @@ mod tests {
     }
 
     #[test]
+    fn pip_toggle_applies_at_once_outside_the_settle_window() {
+        let t0 = Instant::now();
+        let mut gate = PipToggleGate::new(ms(350));
+        assert!(gate.request(t0), "no transition applied yet");
+        assert_eq!(gate.deadline(), None);
+        gate.note_applied(t0);
+        assert!(!gate.take_due(t0 + ms(10_000)), "nothing was queued");
+        assert!(gate.request(t0 + ms(350)), "settle elapsed exactly");
+        assert!(gate.request(t0 + ms(10_000)));
+    }
+
+    #[test]
+    fn pip_toggle_during_settle_is_queued_once_and_then_due() {
+        let t0 = Instant::now();
+        let mut gate = PipToggleGate::new(ms(350));
+        gate.note_applied(t0);
+        assert!(!gate.request(t0 + ms(100)), "inside the settle window");
+        assert_eq!(gate.deadline(), Some(t0 + ms(350)));
+        assert!(!gate.take_due(t0 + ms(349)));
+        assert!(gate.take_due(t0 + ms(350)));
+        assert!(
+            !gate.take_due(t0 + ms(500)),
+            "the queued toggle is handed back once"
+        );
+        assert_eq!(gate.deadline(), None);
+    }
+
+    #[test]
+    fn a_second_request_during_settle_cancels_the_queued_toggle() {
+        let t0 = Instant::now();
+        let mut gate = PipToggleGate::new(ms(350));
+        gate.note_applied(t0);
+        assert!(!gate.request(t0 + ms(100)));
+        assert!(
+            !gate.request(t0 + ms(200)),
+            "third rapid toggle nets to the applied state"
+        );
+        assert_eq!(gate.deadline(), None);
+        assert!(!gate.take_due(t0 + ms(1_000)));
+    }
+
+    #[test]
+    fn applying_a_transition_supersedes_a_queued_toggle() {
+        let t0 = Instant::now();
+        let mut gate = PipToggleGate::new(ms(350));
+        gate.note_applied(t0);
+        assert!(!gate.request(t0 + ms(100)));
+        // An automatic leave (playback ended) applies a transition of its own.
+        gate.note_applied(t0 + ms(200));
+        assert_eq!(gate.deadline(), None);
+        assert!(!gate.take_due(t0 + ms(200) + ms(350)));
+    }
+
+    #[test]
     fn a_change_after_a_save_starts_a_new_quiet_period() {
         let t0 = Instant::now();
         let mut debounce = SaveDebounce::new(SAVE_DEBOUNCE);
@@ -436,6 +654,56 @@ mod tests {
         debounce.touch(t0 + ms(1_000));
         assert!(!debounce.take_due(t0 + ms(1_499)));
         assert!(debounce.take_due(t0 + ms(1_500)));
+    }
+
+    #[test]
+    fn restored_window_is_clamped_inside_the_work_area() {
+        let work = PixelRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1128,
+        };
+        let saved = PixelRect {
+            x: 152,
+            y: 152,
+            width: 1770,
+            height: 1140,
+        };
+        let fitted = fit_to_work_area(saved, 22, 56, work);
+        assert_eq!(
+            fitted,
+            PixelRect {
+                x: 128,
+                y: 0,
+                width: 1770,
+                height: 1072,
+            }
+        );
+        // An already visible placement is not moved or resized.
+        let inside = PixelRect {
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(fit_to_work_area(inside, 22, 56, work), inside);
+        // Negative monitor coordinates stay on that monitor's work area.
+        let left = PixelRect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1128,
+        };
+        assert_eq!(
+            fit_to_work_area(saved, 22, 56, left),
+            PixelRect {
+                x: -1792,
+                y: 0,
+                width: 1770,
+                height: 1072,
+            }
+        );
     }
 
     #[test]
@@ -460,7 +728,7 @@ mod tests {
                 height: 768,
                 monitor_name: "LEFT".to_owned(),
                 maximized: false,
-                // Startup is windowed and then maximized; a saved fullscreen flag is not restored.
+                // Placement restore is windowed; the host applies Start in fullscreen itself.
                 fullscreen: false,
             })
         );
@@ -511,6 +779,9 @@ mod tests {
         };
         assert!(!is_storable(&saved));
         saved.maximized = false;
+        saved.fullscreen = true;
+        assert!(!is_storable(&saved));
+        saved.fullscreen = false;
         assert!(is_storable(&saved));
     }
 

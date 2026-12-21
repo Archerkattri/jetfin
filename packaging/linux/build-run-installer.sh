@@ -9,6 +9,7 @@
 #
 # Output:
 #   <output-dir>/JellyfinKattri-<version>-linux.run
+#   <output-dir>/JellyfinKattri-<version>-linux.run.sha256
 #
 # The output is a POSIX sh header followed by a gzip-compressed tar payload holding
 # both AppImages (JellyfinKattri-x64.AppImage and JellyfinKattri-arm64.AppImage). The
@@ -413,5 +414,17 @@ if [[ "$SELF_CHECK_STATUS" -ne 2 ]]; then
   exit 1
 fi
 
+if command -v sha256sum >/dev/null 2>&1; then
+  HASH="$(sha256sum "$OUT" | cut -d ' ' -f 1)"
+elif command -v shasum >/dev/null 2>&1; then
+  HASH="$(shasum -a 256 "$OUT" | cut -d ' ' -f 1)"
+else
+  echo "error: sha256sum or shasum is required to write the installer checksum" >&2
+  exit 1
+fi
+OUT_NAME="$(basename "$OUT")"
+printf '%s  %s\n' "$HASH" "$OUT_NAME" > "$OUT.sha256"
+
 echo "==> built $OUT"
+echo "==> wrote $OUT.sha256"
 echo "$OUT"

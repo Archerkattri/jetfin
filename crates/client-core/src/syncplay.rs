@@ -132,6 +132,16 @@ impl ClockEstimator {
         })
     }
 
+    /// Like [`Self::estimate`], but refuses an estimate whose newest accepted sample is older
+    /// than [`MAX_SAMPLE_AGE_MS`] on the same monotonic clock as `local_now_ms`.
+    pub fn estimate_at(&self, local_now_ms: i64) -> Option<ClockEstimate> {
+        let newest = self.newest_sent_ms?;
+        if local_now_ms.saturating_sub(newest) > MAX_SAMPLE_AGE_MS {
+            return None;
+        }
+        self.estimate()
+    }
+
     /// Record a (monotonic, wall) clock reading. If the wall clock moved relative to the
     /// monotonic clock by more than [`CLOCK_STEP_TOLERANCE_MS`] since the last reading, the
     /// system time was changed: every sample is discarded and `true` is returned.

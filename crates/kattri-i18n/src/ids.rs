@@ -57,10 +57,23 @@ pub const PARENTAL_PIN_LIMITATION: &str = "parental.pin.limitation";
 pub const SHELL_NAV_HOME: &str = "shell.nav.home";
 pub const SHELL_PROFILE_MAIN: &str = "shell.profile.main";
 pub const SHELL_BRAND_NAME: &str = "shell.brand.name";
+pub const SHELL_BUTTON_BACK_TO_PROFILES: &str = "shell.button.back_to_profiles";
+pub const SHELL_BUTTON_BACK_TO_ADMIN: &str = "shell.button.back_to_admin";
 pub const CONNECT_SAVED_SERVERS: &str = "connect.saved_servers";
 pub const CONNECT_HINT_SERVER_ADDRESS: &str = "connect.hint.server_address";
 pub const SHELL_SERVER_VERSION_UNKNOWN: &str = "shell.server.version_unknown";
+pub const SERVER_COMPAT_TESTED: &str = "server.compat.tested";
+pub const SERVER_COMPAT_OLDER: &str = "server.compat.older";
+pub const SERVER_COMPAT_NEWER: &str = "server.compat.newer";
+pub const SERVER_COMPAT_BELOW_MINIMUM: &str = "server.compat.below_minimum";
+pub const SERVER_COMPAT_UNKNOWN: &str = "server.compat.unknown";
+pub const CONNECT_WARNING_SERVER_VERSION_OLDER: &str = "connect.warning.server_version_older";
+pub const CONNECT_WARNING_SERVER_VERSION_NEWER: &str = "connect.warning.server_version_newer";
+pub const CONNECT_WARNING_SERVER_VERSION_BELOW_MINIMUM: &str =
+    "connect.warning.server_version_below_minimum";
+pub const CONNECT_WARNING_SERVER_VERSION_UNKNOWN: &str = "connect.warning.server_version_unknown";
 pub const CONNECT_BUTTON_CHECK_SERVER: &str = "connect.button.check_server";
+pub const CONNECT_BUTTON_CONTINUE_ANYWAY: &str = "connect.button.continue_anyway";
 pub const CONNECT_BUTTON_CANCEL_QUICK_CONNECT: &str = "connect.button.cancel_quick_connect";
 pub const QUICK_CONNECT_APPROVAL_TITLE: &str = "quick_connect.approval.title";
 pub const QUICK_CONNECT_APPROVAL_HELP: &str = "quick_connect.approval.help";
@@ -140,10 +153,12 @@ pub const PLAYLISTS_STATUS_SAVING: &str = "playlists.status.saving";
 pub const LOCAL_PLAYLIST_TITLE: &str = "local_playlist.title";
 pub const LOCAL_PLAYLIST_HELP: &str = "local_playlist.help";
 pub const LOCAL_PLAYLIST_EMPTY: &str = "local_playlist.empty";
+pub const LOCAL_PLAYLIST_PLAY: &str = "local_playlist.play";
 pub const LOCAL_PLAYLIST_MOVE_UP: &str = "local_playlist.move_up";
 pub const LOCAL_PLAYLIST_MOVE_DOWN: &str = "local_playlist.move_down";
 pub const LOCAL_PLAYLIST_REMOVE: &str = "local_playlist.remove";
 pub const LOCAL_PLAYLIST_SAVE_FAILED: &str = "local_playlist.save_failed";
+pub const LOCAL_PLAYLIST_UNAVAILABLE: &str = "local_playlist.unavailable";
 pub const BROWSE_COLLECTION_EMPTY_TITLE: &str = "browse.collection.empty_title";
 pub const BROWSE_COLLECTION_EMPTY_HINT: &str = "browse.collection.empty_hint";
 pub const SHELL_COUNT_ITEM: &str = "shell.count.item";
@@ -245,6 +260,7 @@ pub const STATUS_ERROR_UNVERIFIED: &str = "status.error.unverified";
 pub const STATUS_ERROR_UNEXPECTED: &str = "status.error.unexpected";
 pub const ROW_EMPTY_NO_ITEMS: &str = "row.empty.no_items";
 pub const HERO_BUTTON_MORE_INFO: &str = "hero.button.more_info";
+pub const HERO_A11Y_SLIDE: &str = "hero.a11y.slide";
 pub const DETAIL_ARTWORK_UNAVAILABLE: &str = "detail.artwork.unavailable";
 pub const DETAIL_BUTTON_MORE: &str = "detail.button.more";
 pub const DETAIL_BUTTON_LESS: &str = "detail.button.less";
@@ -262,6 +278,7 @@ pub const MEMORY_BUTTON_DELETE: &str = "memory.button.delete";
 pub const MEMORY_BUTTON_CLEAR_ALL: &str = "memory.button.clear_all";
 pub const ARTWORK_HINT_LOAD_DETAILS: &str = "artwork.hint.load_details";
 pub const ADMIN_ROW_SERVER_VERSION: &str = "admin.row.server_version";
+pub const ADMIN_ROW_SERVER_COMPATIBILITY: &str = "admin.row.server_compatibility";
 pub const ADMIN_ROW_LIBRARIES: &str = "admin.row.libraries";
 pub const ADMIN_ROW_LIBRARY: &str = "admin.row.library";
 pub const ADMIN_ROW_ACTIVE_SESSIONS: &str = "admin.row.active_sessions";
@@ -404,6 +421,18 @@ pub const DOWNLOADS_HEADING: &str = "downloads.heading";
 pub const DOWNLOADS_EMPTY: &str = "downloads.empty";
 pub const DOWNLOADS_BUTTON_PAUSE: &str = "downloads.button.pause";
 pub const DOWNLOADS_BUTTON_RESUME: &str = "downloads.button.resume";
+pub const DOWNLOADS_BUTTON_PLAY: &str = "downloads.button.play";
+pub const DOWNLOADS_OFFLINE_OTHER_PENDING: &str = "downloads.offline.other_pending";
+pub const DOWNLOADS_OFFLINE_BLOCKED: &str = "downloads.offline.blocked";
+pub const DOWNLOADS_OFFLINE_MOVED_ASIDE: &str = "downloads.offline.moved_aside";
+pub const DOWNLOADS_OFFLINE_RETRYING: &str = "downloads.offline.retrying";
+pub const DOWNLOADS_OFFLINE_PARKED: &str = "downloads.offline.parked";
+pub const DOWNLOADS_OFFLINE_RECONCILE_STOPPED: &str = "downloads.offline.reconcile_stopped";
+pub const DOWNLOADS_OFFLINE_QUEUE_FULL: &str = "downloads.offline.queue_full";
+pub const DOWNLOADS_OFFLINE_SUPERSEDED: &str = "downloads.offline.superseded";
+pub const DOWNLOADS_OFFLINE_UNSCOPED: &str = "downloads.offline.unscoped";
+pub const DOWNLOADS_OFFLINE_UNAVAILABLE: &str = "downloads.offline.unavailable";
+pub const DOWNLOADS_OFFLINE_POSITION_DROPPED: &str = "downloads.offline.position_dropped";
 pub const PLAYLISTS_ERROR_BLANK: &str = "playlists.error.blank";
 pub const PLAYLISTS_ERROR_TOO_LONG: &str = "playlists.error.too_long";
 pub const PLAYLISTS_HEADING_TITLE: &str = "playlists.heading.title";
@@ -466,6 +495,7 @@ pub const UPDATE_STATUS_APPLIED: &str = "update.status.applied";
 pub const UPDATE_STATUS_FAILED_VERSION: &str = "update.status.failed_version";
 pub const UPDATE_STATUS_FAILED: &str = "update.status.failed";
 pub const UPDATE_STATUS_ROLLING_BACK: &str = "update.status.rolling_back";
+pub const UPDATE_STATUS_ROLLBACK_OFFERED: &str = "update.status.rollback_offered";
 pub const UPDATE_STATUS_ROLLED_BACK: &str = "update.status.rolled_back";
 pub const UPDATE_STATUS_ROLLBACK_FAILED: &str = "update.status.rollback_failed";
 pub const UPDATE_ERROR_KEYS_LOAD: &str = "update.error.keys_load";
@@ -494,6 +524,17 @@ pub const SETTINGS_ABOUT_GPU: &str = "settings.about.gpu";
 pub const SETTINGS_VALUE_NOT_AVAILABLE: &str = "settings.value.not_available";
 pub const SETTINGS_ABOUT_DEVICE_ID_FILE: &str = "settings.about.device_id_file";
 pub const SETTINGS_ABOUT_LOG_FOLDER: &str = "settings.about.log_folder";
+pub const SETTINGS_ABOUT_ENGINE: &str = "settings.about.engine";
+pub const SETTINGS_ABOUT_ENGINE_NONE: &str = "settings.about.engine.none";
+pub const SETTINGS_ABOUT_ENGINE_SOURCE: &str = "settings.about.engine.source";
+pub const SETTINGS_ABOUT_ENGINE_SIGNATURE: &str = "settings.about.engine.signature";
+pub const SETTINGS_ABOUT_ENGINE_SIGNATURE_VERIFIED: &str =
+    "settings.about.engine.signature.verified";
+pub const SETTINGS_ABOUT_ENGINE_SIGNATURE_UNVERIFIED: &str =
+    "settings.about.engine.signature.unverified";
+pub const SETTINGS_ABOUT_ENGINE_SIGNATURE_NO_KEYS: &str = "settings.about.engine.signature.no_keys";
+pub const SETTINGS_ABOUT_ENGINE_PREVIOUS: &str = "settings.about.engine.previous";
+pub const SETTINGS_ABOUT_ENGINE_KEYS_UNREADABLE: &str = "settings.about.engine.keys_unreadable";
 pub const SETTINGS_VALUE_ADDRESS_UNAVAILABLE: &str = "settings.value.address_unavailable";
 pub const SETTINGS_HEADING_TITLE: &str = "settings.heading.title";
 pub const SETTINGS_HELP_CHOOSE_CATEGORY: &str = "settings.help.choose_category";
@@ -508,6 +549,13 @@ pub const SETTINGS_GENERAL_HOME_HERO_ROTATION_SECONDS: &str =
     "settings.general.home_hero_rotation_seconds";
 pub const SETTINGS_GENERAL_HOME_HERO_ROTATION_HELP: &str =
     "settings.general.home_hero_rotation_help";
+pub const SETTINGS_GENERAL_HOME_HERO_HEIGHT: &str = "settings.general.home_hero_height";
+pub const SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP: &str = "settings.general.home_hero_height_help";
+pub const SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT: &str =
+    "settings.general.details_backdrop_height";
+pub const SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP: &str =
+    "settings.general.details_backdrop_height_help";
+pub const SETTINGS_GENERAL_LAYOUT_RESET: &str = "settings.general.layout_reset";
 pub const SETTINGS_GENERAL_SCREENSAVER: &str = "settings.general.screensaver";
 pub const SETTINGS_GENERAL_SCREENSAVER_UNIT: &str = "settings.general.screensaver.unit";
 pub const SETTINGS_GENERAL_SCREENSAVER_HELP: &str = "settings.general.screensaver.help";
@@ -527,6 +575,13 @@ pub const SETTINGS_GENERAL_INTERFACE_SIZE_LARGE: &str = "settings.general.interf
 pub const SETTINGS_GENERAL_INTERFACE_SIZE_TEN_FOOT: &str =
     "settings.general.interface_size.ten_foot";
 pub const SETTINGS_GENERAL_INTERFACE_SIZE_HELP: &str = "settings.general.interface_size_help";
+pub const SETTINGS_GENERAL_CONTRAST: &str = "settings.general.contrast";
+pub const SETTINGS_GENERAL_CONTRAST_STANDARD: &str = "settings.general.contrast.standard";
+pub const SETTINGS_GENERAL_CONTRAST_HIGH: &str = "settings.general.contrast.high";
+pub const SETTINGS_GENERAL_CONTRAST_HELP: &str = "settings.general.contrast_help";
+pub const SETTINGS_GENERAL_LANGUAGE: &str = "settings.general.language";
+pub const SETTINGS_GENERAL_LANGUAGE_HELP: &str = "settings.general.language_help";
+pub const SETTINGS_GENERAL_LANGUAGE_TESTING: &str = "settings.general.language.testing";
 pub const SETTINGS_GENERAL_THEME: &str = "settings.general.theme";
 pub const SETTINGS_GENERAL_THEME_JELLYFIN_DARK: &str = "settings.general.theme.jellyfin_dark";
 pub const SETTINGS_GENERAL_THEME_WARM_DARK: &str = "settings.general.theme.warm_dark";
@@ -864,6 +919,7 @@ pub const LIVE_TV_EMPTY_NOT_SET_UP_HINT: &str = "live_tv.empty.not_set_up_hint";
 /// Every id in this module, for the en-US coverage test.
 pub const ITEM_MENU_PLAY: &str = "item_menu.play";
 pub const ITEM_MENU_PLAY_FROM_START: &str = "item_menu.play_from_start";
+pub const ITEM_MENU_PLAY_ON: &str = "item_menu.play_on";
 pub const ITEM_MENU_OPEN: &str = "item_menu.open";
 pub const ITEM_MENU_GO_TO_SERIES: &str = "item_menu.go_to_series";
 pub const ITEM_MENU_MARK_PLAYED: &str = "item_menu.mark_played";
@@ -1060,10 +1116,22 @@ pub const ALL: &[&str] = &[
     SHELL_NAV_HOME,
     SHELL_PROFILE_MAIN,
     SHELL_BRAND_NAME,
+    SHELL_BUTTON_BACK_TO_PROFILES,
+    SHELL_BUTTON_BACK_TO_ADMIN,
     CONNECT_SAVED_SERVERS,
     CONNECT_HINT_SERVER_ADDRESS,
     SHELL_SERVER_VERSION_UNKNOWN,
+    SERVER_COMPAT_TESTED,
+    SERVER_COMPAT_OLDER,
+    SERVER_COMPAT_NEWER,
+    SERVER_COMPAT_BELOW_MINIMUM,
+    SERVER_COMPAT_UNKNOWN,
+    CONNECT_WARNING_SERVER_VERSION_OLDER,
+    CONNECT_WARNING_SERVER_VERSION_NEWER,
+    CONNECT_WARNING_SERVER_VERSION_BELOW_MINIMUM,
+    CONNECT_WARNING_SERVER_VERSION_UNKNOWN,
     CONNECT_BUTTON_CHECK_SERVER,
+    CONNECT_BUTTON_CONTINUE_ANYWAY,
     CONNECT_BUTTON_CANCEL_QUICK_CONNECT,
     QUICK_CONNECT_APPROVAL_TITLE,
     QUICK_CONNECT_APPROVAL_HELP,
@@ -1142,10 +1210,12 @@ pub const ALL: &[&str] = &[
     LOCAL_PLAYLIST_TITLE,
     LOCAL_PLAYLIST_HELP,
     LOCAL_PLAYLIST_EMPTY,
+    LOCAL_PLAYLIST_PLAY,
     LOCAL_PLAYLIST_MOVE_UP,
     LOCAL_PLAYLIST_MOVE_DOWN,
     LOCAL_PLAYLIST_REMOVE,
     LOCAL_PLAYLIST_SAVE_FAILED,
+    LOCAL_PLAYLIST_UNAVAILABLE,
     BROWSE_COLLECTION_EMPTY_TITLE,
     BROWSE_COLLECTION_EMPTY_HINT,
     SHELL_COUNT_ITEM,
@@ -1192,6 +1262,7 @@ pub const ALL: &[&str] = &[
     PLAYBACK_BUTTON_PLAY,
     ITEM_MENU_PLAY,
     ITEM_MENU_PLAY_FROM_START,
+    ITEM_MENU_PLAY_ON,
     ITEM_MENU_OPEN,
     ITEM_MENU_GO_TO_SERIES,
     ITEM_MENU_MARK_PLAYED,
@@ -1333,6 +1404,7 @@ pub const ALL: &[&str] = &[
     STATUS_ERROR_UNEXPECTED,
     ROW_EMPTY_NO_ITEMS,
     HERO_BUTTON_MORE_INFO,
+    HERO_A11Y_SLIDE,
     DETAIL_ARTWORK_UNAVAILABLE,
     DETAIL_BUTTON_MORE,
     DETAIL_BUTTON_LESS,
@@ -1350,6 +1422,7 @@ pub const ALL: &[&str] = &[
     MEMORY_BUTTON_CLEAR_ALL,
     ARTWORK_HINT_LOAD_DETAILS,
     ADMIN_ROW_SERVER_VERSION,
+    ADMIN_ROW_SERVER_COMPATIBILITY,
     ADMIN_ROW_LIBRARIES,
     ADMIN_ROW_LIBRARY,
     ADMIN_ROW_ACTIVE_SESSIONS,
@@ -1480,6 +1553,18 @@ pub const ALL: &[&str] = &[
     DOWNLOADS_EMPTY,
     DOWNLOADS_BUTTON_PAUSE,
     DOWNLOADS_BUTTON_RESUME,
+    DOWNLOADS_BUTTON_PLAY,
+    DOWNLOADS_OFFLINE_OTHER_PENDING,
+    DOWNLOADS_OFFLINE_BLOCKED,
+    DOWNLOADS_OFFLINE_MOVED_ASIDE,
+    DOWNLOADS_OFFLINE_RETRYING,
+    DOWNLOADS_OFFLINE_PARKED,
+    DOWNLOADS_OFFLINE_RECONCILE_STOPPED,
+    DOWNLOADS_OFFLINE_QUEUE_FULL,
+    DOWNLOADS_OFFLINE_SUPERSEDED,
+    DOWNLOADS_OFFLINE_UNSCOPED,
+    DOWNLOADS_OFFLINE_UNAVAILABLE,
+    DOWNLOADS_OFFLINE_POSITION_DROPPED,
     PLAYLISTS_ERROR_BLANK,
     PLAYLISTS_ERROR_TOO_LONG,
     PLAYLISTS_HEADING_TITLE,
@@ -1542,6 +1627,7 @@ pub const ALL: &[&str] = &[
     UPDATE_STATUS_FAILED_VERSION,
     UPDATE_STATUS_FAILED,
     UPDATE_STATUS_ROLLING_BACK,
+    UPDATE_STATUS_ROLLBACK_OFFERED,
     UPDATE_STATUS_ROLLED_BACK,
     UPDATE_STATUS_ROLLBACK_FAILED,
     UPDATE_ERROR_KEYS_LOAD,
@@ -1570,6 +1656,15 @@ pub const ALL: &[&str] = &[
     SETTINGS_VALUE_NOT_AVAILABLE,
     SETTINGS_ABOUT_DEVICE_ID_FILE,
     SETTINGS_ABOUT_LOG_FOLDER,
+    SETTINGS_ABOUT_ENGINE,
+    SETTINGS_ABOUT_ENGINE_NONE,
+    SETTINGS_ABOUT_ENGINE_SOURCE,
+    SETTINGS_ABOUT_ENGINE_SIGNATURE,
+    SETTINGS_ABOUT_ENGINE_SIGNATURE_VERIFIED,
+    SETTINGS_ABOUT_ENGINE_SIGNATURE_UNVERIFIED,
+    SETTINGS_ABOUT_ENGINE_SIGNATURE_NO_KEYS,
+    SETTINGS_ABOUT_ENGINE_PREVIOUS,
+    SETTINGS_ABOUT_ENGINE_KEYS_UNREADABLE,
     SETTINGS_VALUE_ADDRESS_UNAVAILABLE,
     SETTINGS_HEADING_TITLE,
     SETTINGS_HELP_CHOOSE_CATEGORY,
@@ -1582,6 +1677,11 @@ pub const ALL: &[&str] = &[
     SETTINGS_GENERAL_HOME_HERO_AUTO_ROTATE,
     SETTINGS_GENERAL_HOME_HERO_ROTATION_SECONDS,
     SETTINGS_GENERAL_HOME_HERO_ROTATION_HELP,
+    SETTINGS_GENERAL_HOME_HERO_HEIGHT,
+    SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP,
+    SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT,
+    SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP,
+    SETTINGS_GENERAL_LAYOUT_RESET,
     SETTINGS_GENERAL_SCREENSAVER,
     SETTINGS_GENERAL_SCREENSAVER_UNIT,
     SETTINGS_GENERAL_SCREENSAVER_HELP,
@@ -1599,6 +1699,13 @@ pub const ALL: &[&str] = &[
     SETTINGS_GENERAL_INTERFACE_SIZE_LARGE,
     SETTINGS_GENERAL_INTERFACE_SIZE_TEN_FOOT,
     SETTINGS_GENERAL_INTERFACE_SIZE_HELP,
+    SETTINGS_GENERAL_CONTRAST,
+    SETTINGS_GENERAL_CONTRAST_STANDARD,
+    SETTINGS_GENERAL_CONTRAST_HIGH,
+    SETTINGS_GENERAL_CONTRAST_HELP,
+    SETTINGS_GENERAL_LANGUAGE,
+    SETTINGS_GENERAL_LANGUAGE_HELP,
+    SETTINGS_GENERAL_LANGUAGE_TESTING,
     SETTINGS_GENERAL_THEME,
     SETTINGS_GENERAL_THEME_JELLYFIN_DARK,
     SETTINGS_GENERAL_THEME_WARM_DARK,

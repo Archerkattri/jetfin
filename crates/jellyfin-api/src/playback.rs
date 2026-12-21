@@ -204,7 +204,7 @@ pub struct MediaSourceInfo {
     #[serde(default)]
     pub iso_type: Option<String>,
     /// Server-extensible enum values are kept as strings.
-    #[serde(default)]
+    #[serde(default, rename = "Video3DFormat")]
     pub video_3d_format: Option<String>,
     #[serde(default)]
     pub media_streams: Option<Vec<MediaStreamInfo>>,

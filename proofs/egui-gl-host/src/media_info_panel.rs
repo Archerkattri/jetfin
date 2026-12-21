@@ -8,10 +8,12 @@
 
 use std::time::{Duration, Instant};
 
+use jellyfin_egui_client::active_palette;
 use kattri_client_core::media_info::MediaInfo;
 use mpv_render_proof::StreamSnapshot;
 
-use crate::blur::{BackdropBlur, show_frosted_glass_frame};
+use crate::blur::{BackdropBlur, overlay_margin, show_frosted_glass_frame};
+use crate::player_controls::overlay_button;
 
 /// How often the properties are read again while the panel is open. Some of them (the decoder in
 /// use, the video color) only settle after the first frames.
@@ -165,18 +167,19 @@ pub(crate) fn show(
 ) -> PanelOutcome {
     let mut outcome = PanelOutcome::default();
     let mut panel_focused = false;
+    let palette = active_palette();
     let max_height = (ctx.content_rect().height() - 150.0).max(120.0);
     let area = egui::Area::new(egui::Id::unique("media_info_panel"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-24.0, 44.0))
         .show(ctx, |ui| {
-            show_frosted_glass_frame(ui, backdrop, 1.0, egui::Margin::same(16), |ui| {
+            show_frosted_glass_frame(ui, backdrop, 1.0, overlay_margin(), |ui| {
                 ui.set_width(PANEL_WIDTH);
                 ui.label(
                     egui::RichText::new("Media info")
                         .size(18.0)
                         .strong()
-                        .color(egui::Color32::WHITE),
+                        .color(palette.text),
                 );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
@@ -188,14 +191,10 @@ pub(crate) fn show(
                             .spacing([14.0, 6.0])
                             .show(ui, |ui| {
                                 for row in info.rows() {
-                                    ui.label(
-                                        egui::RichText::new(row.label)
-                                            .color(egui::Color32::from_gray(170)),
-                                    );
+                                    ui.label(egui::RichText::new(row.label).color(palette.muted));
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(row.value)
-                                                .color(egui::Color32::WHITE),
+                                            egui::RichText::new(row.value).color(palette.text),
                                         )
                                         .wrap(),
                                     );
@@ -208,35 +207,33 @@ pub(crate) fn show(
                     egui::RichText::new("Player status")
                         .size(11.0)
                         .strong()
-                        .color(egui::Color32::from_gray(170)),
+                        .color(palette.muted),
                 );
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(runtime.status).color(egui::Color32::WHITE),
-                    )
-                    .wrap(),
+                    egui::Label::new(egui::RichText::new(runtime.status).color(palette.text))
+                        .wrap(),
                 );
                 if let Some(warning) = runtime.capability_warning {
-                    ui.colored_label(egui::Color32::YELLOW, warning);
+                    ui.colored_label(palette.warning, warning);
                 }
                 if let Some(feedback) = runtime.report_feedback {
-                    ui.colored_label(egui::Color32::LIGHT_RED, feedback);
+                    ui.colored_label(palette.danger, feedback);
                 }
                 if let Some(method) = runtime.delivery_method {
                     ui.label(
                         egui::RichText::new(format!("Delivery method: {method}"))
-                            .color(egui::Color32::WHITE),
+                            .color(palette.text),
                     );
                 }
                 if let (Some(width), Some(height)) = (runtime.fbo_width, runtime.fbo_height) {
                     ui.label(
                         egui::RichText::new(format!("Video FBO: {width} x {height}"))
-                            .color(egui::Color32::WHITE),
+                            .color(palette.text),
                     );
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let copy = ui.button("Copy diagnostics");
+                    let copy = overlay_button(ui, "Copy diagnostics", true);
                     if copy.clicked() {
                         let mut text = info.diagnostics_text();
                         if let Some(method) = runtime.delivery_method {
@@ -250,7 +247,7 @@ pub(crate) fn show(
                         }
                         ui.ctx().copy_text(text);
                     }
-                    let close = ui.button("Close");
+                    let close = overlay_button(ui, "Close", false);
                     if close.clicked() {
                         outcome.close = true;
                     }

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::I18nError;
 use crate::catalog::Catalog;
+use crate::direction::Direction;
 use crate::locale::LocaleId;
 use crate::template;
 
@@ -12,6 +13,7 @@ pub const MISSING_TEXT: &str = "[?]";
 #[derive(Debug)]
 pub struct Translator {
     chain: Vec<Catalog>,
+    direction: Direction,
     missing: BTreeSet<String>,
     seen_issues: BTreeSet<String>,
     unreported: Vec<String>,
@@ -37,6 +39,7 @@ impl Translator {
             .collect();
         Ok(Self {
             chain,
+            direction: requested.direction(),
             missing: BTreeSet::new(),
             seen_issues: BTreeSet::new(),
             unreported: Vec::new(),
@@ -46,6 +49,22 @@ impl Translator {
     /// Locales in lookup order, for the catalogs actually present.
     pub fn chain_locales(&self) -> Vec<&LocaleId> {
         self.chain.iter().map(Catalog::locale).collect()
+    }
+
+    /// The UI direction of the requested locale.
+    ///
+    /// It is the requested locale's direction even when that locale has no catalog and the
+    /// text falls back to English: an Arabic request shows English strings in an RTL shell.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// The raw template for `id` from the first catalog in the chain that has it.
+    ///
+    /// Unlike [`Self::text`] this does not substitute arguments; the caller can render it
+    /// again later with different values.
+    pub fn template(&self, id: &str) -> Option<&str> {
+        self.chain.iter().find_map(|catalog| catalog.get(id))
     }
 
     /// The locale whose catalog supplies `id`, or `None` if no catalog has it.

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Build a debug-signed Jetfin Android TV APK using the SDK and NDK."""
+"""Build a debug- or owner-signed Jetfin Android TV APK using the SDK and NDK."""
 
 import argparse
 import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -19,8 +21,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 MIN_API = ET.parse(PACKAGE / "AndroidManifest.xml").find("uses-sdk").attrib[
-    "{http://schemas.android.com/apk/res/android}minSdkVersion"
+    f"{ANDROID_NS}minSdkVersion"
 ]
 CACHE = ROOT / "target" / "android-tv"
 VERIFIER_VERSION = "0.2.0"
@@ -33,6 +36,20 @@ KOTLIN = "kotlin-stdlib-2.2.20.jar"
 MPV = "libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz"
 MPV_RELEASE = "https://github.com/jason-yau/mpv-prebuilt/releases/tag/20260906162952"
 
+# Keep these aligned with AndroidManifest.xml, JetfinActivity.java and the JNI symbol
+# Java_org_jetfin_tv_JetfinActivity_requestNativeShutdown. Changing the application ID
+# or signing certificate creates a different Android app and loses access to its data.
+APP_ID = "org.jetfin.tv"
+VERSION_CODE_LIMIT = 2_100_000_000
+VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+# Passwords are read by apksigner from the child environment, never from argv.
+KEYSTORE_ENV = "JETFIN_ANDROID_KEYSTORE"
+KEY_ALIAS_ENV = "JETFIN_ANDROID_KEY_ALIAS"
+KEYSTORE_PASSWORD_ENV = "JETFIN_ANDROID_KEYSTORE_PASSWORD"
+KEY_PASSWORD_ENV = "JETFIN_ANDROID_KEY_PASSWORD"
+EXPECTED_CERT_ENV = "JETFIN_ANDROID_CERT_SHA256"
+CARGO_JOBS_ENV = "JETFIN_ANDROID_CARGO_JOBS"
 
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
@@ -74,6 +91,112 @@ def fetch(name, url, digest):
     return target
 
 
+def version_code(version):
+    """Map a stable workspace SemVer to an increasing Android versionCode.
+
+    Legacy preview APKs used major * 10000 + minor * 100 + patch (1.0.11 => 10011).
+    The wider formula is strictly larger for every release and leaves room for 1000
+    minor and 1000 patch releases per major version. Production refuses prerelease
+    versions because SemVer prerelease identifiers do not have a stable integer order.
+    """
+    match = VERSION_PATTERN.fullmatch(version)
+    if match is None:
+        raise ValueError(f"Android TV version must be stable SemVer X.Y.Z, got {version!r}")
+    major, minor, patch = (int(part) for part in match.groups())
+    if major > 2099 or minor > 999 or patch > 999:
+        raise ValueError(
+            f"Version {version} is outside the monotonic versionCode range "
+            "(major <= 2099, minor <= 999, patch <= 999)"
+        )
+    code = major * 1_000_000 + minor * 1_000 + patch
+    if not 1 <= code <= VERSION_CODE_LIMIT:
+        raise ValueError(f"Version {version} maps to invalid Android versionCode {code}")
+    return code
+
+
+def cargo_jobs(env):
+    """Limit concurrent rustc processes on memory-constrained build hosts."""
+    value = env.get(CARGO_JOBS_ENV, "2")
+    if re.fullmatch(r"[1-9][0-9]*", value) is None:
+        raise ValueError(f"{CARGO_JOBS_ENV} must be a positive integer, got {value!r}")
+    return value
+
+
+def normalize_fingerprint(value):
+    fingerprint = value.replace(":", "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+        raise ValueError("Expected signer SHA-256 must be 64 hexadecimal digits")
+    return fingerprint
+
+
+def check_manifest():
+    manifest = ET.parse(PACKAGE / "AndroidManifest.xml").getroot()
+    if manifest.attrib.get("package") != APP_ID:
+        raise ValueError(f"AndroidManifest.xml package must remain {APP_ID}")
+
+
+def resolve_signing(
+    mode,
+    profile,
+    abi,
+    keystore=None,
+    key_alias=None,
+    expected_sha256=None,
+    env=None,
+    root=ROOT,
+):
+    """Validate signing inputs without ever placing a password in argv or a file."""
+    env = os.environ if env is None else env
+    if mode == "debug":
+        if keystore is not None or key_alias is not None or expected_sha256 is not None:
+            raise ValueError(
+                "--keystore, --key-alias and --expected-signer-sha256 require --signing release"
+            )
+        return {"mode": "debug"}
+
+    if mode != "release":
+        raise ValueError(f"Unknown signing mode: {mode}")
+    if profile != "release":
+        raise ValueError("--signing release requires --profile release")
+    if abi != "arm64-v8a":
+        raise ValueError("--signing release supports only --abi arm64-v8a (it bundles libmpv)")
+
+    keystore = keystore or env.get(KEYSTORE_ENV)
+    if not keystore:
+        raise ValueError(f"--signing release requires --keystore or {KEYSTORE_ENV}")
+    keystore_path = Path(keystore).expanduser().resolve()
+    if not keystore_path.is_file():
+        raise ValueError(f"Signing keystore does not exist: {keystore_path}")
+    try:
+        keystore_path.relative_to(root.resolve())
+    except ValueError:
+        pass
+    else:
+        raise ValueError("The release keystore must be stored outside the repository checkout")
+
+    alias = key_alias or env.get(KEY_ALIAS_ENV)
+    if not alias:
+        raise ValueError(f"--signing release requires --key-alias or {KEY_ALIAS_ENV}")
+    if not env.get(KEYSTORE_PASSWORD_ENV):
+        raise ValueError(f"--signing release requires {KEYSTORE_PASSWORD_ENV} in the environment")
+
+    expected = expected_sha256 or env.get(EXPECTED_CERT_ENV)
+    if expected:
+        expected = normalize_fingerprint(expected)
+    else:
+        expected = None
+
+    return {
+        "mode": "release",
+        "keystore": str(keystore_path),
+        "alias": alias,
+        "key_password_env": (
+            KEY_PASSWORD_ENV if env.get(KEY_PASSWORD_ENV) else KEYSTORE_PASSWORD_ENV
+        ),
+        "expected_sha256": expected,
+    }
+
+
 def make_resources(res):
     drawables = res / "drawable-xhdpi"
     drawables.mkdir(parents=True)
@@ -87,8 +210,10 @@ def make_resources(res):
     banner.save(drawables / "banner.png")
 
 
-def package(sdk, java, abi, profile):
+def package(sdk, java, abi, profile, signing):
+    check_manifest()
     version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+    code = version_code(version)
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))["package"]
     if not any(p["name"] == "rustls-platform-verifier-android" and p["version"] == VERIFIER_VERSION
                for p in packages):
@@ -116,8 +241,16 @@ def package(sdk, java, abi, profile):
     env["JAVA_HOME"] = str(java)
     env["PATH"] = str(java / "bin") + os.pathsep + env.get("PATH", "")
 
-    def run(*args):
-        subprocess.run([str(x) for x in args], cwd=ROOT, env=env, check=True)
+    def run(*args, capture=False):
+        completed = subprocess.run(
+            [str(x) for x in args],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            capture_output=capture,
+            text=capture,
+        )
+        return completed
 
     target = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}[abi]
     host = {"Windows": "windows-x86_64", "Linux": "linux-x86_64", "Darwin": "darwin-x86_64"}[
@@ -129,13 +262,15 @@ def package(sdk, java, abi, profile):
     env[f"CC_{target.replace('-', '_')}"] = str(clang)
     env[f"AR_{target.replace('-', '_')}"] = str(ndk / ("llvm-ar.exe" if windows else "llvm-ar"))
     env["CARGO_TARGET_DIR"] = str(ROOT / "target")
+    jobs = cargo_jobs(env)
     # NDK r27 needs these flags to load the APK on devices with 16 KiB pages.
     run("cargo", "rustc", "--locked", "-p", "egui-gl-host-proof", "--lib", "--target", target,
-        "--profile", profile, "-j", "2", "--",
+        "--profile", profile, "-j", jobs, "--",
         "-C", "link-arg=-Wl,-z,max-page-size=16384",
         "-C", "link-arg=-Wl,-z,common-page-size=16384")
     shared = ROOT / "target" / target / ("debug" if profile == "dev" else profile) / "libjetfin_tv.so"
-    apk_path = CACHE / f"Jetfin-TV-{version}-{abi}-debug.apk"
+    suffix = "-debug" if signing["mode"] == "debug" else ""
+    apk_path = CACHE / f"Jetfin-TV-{version}-{abi}{suffix}.apk"
 
     with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
         work = Path(temporary)
@@ -158,9 +293,8 @@ def package(sdk, java, abi, profile):
         compiled = work / "res.zip"
         run(sdk_tool("aapt2"), "compile", "--dir", res, "-o", compiled)
         unsigned = work / "unsigned.apk"
-        major, minor, patch = map(int, version.split("."))
         run(sdk_tool("aapt2"), "link", "-I", platform_jar, "--manifest", PACKAGE / "AndroidManifest.xml",
-            "--version-name", version, "--version-code", major * 10000 + minor * 100 + patch,
+            "--version-name", version, "--version-code", code,
             "-o", unsigned, compiled)
         stripped = work / shared.name
         run(ndk / ("llvm-strip.exe" if windows else "llvm-strip"),
@@ -188,16 +322,41 @@ def package(sdk, java, abi, profile):
                 apk.writestr("assets/licenses/libmpv/source.txt", MPV_RELEASE + "\n")
         aligned = work / "aligned.apk"
         run(sdk_tool("zipalign"), "-f", "4", unsigned, aligned)
-        keystore = CACHE / "android-tv-debug.keystore"
-        if not keystore.exists():
-            run(java / "bin" / ("keytool.exe" if windows else "keytool"), "-genkeypair",
-                "-keystore", keystore, "-storepass", "android", "-keypass", "android",
-                "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048",
-                "-validity", "10000", "-dname", "CN=Jetfin TV Debug")
         signed = work / "signed.apk"
-        run(sdk_tool("apksigner", jvm=True), "sign", "--ks", keystore, "--ks-pass", "pass:android",
-            "--out", signed, aligned)
-        run(sdk_tool("apksigner", jvm=True), "verify", "--verbose", signed)
+        if signing["mode"] == "debug":
+            keystore = CACHE / "android-tv-debug.keystore"
+            if not keystore.exists():
+                run(java / "bin" / ("keytool.exe" if windows else "keytool"), "-genkeypair",
+                    "-keystore", keystore, "-storepass", "android", "-keypass", "android",
+                    "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048",
+                    "-validity", "10000", "-dname", "CN=Jetfin TV Debug")
+            run(sdk_tool("apksigner", jvm=True), "sign", "--ks", keystore, "--ks-pass", "pass:android",
+                "--out", signed, aligned)
+        else:
+            run(sdk_tool("apksigner", jvm=True), "sign",
+                "--ks", signing["keystore"], "--ks-key-alias", signing["alias"],
+                "--ks-pass", f"env:{KEYSTORE_PASSWORD_ENV}",
+                "--key-pass", f"env:{signing['key_password_env']}",
+                "--out", signed, aligned)
+        verified = run(sdk_tool("apksigner", jvm=True), "verify", "--verbose", "--print-certs",
+                       signed, capture=True)
+        print(verified.stdout, end="")
+        if verified.stderr:
+            print(verified.stderr, end="", file=sys.stderr)
+        digests = re.findall(
+            r"Signer #1 certificate SHA-256 digest: ([0-9A-Fa-f:]+)", verified.stdout
+        )
+        if len(digests) != 1:
+            raise ValueError("Could not read the signer certificate SHA-256 from apksigner")
+        fingerprint = normalize_fingerprint(digests[0])
+        if signing["mode"] == "release" and signing["expected_sha256"] not in (None, fingerprint):
+            raise ValueError(
+                f"Signer certificate SHA-256 mismatch: got {fingerprint}, "
+                f"expected {signing['expected_sha256']}"
+            )
+        print(f"Signer certificate SHA-256: {fingerprint}")
+        if signing["mode"] == "release":
+            print(f"Android versionCode: {code}")
         signed.replace(apk_path)
     print(apk_path)
 
@@ -208,9 +367,31 @@ def main():
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"), required=not os.environ.get("JAVA_HOME"))
     parser.add_argument("--abi", choices=("arm64-v8a", "x86_64"), default="arm64-v8a")
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
+    parser.add_argument("--signing", choices=("debug", "release"), default="debug",
+                        help="debug keeps the local debug key; release requires an owner-supplied key")
+    parser.add_argument("--keystore", type=Path, default=None,
+                        help=f"release keystore outside the checkout (or {KEYSTORE_ENV})")
+    parser.add_argument("--key-alias", default=None,
+                        help=f"release key alias (or {KEY_ALIAS_ENV})")
+    parser.add_argument("--expected-signer-sha256", default=None,
+                        help=f"expected release certificate SHA-256 (or {EXPECTED_CERT_ENV})")
     args = parser.parse_args()
+    try:
+        signing = resolve_signing(
+            args.signing,
+            args.profile,
+            args.abi,
+            args.keystore,
+            args.key_alias,
+            args.expected_signer_sha256,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     CACHE.mkdir(parents=True, exist_ok=True)
-    package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile)
+    try:
+        package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile, signing)
+    except ValueError as error:
+        parser.exit(1, f"error: {error}\n")
 
 
 if __name__ == "__main__":

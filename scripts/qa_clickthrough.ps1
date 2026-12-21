@@ -37,11 +37,17 @@ public class QaMouse {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder text, uint length, out uint needed);
     [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr handle);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     public static bool InteractiveDesktop() {
         IntPtr desktop=OpenInputDesktop(0,false,1);
         if(desktop==IntPtr.Zero) return false;
@@ -53,7 +59,22 @@ public class QaMouse {
     public static void Focus(IntPtr hwnd) {
         if(!InteractiveDesktop()) throw new InvalidOperationException("Interactive desktop is unavailable; unlock it before QA.");
         if(IsIconic(hwnd)) ShowWindowAsync(hwnd,9);
-        SetForegroundWindow(hwnd);
+        if(GetForegroundWindow()==hwnd) return;
+        IntPtr foreground=GetForegroundWindow();
+        uint pid;
+        uint foregroundThread=foreground==IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, out pid);
+        uint currentThread=GetCurrentThreadId();
+        bool attached=foregroundThread!=0 && foregroundThread!=currentThread && AttachThreadInput(currentThread,foregroundThread,true);
+        try {
+            keybd_event(0x12,0,0,UIntPtr.Zero);
+            keybd_event(0x12,0,2,UIntPtr.Zero);
+            BringWindowToTop(hwnd);
+            // SW_SHOW keeps an already-maximized window maximized; SW_RESTORE would unmaximize it.
+            ShowWindow(hwnd,5);
+            SetForegroundWindow(hwnd);
+        } finally {
+            if(attached) AttachThreadInput(currentThread,foregroundThread,false);
+        }
     }
 }
 '@
@@ -298,18 +319,33 @@ function Get-ElementRangeValue($Element) {
     }
 }
 
+function Wait-RangeValue([string] $Name, [int] $Seconds = 5) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Date) -lt $deadline) {
+        $element = Find-UiElement $Name
+        if ($element) {
+            $value = Get-ElementRangeValue $element
+            if ($null -ne $value) { return $value }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return $null
+}
+
 function Focus-App {
     $process = Get-AppProcess
     if (-not $process) { throw 'The QA child is not running; refusing OS input.' }
-    $process.Refresh()
-    $handle = $process.MainWindowHandle
-    if ($handle -eq [IntPtr]::Zero) { throw 'The QA child has no window; refusing OS input.' }
-    [QaMouse]::Focus($handle)
-    try { (New-Object -ComObject WScript.Shell).AppActivate($process.Id) | Out-Null } catch { }
-    Start-Sleep -Milliseconds 250
-    if (-not (Test-QaForegroundWindow ([QaMouse]::GetForegroundWindow()) $handle)) {
-        throw 'The QA window did not gain foreground focus; refusing OS input.'
+    # Windows may reject a foreground handoff briefly while another window settles.
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        $process.Refresh()
+        $handle = $process.MainWindowHandle
+        if ($handle -eq [IntPtr]::Zero) { throw 'The QA child has no window; refusing OS input.' }
+        [QaMouse]::Focus($handle)
+        try { (New-Object -ComObject WScript.Shell).AppActivate($process.Id) | Out-Null } catch { }
+        Start-Sleep -Milliseconds 250
+        if (Test-QaForegroundWindow ([QaMouse]::GetForegroundWindow()) $handle) { return }
     }
+    throw 'The QA window did not gain foreground focus; refusing OS input.'
 }
 
 function Test-QaForegroundWindow([IntPtr] $Actual, [IntPtr] $Expected) {
@@ -332,16 +368,30 @@ function Click-Point([int] $X, [int] $Y) {
     Start-Sleep -Milliseconds 350
 }
 
-function Click-AppCenter {
+function Reveal-AppControls {
+    Focus-App
     $root = Get-UiRoot
     if (-not $root) { return $false }
     $rect = $root.Current.BoundingRectangle
     if ($rect.Width -le 0 -or $rect.Height -le 0) { return $false }
-    Click-Point ([int]($rect.X + $rect.Width / 2)) ([int]($rect.Y + $rect.Height / 2))
+    # Hover without clicking: a click on the video surface toggles play/pause.
+    # Nudge between two points so a repeated call still produces pointer-move activity.
+    $x = [int]($rect.X + $rect.Width / 2)
+    $y = [int]($rect.Y + $rect.Height * 0.35)
+    [QaMouse]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 60
+    [QaMouse]::SetCursorPos($x + 2, $y) | Out-Null
+    Start-Sleep -Milliseconds 60
+    [QaMouse]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 250
     return $true
 }
 
 function Click-Element([string] $Name, [switch] $Prefix, [switch] $Button) {
+    # Focus before reading bounds. Focus-App can move or settle a popup, so a rect sampled
+    # before the focus handoff can be stale by the time the click is sent.
+    Focus-App
+    Start-Sleep -Milliseconds 150
     $element = Find-UiElement $Name -Prefix:$Prefix -Button:$Button
     if (-not $element) { Fail "element not found: $Name"; return $false }
     $rect = $element.Current.BoundingRectangle
@@ -800,11 +850,17 @@ function Resolve-QaPlayerRuntime([string] $Executable) {
     [string] $directory
 }
 
+function Get-QaDiagnosticMarkerCount([string] $Path) {
+    # Match real failures: panic, standalone ERROR, or a nonzero mpv error code. Debug state
+    # dumps (`server_check_error=None`) and successful replies (`error=0`) are not errors.
+    @(Select-String -LiteralPath $Path -Pattern '(?i)panic|(?<![A-Za-z_])ERROR\b(?!\s*=)|\berror=(?!None\b|0\b)-?\d+').Count
+}
+
 function Preserve-QaLogs {
     $qa = Get-QaDirectory
     if (-not $qa) { return }
     foreach ($log in Get-ChildItem -LiteralPath $qa -File -Filter '*.log' -ErrorAction SilentlyContinue) {
-        $errorCount = @(Select-String -LiteralPath $log.FullName -Pattern 'panic|ERROR|error=' -CaseSensitive:$false).Count
+        $errorCount = Get-QaDiagnosticMarkerCount $log.FullName
         if ($errorCount -gt 0) {
             Note "debug log has $errorCount diagnostic error marker(s); raw contents omitted to keep credentials and server URLs out of QA artifacts"
         }
@@ -860,6 +916,8 @@ function Invoke-QaClickthrough {
         $script:qaSensitiveValues = @($script:qaSensitiveValues) + @($serverUrl)
         $exe = Join-Path $script:repoRoot 'target\debug\jellyfin-kattri.exe'
         if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Debug build not found: $exe" }
+        $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        Note "tested executable sha256: $exeHash"
 
         # Resolve and validate libmpv before loading credentials or starting the app.
         $mpvDirectory = $null
@@ -998,17 +1056,34 @@ function Invoke-QaClickthrough {
                     $rect = $play.Current.BoundingRectangle
                     Click-Point ([int]($rect.X + $rect.Width / 2)) ([int]($rect.Y + $rect.Height / 2))
                     Start-Sleep -Seconds 8
-                    if (-not (Click-AppCenter)) { Fail 'player window bounds were unavailable to reveal controls' }
+                    if (-not (Reveal-AppControls)) { Fail 'player window bounds were unavailable to reveal controls' }
                     Assert-Element 'Pause' -Context 'playing transport state' | Out-Null
                     Assert-Element 'Stream-only validation — session reporting is disabled.' -Context 'playback reporting suppression' | Out-Null
                     Save-Shot 'player-playing'
 
-                    $position = Find-UiElement 'Playback position'
-                    $beforeSeek = if ($position) { Get-ElementRangeValue $position } else { $null }
                     Send-AppKey ' '
                     Assert-Element 'Play' -Context 'paused transport state' | Out-Null
                     Save-Shot 'player-paused'
+                    # Paused controls stay visible, so the seek slider is stable to read here.
+                    $beforeSeek = Wait-RangeValue 'Playback position'
                     if ($null -ne $beforeSeek) {
+                        # Resume briefly, pause again, and assert the position advanced while unpaused.
+                        Send-AppKey ' '
+                        Assert-Element 'Pause' -Context 'resumed transport state for advancement check' | Out-Null
+                        Start-Sleep -Milliseconds 1600
+                        Send-AppKey ' '
+                        Assert-Element 'Play' -Context 'paused transport state after advancement check' | Out-Null
+                        $afterPlay = Wait-RangeValue 'Playback position'
+                        if ($null -eq $afterPlay) {
+                            Fail 'paused seek control did not expose a range value after playback'
+                        } else {
+                            if ($afterPlay -le $beforeSeek + 0.5) {
+                                Fail "playback position did not advance during unpaused playback ($([Math]::Round($beforeSeek, 1)) to $([Math]::Round($afterPlay, 1)))"
+                            } else {
+                                Note "asserted: playback position advanced during unpaused playback from $([Math]::Round($beforeSeek, 1)) to $([Math]::Round($afterPlay, 1))"
+                            }
+                            $beforeSeek = $afterPlay
+                        }
                         Send-AppKey '{RIGHT}'
                         Assert-RangeValueChanged 'Playback position' $beforeSeek | Out-Null
                     } else {
@@ -1018,12 +1093,16 @@ function Invoke-QaClickthrough {
                     Send-AppKey ' '
                     Assert-Element 'Pause' -Context 'resumed transport state' | Out-Null
 
-                    if (Click-Element 'Enter fullscreen') {
-                        Assert-Element 'Leave fullscreen' -Context 'fullscreen player state' | Out-Null
-                        Save-Shot 'player-fullscreen'
-                        Click-Element 'Leave fullscreen' | Out-Null
-                        Assert-Element 'Enter fullscreen' -Context 'windowed player state' | Out-Null
-                    }
+                    # Use the F11 shortcut so the fullscreen button cannot sit behind a taskbar
+                    # when a saved window placement extends past the work area; still assert the
+                    # accessible Enter/Leave fullscreen labels exposed by the player chrome.
+                    Send-AppKey '{F11}'
+                    if (-not (Reveal-AppControls)) { Fail 'fullscreen window bounds were unavailable' }
+                    Assert-Element 'Leave fullscreen' -Context 'fullscreen player state' | Out-Null
+                    Save-Shot 'player-fullscreen'
+                    Send-AppKey '{F11}'
+                    if (-not (Reveal-AppControls)) { Fail 'windowed player window bounds were unavailable' }
+                    Assert-Element 'Enter fullscreen' -Context 'windowed player state' | Out-Null
 
                     Send-AppKey 'x'
                     Assert-AnyElement @('Resume at', 'Play', 'Start over') 'details state after stopping playback' `

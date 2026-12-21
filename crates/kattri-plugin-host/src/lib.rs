@@ -1,4 +1,4 @@
-//! Plugin runtime for Jellyfin Kattri, built on wasmtime 49.0.3.
+//! Plugin runtime for Jellyfin Kattri, built on wasmtime 50.0.4.
 //!
 //! Guest code runs with fuel metering, a linear memory cap, an epoch deadline for
 //! wall-clock time and a host-side output size cap. The limit values come from

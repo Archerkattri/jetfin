@@ -4,13 +4,112 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.12 - unreleased hardening (2026-12-17)
+
+### Added
+
+- Android TV / Fire TV preview packaging: owner-signed ARM64 release APK path (`--signing release` with an external keystore, expected-certificate check, and monotonic SemVer `versionCode`), Fastlane metadata and 1.0.12 changelog, `.github/workflows/release-android-tv.yml` APK/checksum publication configuration, and a distribution/signing/store-feasibility runbook. No owner signing key or store submission exists, and no APK has been published. An API 36 x86-64 Android TV emulator with ARM64 translation installed and launched the final debug APK and exercised local-mock sign-in, Home, search text/caret editing, episode details, and Back; playback and hardware remote-only focus remain unvalidated. Fire OS 7/8/14 ARM64 devices are eligible on paper; Fire OS 16 (target API 36), 32-bit Fire TV hardware, and Vega OS are unsupported.
+- Roku sideload package version 1.0.12: manifest `build_version=12` is now checked against the workspace `Cargo.toml` version by the packaging script, and the deterministic ZIP is `packaging/roku/dist/jetfin-roku-1.0.12.zip`. No physical-device, developer-signing, or store validation exists.
+- Samsung Tizen TV feasibility runbook and unsigned `.wgt` packaging probe under `packaging/tizen-tv/`. Retail Tizen accepts only Web (`.wgt`) or .NET (`.tpk`) apps, so the native Rust/egui client cannot be shipped unchanged; a genuine client requires an explicit architecture decision.
+
+### Security
+
+- Explicit Sign out and Disconnect now clear saved OS-store tokens; remote thumbnail fetches use a DNS-validated, pinned, credential-free HTTP client; private CA and mTLS identities now reach the session WebSocket and playback relay; unsafe remote provider redirects and unspecified-IP targets are refused.
+- Roku source no longer persists access tokens, rejects unsafe plain HTTP hosts, fetches artwork through authenticated tasks, and validates the sideload package more strictly.
+
+### Fixed
+
+- Playback: resumed start fallback when duration settles before file load, proxy-bypass environment setup on single-threaded desktop startup (preserving non-UTF-8 exclusions; Android startup no longer mutates the process environment from its JVM-hosted entry point), non-selected external subtitles, quality-switch reporting and recovery state, remembered audio/subtitle selections, burn-in subtitle memory, subtitle task cleanup, audio-filter deduplication, display-mode restore, fullscreen/PiP window geometry with rapid PiP toggle coalescing, relay acceptance of server-required `Accept-Encoding: identity`, and input-map consistency.
+- SyncPlay: participant updates, paused-group playback, membership reconciliation, reconnect recovery, stale clock/sample expiry, stale group-list protection, and future command scheduling.
+- Downloads, profiles and settings: capped-206 continuation, restored queued/needs-auth resume, truncated-temp fail-closed behavior, orphan temp sweeps, cross-instance downloads lock, profile delete/create crash journals, and non-blocking settings writer failure/timeout recovery.
+- UI and performance: virtualized playlist lists, cached custom-theme palettes, bounded visible-artwork protection, requested-key-only artwork scans, selectable Light theme with softened tinted surfaces and a longer hero fade with readable carousel dots, accessible hero dots and focus rings, lazy-loaded CJK fallback fonts, Android TV on-screen keyboard space reservation with newest-character field preview and Done submission, and a bounded synthetic navigation/render regression budget. A worker-event repaint guard stops idle frame-rate redraws when the worker mailbox is empty (added regression test; Windows idle CPU fell from 0.203 to 0.094 s per 3 s first-window and 0.242 to 0.070 s late-window in the final randomized 10-pair UI set, 8/10 and 10/10 pairs lower). In the final Windows sets, idle working set/private memory were 9/10 pairs lower with differing default window geometry (not geometry-controlled); matched-geometry playback CPU/seek were inconclusive, not parity (5 pairs; CPU CI upper +0.703 s vs the 0.15 s margin, seek upper +86.6 ms vs 50 ms); clean-profile sign-in memory/CPU was 5-pair supporting evidence only (memory at best practical non-inferiority inside 4 MiB; CPU quantized to one 15.6 ms tick; geometry not recorded); default-geometry playback CPU was inconclusive (CI -0.609 to +0.265 s per 10 s, upper above the 0.15 s margin) while its working-set/private memory was practically non-inferior (upper bounds +0.40/+0.80 MiB inside the 4 MiB margin, CIs crossing zero); startup peak WS and session peak private were confirmed small increases beyond the 4 MiB margin, session peak WS a confirmed small increase within it, and startup peak private inconclusive. Margins are the historical values; no timestamped predeclaration was retained. No metric is near its 100x target (best decision-set ratio about 3.5x, late idle CPU); no Amdahl constituent trace exists to bound the remaining distance. 1.0.12 is not claimed regression-free. The in-app Browse while watching mini-player was removed; native Picture-in-Picture remains.
+- Packaging and docs: macOS `.pkg` and Linux `.run` checksum sidecars, Gatekeeper quarantine preserved, one-click installer launch/error handling, universal installer SBOM collection, same-version MSI upgrade handling, refreshed third-party notices, repository URLs, version/release documentation, and Roku sideload package validation.
+
+### Not yet provisioned or validated
+
+- The final 1.0.12 candidate has not been re-measured on the Linux validation host (SSH host offline); the pre-fix Linux idle RSS regression remains open. A Windows 2 h mixed-workload soak completed 53 cycles and 202 actions with 0 failures, 0 unresponsive samples, 0 diagnostic markers and a clean shutdown, but the debug host's working set/private memory trended upward over the session (final idle 414.4/473.5 MiB vs 257.2/216.3 MiB at startup; least-squares slopes +33.0/+59.2 MiB/h including warmup, +25.1/+45.4 MiB/h after the first 2 min). The release decision remains HOLD pending memory-trend investigation and a release-binary soak.
+- No production Android signing key, GitHub Actions secrets, store account, AAB build, 32-bit native libmpv build, or physical Android TV/Fire TV/Roku test was provisioned. The Android emulator pass did not validate playback or remote-only D-pad focus, and physical Samsung Tizen cannot run the native egui client.
+
+## 1.0.11 - 2026-12-13
+
+### Changed
+
+- The macOS bundle is now named `Jetfin.app`, and the DMG update target follows the current
+  release asset.
+
+## 1.0.10 - 2026-12-13
+
+### Fixed
+
+- Right-to-left track labels stay readable in left-to-right layouts, and system fallback fonts
+  load for subtitle and UI text.
+
+## 1.0.9 - 2026-12-13
+
+### Added
+
+- External subtitle files selected by the server are downloaded and attached to playback.
+- The in-app update notification links to the platform installer for the current release.
+
+## 1.0.8 - 2026-12-13
+
+### Added
+
+- Jetfin branding, the nested-fin icon, ClearLogo artwork, and the refreshed product screenshots.
+- LAN and remote-server failover for saved servers.
+
+### Changed
+
+- Updated the client, packaging, and repository URLs for the Jetfin rename.
+
+## 1.0.7 - 2026-12-13
+
+### Fixed
+
+- macOS and Linux libmpv builds enable the FFmpeg HTTP protocol and use the verified pinned
+  archives.
+- macOS no longer requires the Swift runtime for libmpv, and Linux packages carry the verified
+  NVDEC archive and NVIDIA notices.
+
+### Changed
+
+- Clean-runner runtime acceptance and packaging checks were hardened.
+
+## 1.0.6 - 2026-12-03
+
+### Fixed
+
+- Applied the architecture audit fixes and corrected the Latest Shows scheduler read-key collision
+  and home-row focus highlight.
+
+### Changed
+
+- Updated `wasmtime` to 50.0.4 and `serde_json` to 1.0.157.
+
+## 1.0.5 - 2026-12-03
+
+### Fixed
+
+- Home-shelf polish, quick actions, the FBO resize settle timer, bounded avatar and hero texture
+  caches, credential retention, and avatar I/O and clipping fixes.
+
+## 1.0.4 - 2026-12-02
+
+### Added
+
+- DirectPlay quality switching, profile sign-in polish, and refreshed UI behavior.
+
+### Changed
+
+- Replaced `chrono` with `jiff` and updated the Windows libmpv pin.
+
 ## 1.0.3 - 2026-12-01
 
 Patch and parity release with DirectPlay quality switching, PGS/subtitle runtime probes, UI performance optimizations, and dependency updates.
 
 ### Added
 
-- DirectPlay quality switching in the player bar and worker, reusing the active loopback relay when the proven DirectPlay source stays unchanged and restoring pause/position across reloads.
+- DirectPlay quality switching in the player bar and worker, preparing a replacement loopback relay and restoring pause/position across reloads (quality replacement is not claimed to reuse the prior relay).
 - Runtime probe coverage for PGS/bitmap subtitle switching, secondary subtitle rendering, track identity, reload pause restoration, and repeated playback retention.
 - Library pages and search results render poster cards with two-line titles, year, runtime and rating, matching the Home shelves. Search keeps its grouped layout and the card context menu.
 - The About page reports the runtime the host actually loaded: libmpv and FFmpeg versions and the GPU identity, alongside the app version, build target, device-ID file and log folder.
@@ -37,6 +136,9 @@ Patch and parity release with DirectPlay quality switching, PGS/subtitle runtime
   package replacement have not been demonstrated.
 - Packaging smoke and documentation contract checks were strengthened; Linux/macOS runtime execution
   remains unvalidated on this Windows host.
+- Refactor: screen state lives in its own state machines with explicit transitions, the app owns
+  that state instead of passing it through handlers, and an epoch boundary discards results that
+  arrive after a state change. Evidence: historical `scripts/check.ps1` run passed with 3,083 tests.
 
 ### Removed
 
@@ -48,12 +150,6 @@ Patch and parity release with DirectPlay quality switching, PGS/subtitle runtime
 
 - No production signing key or endpoint is configured. No actual installed-package replacement has
   been validated, and no actual HTTPS transport acceptance has been completed.
-
-### Changed
-
-- Refactor: screen state lives in its own state machines with explicit transitions, the app owns
-  that state instead of passing it through handlers, and an epoch boundary discards results that
-  arrive after a state change. Evidence: historical `scripts/check.ps1` run passed with 3,083 tests.
 
 ## 1.0.1 - 2026-11-21
 

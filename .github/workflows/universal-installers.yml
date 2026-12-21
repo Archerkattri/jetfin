@@ -18,8 +18,32 @@ permissions:
   contents: read
 
 jobs:
+  version-guard:
+    name: Release tag matches Cargo.toml version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify tag and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test -n "$VERSION"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [ "$TAG" != "$VERSION" ]; then
+              echo "error: release tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION" >&2
+              exit 1
+            fi
+          fi
+          echo "Version guard passed for $VERSION"
+
   windows-x64:
     name: Windows x64 payload
+    needs: version-guard
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -37,7 +61,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path payload | Out-Null
           Copy-Item target/release/jellyfin-kattri.exe payload/ -Force
-          Copy-Item target/libmpv/windows-x64/* payload/ -Force -Recurse
+          Copy-Item target/libmpv/windows-x64/libmpv-2.dll payload/ -Force
           Get-ChildItem payload | Select-Object Name, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -47,6 +71,7 @@ jobs:
 
   windows-arm64:
     name: Windows ARM64 payload
+    needs: version-guard
     runs-on: windows-11-arm
     timeout-minutes: 60
     steps:
@@ -64,7 +89,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path payload | Out-Null
           Copy-Item target/release/jellyfin-kattri.exe payload/ -Force
-          Copy-Item target/libmpv/windows-arm64/* payload/ -Force -Recurse
+          Copy-Item target/libmpv/windows-arm64/libmpv-2.dll payload/ -Force
           Get-ChildItem payload | Select-Object Name, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -112,6 +137,7 @@ jobs:
 
   linux-appimage-x64:
     name: Linux x64 AppImage payload
+    needs: version-guard
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
@@ -175,12 +201,15 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: universal-linux-run
-          path: dist/*.run
+          path: |
+            dist/*.run
+            dist/*.run.sha256
           if-no-files-found: error
           retention-days: 7
 
   macos-pkg:
     name: macOS universal package
+    needs: version-guard
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -209,6 +238,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: universal-macos-pkg
-          path: dist-macos/*.pkg
+          path: |
+            dist-macos/*.pkg
+            dist-macos/*.pkg.sha256
           if-no-files-found: error
           retention-days: 7

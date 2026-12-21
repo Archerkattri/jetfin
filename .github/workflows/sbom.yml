@@ -1,4 +1,4 @@
-# Collect the actual outputs of all three tag packaging workflows, then publish a
+# Collect the outputs of the platform and universal installer workflows, then publish a
 # source-bound Rust SBOM, native-component SBOM, and hashes of every release package.
 # This workflow uploads a GitHub Actions artifact only; it never publishes a release.
 
@@ -6,6 +6,7 @@ name: Release SBOM and asset binding
 
 on:
   workflow_run:
+    # The collector discovers the companion workflows for this same tag and SHA.
     workflows: ["Release Linux"]
     types: [completed]
 

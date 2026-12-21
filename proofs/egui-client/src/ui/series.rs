@@ -3,7 +3,7 @@
 //! This component owns the selected season and rendering state, but leaves data
 //! loading, errors, and playback actions to its caller.
 
-use super::{ui_text, ui_text_args};
+use super::{direction, ui_text, ui_text_args};
 use egui::{Color32, ProgressBar, RichText, Ui};
 use jellyfin_api::BaseItemDto;
 use kattri_i18n::ids;
@@ -64,6 +64,7 @@ impl SeriesPresentation {
         thumbnails: &std::collections::HashMap<String, egui::TextureHandle>,
         page: EpisodePageState,
     ) -> SeriesPresentationResponse {
+        let colors = crate::theme::active_palette();
         let ordered = ordered_seasons(seasons);
         if ordered.is_empty() {
             self.selected_season_id = None;
@@ -113,13 +114,14 @@ impl SeriesPresentation {
             ui.add_space(8.0);
             if matching_episodes.is_empty() {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(31, 31, 34))
-                    .corner_radius(egui::CornerRadius::same(12))
+                    .fill(colors.raised)
+                    .stroke(egui::Stroke::new(1.0, colors.divider))
+                    .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY))
                     .inner_margin(egui::Margin::symmetric(18, 16))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(ui_text(ids::SERIES_EMPTY_NO_EPISODES))
-                                .color(Color32::from_gray(164)),
+                                .color(colors.muted),
                         );
                     });
             } else {
@@ -248,10 +250,12 @@ fn episode_row(
     thumbnail: Option<&egui::TextureHandle>,
 ) -> Option<EpisodeRowAction> {
     let colors = crate::theme::active_palette();
+    let thumb_radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
     ui.push_id(&episode.id, |ui| {
         egui::Frame::new()
             .fill(colors.panel)
-            .corner_radius(egui::CornerRadius::same(12))
+            .stroke(egui::Stroke::new(1.0, colors.divider))
+            .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 let mut action = None;
@@ -269,29 +273,28 @@ fn episode_row(
                     match thumbnail {
                         Some(texture) => {
                             ui.painter().add(
-                                egui::epaint::RectShape::filled(
-                                    rect,
-                                    egui::CornerRadius::same(8),
-                                    Color32::WHITE,
-                                )
-                                .with_texture(
-                                    texture.id(),
-                                    super::artwork::cover_uv(texture.size_vec2(), rect.size()),
-                                ),
+                                egui::epaint::RectShape::filled(rect, thumb_radius, Color32::WHITE)
+                                    .with_texture(
+                                        texture.id(),
+                                        super::artwork::cover_uv(texture.size_vec2(), rect.size()),
+                                    ),
                             );
                         }
                         None => {
-                            ui.painter().rect_filled(
-                                rect,
-                                egui::CornerRadius::same(8),
-                                colors.raised,
-                            );
+                            ui.painter().rect_filled(rect, thumb_radius, colors.raised);
                         }
                     }
-                    if response.hovered() {
+                    if response.has_focus() {
                         ui.painter().rect_stroke(
                             rect,
-                            egui::CornerRadius::same(8),
+                            thumb_radius,
+                            egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else if response.hovered() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            thumb_radius,
                             egui::Stroke::new(1.5, colors.accent),
                             egui::StrokeKind::Outside,
                         );
@@ -348,30 +351,25 @@ fn episode_row(
                             if open.clicked() {
                                 action = Some(EpisodeRowAction::Open);
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if let Some(progress) = progress_fraction(episode) {
-                                        ui.add(
-                                            ProgressBar::new(progress)
-                                                .desired_width(96.0)
-                                                .desired_height(6.0)
-                                                .show_percentage(),
-                                        );
-                                    } else if is_played(episode) {
-                                        ui.label(
-                                            RichText::new(ui_text(ids::SERIES_EPISODE_WATCHED))
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(0x8F, 0xD1, 0x9E)),
-                                        );
-                                    }
-                                    if let Some(runtime) = format_runtime(episode.run_time_ticks) {
-                                        ui.label(
-                                            RichText::new(runtime).size(12.0).color(colors.muted),
-                                        );
-                                    }
-                                },
-                            );
+                            ui.with_layout(direction::trailing(egui::Align::Center), |ui| {
+                                if let Some(progress) = progress_fraction(episode) {
+                                    ui.add(
+                                        ProgressBar::new(progress)
+                                            .desired_width(96.0)
+                                            .desired_height(6.0)
+                                            .show_percentage(),
+                                    );
+                                } else if is_played(episode) {
+                                    ui.label(
+                                        RichText::new(ui_text(ids::SERIES_EPISODE_WATCHED))
+                                            .size(12.0)
+                                            .color(colors.muted),
+                                    );
+                                }
+                                if let Some(runtime) = format_runtime(episode.run_time_ticks) {
+                                    ui.label(RichText::new(runtime).size(12.0).color(colors.muted));
+                                }
+                            });
                         });
                         if let Some(overview) = episode
                             .overview
@@ -381,9 +379,7 @@ fn episode_row(
                         {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(overview)
-                                        .size(12.5)
-                                        .color(Color32::from_gray(176)),
+                                    RichText::new(overview).size(12.5).color(colors.muted),
                                 )
                                 .truncate(),
                             );

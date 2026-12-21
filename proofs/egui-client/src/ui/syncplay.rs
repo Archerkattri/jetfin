@@ -134,7 +134,37 @@ impl SyncPlayScreenState {
         }
         self.load_request = None;
         self.load_state = LoadState::Loaded;
-        self.groups = groups;
+        let snapshot_newest = groups
+            .iter()
+            .map(|group| group.last_updated_at.as_str())
+            .filter(|timestamp| !timestamp.is_empty())
+            .max()
+            .unwrap_or("")
+            .to_owned();
+        let mut merged = Vec::with_capacity(groups.len());
+        for incoming in groups {
+            if let Some(existing) = self
+                .groups
+                .iter()
+                .find(|existing| existing.group_id == incoming.group_id)
+                && snapshot_is_older(&existing.last_updated_at, &incoming.last_updated_at)
+            {
+                merged.push(existing.clone());
+            } else {
+                merged.push(incoming);
+            }
+        }
+        for existing in &self.groups {
+            if !merged
+                .iter()
+                .any(|group| group.group_id == existing.group_id)
+                && !existing.last_updated_at.is_empty()
+                && existing.last_updated_at.as_str() > snapshot_newest.as_str()
+            {
+                merged.push(existing.clone());
+            }
+        }
+        self.groups = merged;
         true
     }
 

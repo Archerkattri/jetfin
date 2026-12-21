@@ -41,6 +41,7 @@ use url::Url;
 use crate::remote::parse_session_message;
 use crate::remote_command::{RemoteCommand, RemoteCommandError};
 use crate::{GroupState, JellyfinClient, Session, SyncPlayGroup};
+use rustls::pki_types::pem::PemObject;
 
 /// Largest inbound message or frame, in bytes. A session command is a few hundred bytes.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -246,9 +247,13 @@ impl SessionSocket {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
-        // `Connector::Plain` keeps `ws` unencrypted. For `wss` the default rustls connector
-        // (native roots) is used.
-        let connector = plain.then_some(Connector::Plain);
+        // `Connector::Plain` keeps `ws` unencrypted. For `wss` the configured private CA and
+        // client identity are applied; otherwise native roots are used by default.
+        let connector = if plain {
+            Some(Connector::Plain)
+        } else {
+            build_tls_connector(client)?
+        };
         let (mut socket, _response) =
             tungstenite::client_tls_with_config(request, stream, Some(config), connector)
                 .map_err(|error| handshake_error(error, deadline, &clock))?;
@@ -300,6 +305,47 @@ impl SessionSocket {
             Err(error) => Err(WebSocketError::Transport(Box::new(error))),
         }
     }
+}
+
+/// Build a rustls connector when the client has a private CA or mutual-TLS identity.
+/// Returning `None` keeps tungstenite's native-root default connector.
+fn build_tls_connector(client: &JellyfinClient) -> Result<Option<Connector>, WebSocketError> {
+    if client.config.custom_ca_pem.is_none() && client.config.client_identity_pem.is_none() {
+        return Ok(None);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    let _ = roots.add_parsable_certificates(native.certs);
+    if let Some(pem) = client.config.custom_ca_pem.as_deref() {
+        let mut added = 0usize;
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
+            let cert = cert.map_err(|_| WebSocketError::InvalidConfiguration)?;
+            roots
+                .add(cert)
+                .map_err(|_| WebSocketError::InvalidConfiguration)?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(WebSocketError::InvalidConfiguration);
+        }
+    }
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let tls = if let Some(pem) = client.config.client_identity_pem.as_deref() {
+        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| WebSocketError::InvalidConfiguration)?;
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(pem)
+            .map_err(|_| WebSocketError::InvalidConfiguration)?;
+        if certs.is_empty() {
+            return Err(WebSocketError::InvalidConfiguration);
+        }
+        builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|_| WebSocketError::InvalidConfiguration)?
+    } else {
+        builder.with_no_client_auth()
+    };
+    Ok(Some(Connector::Rustls(Arc::new(tls))))
 }
 
 /// Map one protocol message to the inbound result. Only text frames carry session

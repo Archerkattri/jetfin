@@ -44,6 +44,8 @@ fn populated() -> Settings {
         resume_rewind_seconds: 10,
         auto_play_next_episode: false,
         external_player: true,
+        external_player_kind: kattri_settings::ExternalPlayerKind::Custom,
+        external_player_path: Some(PathBuf::from("/opt/players/mpv")),
         max_streaming_bitrate: 20_000_000,
         theme_media: false,
         unknown: toml::Table::new(),

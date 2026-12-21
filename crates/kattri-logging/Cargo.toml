@@ -8,7 +8,7 @@ publish = false
 description = "Production log file for Jellyfin Kattri: rotation, level control and redaction"
 
 [dependencies]
-directories = "6"
+kattri-platform = { path = "../kattri-platform" }
 kattri-guard = { path = "../kattri-guard" }
 thiserror = "2"
 tracing = "=0.1.44"

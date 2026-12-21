@@ -25,6 +25,13 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 pub const MAX_BASE_URL_BYTES: usize = 2048;
 /// Maximum persisted record size in bytes.
 pub const MAX_RECORD_BYTES: usize = 256 * 1024;
+/// Maximum compatibility acknowledgments kept per saved server: one per
+/// profile, with the oldest dropped when a new profile acknowledges.
+pub const MAX_COMPAT_ACKNOWLEDGMENTS: usize = 16;
+/// Maximum profile name length in a compatibility acknowledgment, in characters.
+pub const MAX_COMPAT_PROFILE_CHARS: usize = 32;
+/// Maximum version identity length in a compatibility acknowledgment, in characters.
+pub const MAX_COMPAT_VERSION_CHARS: usize = 128;
 const MAX_JSON_DEPTH: usize = 8;
 
 /// Why a server list operation or record decode was refused. Variants carry no
@@ -44,6 +51,7 @@ pub enum ServerListError {
     UnsupportedVersion,
     MalformedRecord,
     RecordTooLarge,
+    InvalidCompatAcknowledgment,
 }
 
 impl fmt::Display for ServerListError {
@@ -66,6 +74,9 @@ impl fmt::Display for ServerListError {
             Self::UnsupportedVersion => "Saved server list has an unsupported version",
             Self::MalformedRecord => "Saved server list is malformed",
             Self::RecordTooLarge => "Saved server list is too large",
+            Self::InvalidCompatAcknowledgment => {
+                "Compatibility acknowledgment has an invalid profile or version"
+            }
         };
         formatter.write_str(message)
     }
@@ -116,6 +127,52 @@ impl ServerId {
     }
 }
 
+/// One remembered "Continue anyway" choice for a server version.
+///
+/// Scoped to the local profile that made it and to the exact version identity
+/// (see `server_compat::version_key`). A newer version no longer matches, so
+/// the warning returns; another profile or another server never matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompatAcknowledgment {
+    profile: String,
+    version: String,
+}
+
+impl CompatAcknowledgment {
+    /// Validates and builds an acknowledgment. Neither field is a secret, but
+    /// both are bounded and restricted to printable version/profile text so a
+    /// saved record stays small and displayable.
+    pub fn new(profile: &str, version: &str) -> Result<Self, ServerListError> {
+        let profile = profile.trim();
+        let version = version.trim();
+        let profile_ok = !profile.is_empty()
+            && profile.chars().count() <= MAX_COMPAT_PROFILE_CHARS
+            && profile
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+        let version_ok = !version.is_empty()
+            && version.chars().count() <= MAX_COMPAT_VERSION_CHARS
+            && version
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'));
+        if !profile_ok || !version_ok {
+            return Err(ServerListError::InvalidCompatAcknowledgment);
+        }
+        Ok(Self {
+            profile: profile.to_owned(),
+            version: version.to_owned(),
+        })
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+}
+
 /// One saved server. Fields are private so every entry passes [`ServerEntry::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerEntry {
@@ -124,6 +181,7 @@ pub struct ServerEntry {
     base_url: String,
     fallback_url: Option<String>,
     allow_insecure_remote_http: bool,
+    compat_acknowledgments: Vec<CompatAcknowledgment>,
 }
 
 impl ServerEntry {
@@ -141,6 +199,7 @@ impl ServerEntry {
             base_url: canonical_base_url(base_url, allow_insecure_remote_http)?,
             fallback_url: None,
             allow_insecure_remote_http,
+            compat_acknowledgments: Vec::new(),
         })
     }
 
@@ -178,6 +237,52 @@ impl ServerEntry {
         }
         self.fallback_url = Some(canonical);
         Ok(())
+    }
+
+    /// All remembered compatibility acknowledgments, oldest first.
+    pub fn compat_acknowledgments(&self) -> &[CompatAcknowledgment] {
+        &self.compat_acknowledgments
+    }
+
+    /// The exact version this profile already continued past, if any.
+    pub fn acknowledged_version(&self, profile: &str) -> Option<&str> {
+        self.compat_acknowledgments
+            .iter()
+            .find(|ack| ack.profile == profile)
+            .map(CompatAcknowledgment::version)
+    }
+
+    /// Remembers "Continue anyway" for `profile` and the exact version
+    /// identity `version`. A later acknowledgment for the same profile
+    /// replaces the earlier one, so changing the version invalidates it. The
+    /// list is bounded; the oldest profile is dropped when it is full.
+    pub fn acknowledge_version(
+        &mut self,
+        profile: &str,
+        version: &str,
+    ) -> Result<(), ServerListError> {
+        let acknowledgment = CompatAcknowledgment::new(profile, version)?;
+        if let Some(existing) = self
+            .compat_acknowledgments
+            .iter_mut()
+            .find(|ack| ack.profile == acknowledgment.profile)
+        {
+            *existing = acknowledgment;
+        } else {
+            if self.compat_acknowledgments.len() >= MAX_COMPAT_ACKNOWLEDGMENTS {
+                self.compat_acknowledgments.remove(0);
+            }
+            self.compat_acknowledgments.push(acknowledgment);
+        }
+        Ok(())
+    }
+
+    /// Drops one profile's acknowledgment, if present.
+    pub fn forget_acknowledged_version(&mut self, profile: &str) -> bool {
+        let before = self.compat_acknowledgments.len();
+        self.compat_acknowledgments
+            .retain(|ack| ack.profile != profile);
+        self.compat_acknowledgments.len() != before
     }
 }
 
@@ -282,6 +387,28 @@ impl ServerList {
         entry.set_fallback_url(fallback_url)
     }
 
+    /// The entry saved for a canonical base URL, if any.
+    pub fn find_by_base_url(&self, base_url: &str) -> Option<&ServerEntry> {
+        self.entries.iter().find(|entry| entry.base_url == base_url)
+    }
+
+    /// Remembers "Continue anyway" for one saved server, profile and exact
+    /// version identity. Returns [`ServerListError::NotFound`] for a server
+    /// that is not saved yet.
+    pub fn acknowledge_version(
+        &mut self,
+        base_url: &str,
+        profile: &str,
+        version: &str,
+    ) -> Result<(), ServerListError> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.base_url == base_url)
+            .ok_or(ServerListError::NotFound)?;
+        entry.acknowledge_version(profile, version)
+    }
+
     /// Canonicalize a user-entered server URL using the exact same rules as [`ServerEntry`].
     pub fn canonicalize_url(
         raw: &str,
@@ -325,6 +452,20 @@ impl ServerList {
             if let Some(fallback) = &entry.fallback_url {
                 out.push_str(",\"fallback_url\":");
                 write_json_string(&mut out, fallback);
+            }
+            if !entry.compat_acknowledgments.is_empty() {
+                out.push_str(",\"compat_acknowledgments\":[");
+                for (index, ack) in entry.compat_acknowledgments.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"profile\":");
+                    write_json_string(&mut out, &ack.profile);
+                    out.push_str(",\"version\":");
+                    write_json_string(&mut out, &ack.version);
+                    out.push('}');
+                }
+                out.push(']');
             }
             out.push('}');
         }
@@ -373,7 +514,7 @@ impl ServerList {
                     "base_url",
                     "allow_insecure_remote_http",
                 ],
-                &["fallback_url"],
+                &["fallback_url", "compat_acknowledgments"],
             )?;
             let id = ServerId::parse(json_str(members, "id")?)?;
             let allow = match find_field(members, "allow_insecure_remote_http")? {
@@ -392,6 +533,9 @@ impl ServerList {
                     Json::String(raw) => entry.set_fallback_url(Some(raw))?,
                     _ => return Err(E::MalformedRecord),
                 }
+            }
+            if let Ok(value) = find_field(members, "compat_acknowledgments") {
+                apply_compat_acknowledgments(&mut entry, value);
             }
             list.add(entry)?;
         }
@@ -545,12 +689,10 @@ fn valid_hostname(host: &str) -> bool {
 }
 
 /// Same rule as `jellyfin-api`'s `is_local_host`: localhost names, `.localhost`
-/// and `.local` names, and loopback, private, or link-local addresses.
+/// names, and loopback, private, or link-local addresses. `.local` is not local:
+/// any LAN peer can answer mDNS.
 fn is_local_host(host: &Host) -> bool {
-    if host.text == "localhost"
-        || host.text.ends_with(".localhost")
-        || host.text.ends_with(".local")
-    {
+    if host.text == "localhost" || host.text.ends_with(".localhost") {
         return true;
     }
     match host.ip {
@@ -595,6 +737,36 @@ fn check_keys(members: &[(String, Json)], expected: &[&str]) -> Result<(), Serve
     }
 }
 
+/// Reads the optional acknowledgment list into `entry`.
+///
+/// A malformed item is skipped, never fatal: the worst outcome of bad
+/// acknowledgment data is that the version warning appears again. Treating it
+/// as a corrupt record would cost the user every saved connection.
+fn apply_compat_acknowledgments(entry: &mut ServerEntry, value: &Json) {
+    let Json::Array(items) = value else {
+        return;
+    };
+    for item in items {
+        let Json::Object(members) = item else {
+            continue;
+        };
+        let exact_keys = members
+            .iter()
+            .all(|(name, _)| name == "profile" || name == "version")
+            && members.iter().filter(|(name, _)| name == "profile").count() == 1
+            && members.iter().filter(|(name, _)| name == "version").count() == 1;
+        if !exact_keys {
+            continue;
+        }
+        let (Ok(profile), Ok(version)) =
+            (json_str(members, "profile"), json_str(members, "version"))
+        else {
+            continue;
+        };
+        let _ = entry.acknowledge_version(profile, version);
+    }
+}
+
 fn check_server_keys(
     members: &[(String, Json)],
     required: &[&str],
@@ -624,6 +796,9 @@ pub const RECORD_KEYS: &[&str] = &[
     "base_url",
     "fallback_url",
     "allow_insecure_remote_http",
+    "compat_acknowledgments",
+    "profile",
+    "version",
 ];
 
 fn write_json_string(out: &mut String, value: &str) {
@@ -886,13 +1061,21 @@ mod tests {
             "http://172.16.0.4",
             "http://127.0.0.1:8096",
             "http://localhost:8096",
-            "http://media.local:8096",
             "http://[::1]:8096",
             "http://[fd00::20]:8096",
         ] {
             let result = ServerEntry::new(ServerId::parse(GUID_A)?, "Home", url, false);
             assert!(result.is_ok(), "{url} refused: {:?}", result.err());
         }
+        assert!(
+            ServerEntry::new(
+                ServerId::parse(GUID_A)?,
+                "Home",
+                "http://media.local:8096",
+                false,
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1226,6 +1409,165 @@ mod tests {
             decoded.entries()[0].fallback_url(),
             Some("https://remote.example")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compat_acknowledgment_is_per_server_and_per_profile() -> Result<(), ServerListError> {
+        let mut list = ServerList::new();
+        list.add(entry(GUID_A, "A", "https://a.example")?)?;
+        list.add(entry(GUID_B, "B", "https://b.example")?)?;
+        list.acknowledge_version("https://a.example", "kids", "12.5.0")?;
+
+        let decoded = ServerList::decode(&list.encode())?;
+        let a = decoded
+            .find_by_base_url("https://a.example")
+            .expect("A survives");
+        let b = decoded
+            .find_by_base_url("https://b.example")
+            .expect("B survives");
+        assert_eq!(a.acknowledged_version("kids"), Some("12.5.0"));
+        assert_eq!(
+            a.acknowledged_version("default"),
+            None,
+            "another profile must not inherit the acknowledgment"
+        );
+        assert_eq!(
+            b.acknowledged_version("kids"),
+            None,
+            "another server must not inherit the acknowledgment"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_server_version_invalidates_the_acknowledgment() -> Result<(), ServerListError> {
+        let mut entry = entry(GUID_A, "A", "https://a.example")?;
+        entry.acknowledge_version("default", "12.5.0")?;
+        assert_eq!(entry.acknowledged_version("default"), Some("12.5.0"));
+        entry.acknowledge_version("default", "12.6.0")?;
+        assert_eq!(entry.acknowledged_version("default"), Some("12.6.0"));
+        assert!(
+            entry
+                .compat_acknowledgments()
+                .iter()
+                .all(|ack| ack.version() != "12.5.0"),
+            "the old version is replaced, not kept alongside"
+        );
+        assert!(entry.forget_acknowledged_version("default"));
+        assert_eq!(entry.acknowledged_version("default"), None);
+        assert!(!entry.forget_acknowledged_version("default"));
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledgments_are_bounded_and_validated() -> Result<(), ServerListError> {
+        let mut entry = entry(GUID_A, "A", "https://a.example")?;
+        let long_profile = "p".repeat(MAX_COMPAT_PROFILE_CHARS + 1);
+        for bad_profile in ["", "  ", "with space", "quote\"", long_profile.as_str()] {
+            assert_eq!(
+                entry.acknowledge_version(bad_profile, "12.5.0"),
+                Err(ServerListError::InvalidCompatAcknowledgment),
+                "{bad_profile:?}"
+            );
+        }
+        let long_version = "9".repeat(MAX_COMPAT_VERSION_CHARS + 1);
+        for bad_version in ["", "  ", "1 2", "semi;colon", long_version.as_str()] {
+            assert_eq!(
+                entry.acknowledge_version("default", bad_version),
+                Err(ServerListError::InvalidCompatAcknowledgment),
+                "{bad_version:?}"
+            );
+        }
+        for index in 0..(MAX_COMPAT_ACKNOWLEDGMENTS + 1) {
+            entry.acknowledge_version(&format!("p{index}"), "12.5.0")?;
+        }
+        assert_eq!(
+            entry.compat_acknowledgments().len(),
+            MAX_COMPAT_ACKNOWLEDGMENTS
+        );
+        assert_eq!(
+            entry.acknowledged_version("p0"),
+            None,
+            "the oldest profile is dropped when full"
+        );
+        assert_eq!(entry.acknowledged_version("p1"), Some("12.5.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledging_needs_a_saved_server() -> Result<(), ServerListError> {
+        let mut list = ServerList::new();
+        assert_eq!(
+            list.acknowledge_version("https://missing.example", "default", "12.5.0"),
+            Err(ServerListError::NotFound)
+        );
+        list.add(entry(GUID_A, "A", "https://a.example")?)?;
+        list.acknowledge_version("https://a.example", "default", "12.5.0")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_previous_record_without_acknowledgments_still_loads() -> Result<(), ServerListError> {
+        // Exactly what the earlier version wrote, including a fallback URL.
+        let old = "{\"version\":1,\"default_id\":\"11111111-2222-4333-8444-555555555555\",\"servers\":[{\"id\":\"11111111-2222-4333-8444-555555555555\",\"display_name\":\"Home\",\"base_url\":\"https://a.example\",\"allow_insecure_remote_http\":false,\"fallback_url\":\"https://b.example\"}]}";
+        let decoded = ServerList::decode(old)?;
+        assert_eq!(decoded.entries().len(), 1);
+        assert_eq!(decoded.entries()[0].base_url(), "https://a.example");
+        assert_eq!(
+            decoded.entries()[0].fallback_url(),
+            Some("https://b.example")
+        );
+        assert!(decoded.entries()[0].compat_acknowledgments().is_empty());
+        assert!(
+            decoded
+                .encode()
+                .contains("\"fallback_url\":\"https://b.example\"")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_acknowledgments_never_cost_a_saved_server() -> Result<(), ServerListError> {
+        let mut list = ServerList::new();
+        list.add(entry(GUID_A, "A", "https://a.example")?)?;
+        let valid = list.encode();
+        let cases = [
+            valid.replacen(
+                "\"allow_insecure_remote_http\":false",
+                "\"allow_insecure_remote_http\":false,\"compat_acknowledgments\":\"junk\"",
+                1,
+            ),
+            valid.replacen(
+                "\"allow_insecure_remote_http\":false",
+                "\"allow_insecure_remote_http\":false,\"compat_acknowledgments\":[42]",
+                1,
+            ),
+            valid.replacen(
+                "\"allow_insecure_remote_http\":false",
+                "\"allow_insecure_remote_http\":false,\"compat_acknowledgments\":[{\"profile\":\"default\"}]",
+                1,
+            ),
+            valid.replacen(
+                "\"allow_insecure_remote_http\":false",
+                "\"allow_insecure_remote_http\":false,\"compat_acknowledgments\":[{\"profile\":\"default\",\"version\":\"12.5.0\",\"extra\":1}]",
+                1,
+            ),
+            valid.replacen(
+                "\"allow_insecure_remote_http\":false",
+                "\"allow_insecure_remote_http\":false,\"compat_acknowledgments\":[{\"profile\":\"bad profile\",\"version\":\"12.5.0\"}]",
+                1,
+            ),
+        ];
+        for bad in cases {
+            let decoded = ServerList::decode(&bad)?;
+            assert_eq!(decoded.entries().len(), 1, "{bad}");
+            assert_eq!(decoded.entries()[0].base_url(), "https://a.example");
+            assert!(
+                decoded.entries()[0].compat_acknowledgments().is_empty(),
+                "{bad}"
+            );
+        }
         Ok(())
     }
 

@@ -948,3 +948,346 @@ fn configured_shutdown_grace_reports_abandoned_ordered_work_and_fast_shutdown_fl
         WorkerShutdownReport::default()
     );
 }
+
+#[test]
+fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() {
+    let epoch = kattri_client_core::epoch::Epoch::NONE;
+    let mut cases: Vec<(usize, WorkerCommand)> = vec![
+        (
+            0,
+            WorkerCommand::CheckServer {
+                request_id: 1,
+                server_url: "http://127.0.0.1".into(),
+                allow_insecure_remote_http: false,
+            },
+        ),
+        (
+            1,
+            WorkerCommand::FetchItems {
+                request_id: 2,
+                epoch,
+                query: ItemQuery::default(),
+            },
+        ),
+        (
+            1,
+            WorkerCommand::ListLibrarySuggestions {
+                request_id: 3,
+                epoch,
+                library_id: "library".into(),
+            },
+        ),
+        (1, WorkerCommand::ListUpcomingEpisodes { request_id: 4 }),
+        (
+            2,
+            WorkerCommand::GetItem {
+                request_id: 5,
+                epoch,
+                item_id: "item".into(),
+            },
+        ),
+        (
+            6,
+            WorkerCommand::LoadHomeCatalog {
+                request_id: 6,
+                epoch,
+                kind: crate::worker::HomeCatalogKind::Libraries,
+            },
+        ),
+        (
+            7,
+            WorkerCommand::LoadHomeCatalog {
+                request_id: 7,
+                epoch,
+                kind: crate::worker::HomeCatalogKind::Collections,
+            },
+        ),
+        (
+            8,
+            WorkerCommand::ListSeasons {
+                request_id: 8,
+                epoch,
+                series_id: "series".into(),
+            },
+        ),
+        (
+            9,
+            WorkerCommand::ListEpisodes {
+                request_id: 9,
+                epoch,
+                series_id: "series".into(),
+                season_id: "season".into(),
+            },
+        ),
+        (
+            10,
+            WorkerCommand::ListSimilar {
+                request_id: 10,
+                epoch,
+                item_id: "item".into(),
+                limit: 1,
+            },
+        ),
+        (
+            11,
+            WorkerCommand::ListPersonItems {
+                request_id: 11,
+                epoch,
+                person_id: "person".into(),
+                limit: 1,
+            },
+        ),
+        (
+            12,
+            WorkerCommand::CheckQuickConnect {
+                request_id: 12,
+                server_url: "http://127.0.0.1".into(),
+                allow_insecure_remote_http: false,
+            },
+        ),
+        (
+            13,
+            WorkerCommand::GetTrickplayResolutions {
+                request_id: 13,
+                item_id: "item".into(),
+                media_source_id: None,
+            },
+        ),
+        (
+            14,
+            WorkerCommand::SearchRemoteSubtitles {
+                request_id: 14,
+                item_id: "item".into(),
+                language: "en".into(),
+            },
+        ),
+        (15, WorkerCommand::ListSubtitleCultures { request_id: 15 }),
+        (16, WorkerCommand::CheckLatestRelease { request_id: 16 }),
+        (
+            17,
+            WorkerCommand::ThemeMedia {
+                request_id: 17,
+                epoch,
+                item_id: "item".into(),
+            },
+        ),
+        (
+            18,
+            WorkerCommand::GetAdjacentEpisodes {
+                request_id: 18,
+                epoch,
+                series_id: "series".into(),
+                episode_id: "episode".into(),
+            },
+        ),
+        (
+            19,
+            WorkerCommand::ListSeasonSiblings {
+                request_id: 19,
+                epoch,
+                series_id: "series".into(),
+                season: 1,
+            },
+        ),
+        (
+            20,
+            WorkerCommand::ListExtras {
+                request_id: 20,
+                epoch,
+                item_id: "item".into(),
+            },
+        ),
+        (
+            21,
+            WorkerCommand::GetLyrics {
+                request_id: 21,
+                epoch,
+                item_id: "item".into(),
+            },
+        ),
+        (
+            22,
+            WorkerCommand::ListMediaSegments {
+                request_id: 22,
+                epoch,
+                item_id: "item".into(),
+            },
+        ),
+        (
+            23,
+            WorkerCommand::GetSeriesNextUp {
+                request_id: 23,
+                series_id: "series".into(),
+            },
+        ),
+        (
+            24,
+            WorkerCommand::ListGenres {
+                request_id: 24,
+                epoch,
+                parent_id: None,
+                item_types: None,
+            },
+        ),
+        (
+            25,
+            WorkerCommand::ListMusicAlbumTracks {
+                request_id: 25,
+                epoch,
+                album_id: "album".into(),
+            },
+        ),
+        (
+            26,
+            WorkerCommand::ListPlaylistItems {
+                request_id: 26,
+                epoch,
+                playlist_id: "playlist".into(),
+            },
+        ),
+        (27, WorkerCommand::ListUserPlaylists { request_id: 27 }),
+        (28, WorkerCommand::ListMenuCollections { request_id: 28 }),
+        (29, WorkerCommand::LoadPlaylistCandidates { request_id: 29 }),
+        (
+            30,
+            WorkerCommand::LoadLiveTvChannels {
+                request_id: 30,
+                epoch,
+                start_index: 0,
+                limit: 1,
+            },
+        ),
+        (
+            31,
+            WorkerCommand::SearchLiveTvChannels {
+                request_id: 31,
+                epoch,
+                term: "news".into(),
+                start_index: 0,
+                limit: 1,
+            },
+        ),
+        (
+            32,
+            WorkerCommand::LoadLiveTvPrograms {
+                request_id: 32,
+                epoch,
+                window: jellyfin_api::GuideWindow::new(0, 1).expect("valid guide window"),
+                channel_ids: Vec::new(),
+            },
+        ),
+        (33, WorkerCommand::LoadRecordings { request_id: 33 }),
+        (
+            34,
+            WorkerCommand::RestoreQueueItems {
+                request_id: 34,
+                epoch,
+                item_ids: Vec::new(),
+            },
+        ),
+        (
+            35,
+            WorkerCommand::ShuffleSeries {
+                request_id: 35,
+                series_id: "series".into(),
+            },
+        ),
+        (36, WorkerCommand::LoadDashboard { request_id: 36 }),
+        (
+            37,
+            WorkerCommand::LoadAdminUsers {
+                request_id: 37,
+                generation: 0,
+            },
+        ),
+        (
+            38,
+            WorkerCommand::LoadMetadataManager {
+                request_id: 38,
+                epoch,
+                query: Box::new(ItemQuery::default()),
+            },
+        ),
+    ];
+    for row in HomeRowKind::ALL {
+        cases.push((
+            home_row_read_key(row),
+            WorkerCommand::LoadHomeRow {
+                request_id: 40,
+                epoch,
+                row,
+            },
+        ));
+    }
+
+    let mut covered = [false; READ_KEYS];
+    for (expected, command) in &cases {
+        assert_eq!(
+            command.read_key(),
+            Some(*expected),
+            "unexpected read key for {}",
+            command_name(command)
+        );
+        assert!(
+            *expected < READ_KEYS,
+            "read key {expected} for {} exceeds READ_KEYS {READ_KEYS}",
+            command_name(command)
+        );
+        assert_eq!(
+            command.lane(),
+            Lane::Read,
+            "read-key command {} must use the read lane",
+            command_name(command)
+        );
+        covered[*expected] = true;
+    }
+    assert_eq!(
+        covered.iter().filter(|covered| **covered).count(),
+        READ_KEYS,
+        "every READ_KEYS slot should map to at least one classified read command"
+    );
+}
+
+fn command_name(command: &WorkerCommand) -> &'static str {
+    match command {
+        WorkerCommand::CheckServer { .. } => "CheckServer",
+        WorkerCommand::FetchItems { .. } => "FetchItems",
+        WorkerCommand::ListLibrarySuggestions { .. } => "ListLibrarySuggestions",
+        WorkerCommand::ListUpcomingEpisodes { .. } => "ListUpcomingEpisodes",
+        WorkerCommand::GetItem { .. } => "GetItem",
+        WorkerCommand::LoadHomeRow { .. } => "LoadHomeRow",
+        WorkerCommand::LoadHomeCatalog { .. } => "LoadHomeCatalog",
+        WorkerCommand::ListSeasons { .. } => "ListSeasons",
+        WorkerCommand::ListEpisodes { .. } => "ListEpisodes",
+        WorkerCommand::ListSimilar { .. } => "ListSimilar",
+        WorkerCommand::ListPersonItems { .. } => "ListPersonItems",
+        WorkerCommand::CheckQuickConnect { .. } => "CheckQuickConnect",
+        WorkerCommand::GetTrickplayResolutions { .. } => "GetTrickplayResolutions",
+        WorkerCommand::SearchRemoteSubtitles { .. } => "SearchRemoteSubtitles",
+        WorkerCommand::ListSubtitleCultures { .. } => "ListSubtitleCultures",
+        WorkerCommand::CheckLatestRelease { .. } => "CheckLatestRelease",
+        WorkerCommand::ThemeMedia { .. } => "ThemeMedia",
+        WorkerCommand::GetAdjacentEpisodes { .. } => "GetAdjacentEpisodes",
+        WorkerCommand::ListSeasonSiblings { .. } => "ListSeasonSiblings",
+        WorkerCommand::ListExtras { .. } => "ListExtras",
+        WorkerCommand::GetLyrics { .. } => "GetLyrics",
+        WorkerCommand::ListMediaSegments { .. } => "ListMediaSegments",
+        WorkerCommand::GetSeriesNextUp { .. } => "GetSeriesNextUp",
+        WorkerCommand::ListGenres { .. } => "ListGenres",
+        WorkerCommand::ListMusicAlbumTracks { .. } => "ListMusicAlbumTracks",
+        WorkerCommand::ListPlaylistItems { .. } => "ListPlaylistItems",
+        WorkerCommand::ListUserPlaylists { .. } => "ListUserPlaylists",
+        WorkerCommand::ListMenuCollections { .. } => "ListMenuCollections",
+        WorkerCommand::LoadPlaylistCandidates { .. } => "LoadPlaylistCandidates",
+        WorkerCommand::LoadLiveTvChannels { .. } => "LoadLiveTvChannels",
+        WorkerCommand::SearchLiveTvChannels { .. } => "SearchLiveTvChannels",
+        WorkerCommand::LoadLiveTvPrograms { .. } => "LoadLiveTvPrograms",
+        WorkerCommand::LoadRecordings { .. } => "LoadRecordings",
+        WorkerCommand::RestoreQueueItems { .. } => "RestoreQueueItems",
+        WorkerCommand::ShuffleSeries { .. } => "ShuffleSeries",
+        WorkerCommand::LoadDashboard { .. } => "LoadDashboard",
+        WorkerCommand::LoadAdminUsers { .. } => "LoadAdminUsers",
+        WorkerCommand::LoadMetadataManager { .. } => "LoadMetadataManager",
+        _ => "unclassified read-key command",
+    }
+}

@@ -41,10 +41,23 @@ pub struct Settings {
     pub diagnostics: DiagnosticsSettings,
     pub parental: ParentalSettings,
     pub admin: AdminSettings,
+    /// Per-profile watched/favorite sync switches. Omitted while both are unset and no
+    /// unknown keys were preserved, so a version 3 document keeps its shape.
+    #[serde(default, skip_serializing_if = "SyncSettings::is_unset")]
+    pub sync: SyncSettings,
     /// Per-series language choices (M2-10), never track IDs or paths.
     pub series_languages: Vec<SeriesLanguageSetting>,
     /// Local Home suppressions, scoped to one server, profile, and series GUID.
     pub home_hidden_series: Vec<HomeSeriesSuppressionSetting>,
+    /// Local Home suppressions for non-episode cards, scoped to one server, profile, and item.
+    pub home_hidden_items: Vec<HomeItemSuppressionSetting>,
+    /// Remembered episode versions per series, scoped to one server and profile.
+    pub series_version_preferences: Vec<SeriesVersionPreferenceSetting>,
+    /// Per-show intro/credits skip choices, scoped to one server, profile, and series.
+    pub series_skip_overrides: Vec<SeriesSkipOverrideSetting>,
+    /// Last device chosen for "Play on...", scoped to one server and profile. It stores the
+    /// remote session identifier only, never an address, token, or display name.
+    pub play_on_devices: Vec<PlayOnDeviceSetting>,
 }
 
 /// One validated persisted per-series language preference (M2-10).
@@ -69,10 +82,87 @@ pub struct HomeSeriesSuppressionSetting {
     pub series_id: String,
 }
 
+/// A locally hidden Home item that is not hidden through its series. Identifiers only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeItemSuppressionSetting {
+    pub server_id: String,
+    pub profile: String,
+    pub item_id: String,
+}
+
+/// A remembered episode version for one series, scoped to one server and profile. The version
+/// is the server's source name; this stores identifiers and that name, never URLs or paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeriesVersionPreferenceSetting {
+    pub server_id: String,
+    pub profile: String,
+    pub series_id: String,
+    pub version_name: String,
+}
+
+/// The stored skip choice meaning "no per-show decision": the global switches apply.
+pub const SKIP_CHOICE_ASK: &str = "ask";
+/// The stored skip choice meaning "always skip this kind for the show".
+pub const SKIP_CHOICE_SKIP: &str = "skip";
+/// The stored skip choice meaning "never offer or auto-skip this kind for the show".
+pub const SKIP_CHOICE_NEVER: &str = "never";
+/// Longest accepted stored skip choice, in ASCII characters.
+pub const MAX_SKIP_CHOICE_CHARS: usize = 16;
+
+/// One per-show skip choice for intro and credits, scoped to one server and profile. Unknown
+/// choice words are preserved and read as [`SKIP_CHOICE_ASK`], so a newer build can add one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeriesSkipOverrideSetting {
+    pub server_id: String,
+    pub profile: String,
+    pub series_id: String,
+    pub intro: String,
+    pub credits: String,
+    pub intro_prompted: bool,
+    pub credits_prompted: bool,
+}
+
+impl Default for SeriesSkipOverrideSetting {
+    fn default() -> Self {
+        Self {
+            server_id: String::new(),
+            profile: String::new(),
+            series_id: String::new(),
+            intro: SKIP_CHOICE_ASK.to_owned(),
+            credits: SKIP_CHOICE_ASK.to_owned(),
+            intro_prompted: false,
+            credits_prompted: false,
+        }
+    }
+}
+
+/// The last device a remote command targeted, scoped to one server and profile. Only the remote
+/// session identifier is stored; device names, addresses, and credentials never are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayOnDeviceSetting {
+    pub server_id: String,
+    pub profile: String,
+    pub device_id: String,
+}
+
 /// Maximum series-language records kept by the settings schema, matching client-core.
 pub const MAX_SERIES_LANGUAGE_ENTRIES: usize = 500;
 /// Maximum server/profile/series suppression records retained in one settings document.
 pub const MAX_HOME_SERIES_SUPPRESSIONS: usize = 500;
+/// Maximum server/profile/item suppression records retained in one settings document.
+pub const MAX_HOME_ITEM_SUPPRESSIONS: usize = 500;
+/// Maximum server/profile/series remembered-version records retained in one settings document.
+pub const MAX_SERIES_VERSION_PREFERENCES: usize = 500;
+/// Maximum server/profile/series skip-override records retained in one settings document.
+pub const MAX_SERIES_SKIP_OVERRIDES: usize = 500;
+/// Maximum server/profile records for the last "Play on" device in one settings document.
+pub const MAX_PLAY_ON_DEVICES: usize = 100;
+/// Longest accepted remote device/session identifier for "Play on".
+pub const MAX_PLAY_ON_DEVICE_ID_CHARS: usize = 128;
 /// Maximum per-item subtitle style overrides retained in one settings document.
 pub const MAX_TITLE_STYLE_ENTRIES: usize = 500;
 /// Longest accepted `item_id` in a per-item subtitle style override, in characters.
@@ -83,6 +173,12 @@ pub const SCREENSAVER_IDLE_SECONDS_MAX: u32 = 3600;
 pub const HOME_HERO_ROTATION_SECONDS_MAX: u32 = 60;
 /// Smallest auto-rotation interval the settings schema accepts.
 pub const HOME_HERO_ROTATION_SECONDS_MIN: u32 = 3;
+/// Smallest Home hero or details backdrop height, as a percentage of the responsive layout.
+pub const LAYOUT_HEIGHT_PCT_MIN: u8 = 45;
+/// Largest Home hero or details backdrop height percentage.
+pub const LAYOUT_HEIGHT_PCT_MAX: u8 = 100;
+/// Default height percentage: exactly the shipped layout.
+pub const LAYOUT_HEIGHT_PCT_DEFAULT: u8 = 100;
 
 /// Smallest allowed playback cache, in MiB (M2-06).
 ///
@@ -180,8 +276,13 @@ impl Default for Settings {
             diagnostics: DiagnosticsSettings::default(),
             parental: ParentalSettings::default(),
             admin: AdminSettings::default(),
+            sync: SyncSettings::default(),
             series_languages: Vec::new(),
             home_hidden_series: Vec::new(),
+            home_hidden_items: Vec::new(),
+            series_version_preferences: Vec::new(),
+            series_skip_overrides: Vec::new(),
+            play_on_devices: Vec::new(),
         }
     }
 }
@@ -206,6 +307,11 @@ pub struct GeneralSettings {
     /// Optional panel/surface override for this profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_surface: Option<[u8; 3]>,
+    /// Optional contrast boost over the selected theme, from 0 to 1. Omitted from the
+    /// document when unset, so a version 3 file is unchanged and an older build keeps the key
+    /// in `[general._unknown]` when it saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast: Option<ContrastLevel>,
     /// Preferred layout for library catalogs.
     pub library_layout: LibraryLayout,
     /// Preferred poster size for library artwork.
@@ -221,8 +327,17 @@ pub struct GeneralSettings {
     pub client_cert_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key_path: Option<PathBuf>,
-    /// How large the interface is drawn (M6-17).
+    /// How large the interface is drawn (M6-17). This preset is the only interface size an
+    /// older build understands, so the continuous value below never replaces it.
     pub interface_size: InterfaceSize,
+    /// Optional continuous override of [`Self::interface_size`], from 0.8 to 1.6. Omitted from
+    /// the document when unset, so a file written here stays readable by an older build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface_scale: Option<InterfaceScale>,
+    /// Interface language and, through it, the text direction. The default (`en-US`) is
+    /// omitted from the document; an older build keeps the key in `[general._unknown]`.
+    #[serde(default, skip_serializing_if = "InterfaceLocale::is_default")]
+    pub interface_locale: InterfaceLocale,
     /// Home screen sections. Each is shown, and loaded, only when on.
     pub home_continue_watching: bool,
     pub home_next_up: bool,
@@ -241,6 +356,14 @@ pub struct GeneralSettings {
     /// Seconds between Home hero rotations. Clamped to
     /// 3..=[`HOME_HERO_ROTATION_SECONDS_MAX`] on load.
     pub home_hero_rotation_seconds: u32,
+    /// Optional Home hero height, as a percentage of the responsive shipped height. Omitted
+    /// from the document when the viewer kept the default, so a version 3 file is unchanged
+    /// and an older build keeps the key in `[general._unknown]` when it saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_hero_height_pct: Option<LayoutHeightPercent>,
+    /// Optional details backdrop height, as a percentage of the responsive shipped height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details_backdrop_height_pct: Option<LayoutHeightPercent>,
     #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
     pub unknown: toml::Table,
 }
@@ -255,6 +378,7 @@ impl Default for GeneralSettings {
             custom_accent: None,
             custom_background: None,
             custom_surface: None,
+            contrast: None,
             library_layout: LibraryLayout::default(),
             library_artwork_size: LibraryArtworkSize::default(),
             backdrop: BackdropPreference::Server,
@@ -263,6 +387,8 @@ impl Default for GeneralSettings {
             client_cert_path: None,
             client_key_path: None,
             interface_size: InterfaceSize::Standard,
+            interface_scale: None,
+            interface_locale: InterfaceLocale::default(),
             home_continue_watching: true,
             home_next_up: true,
             home_combine_continue_next_up: false,
@@ -276,12 +402,85 @@ impl Default for GeneralSettings {
             screensaver_idle_seconds: 0,
             home_hero_auto_rotate: true,
             home_hero_rotation_seconds: 8,
+            home_hero_height_pct: None,
+            details_backdrop_height_pct: None,
             unknown: toml::Table::new(),
         }
     }
 }
 
 impl GeneralSettings {
+    /// The interface scale in effect: the continuous override when one is saved, otherwise the
+    /// shipped preset. A document from an older build has only the preset.
+    pub fn effective_interface_scale(&self) -> InterfaceScale {
+        self.interface_scale
+            .unwrap_or_else(|| InterfaceScale::from(self.interface_size))
+    }
+
+    /// Store a continuous scale. The legacy preset is kept in step for older builds: an exact
+    /// preset is written there alone, so the document stays shaped like version 3.
+    pub fn set_interface_scale(&mut self, scale: InterfaceScale) {
+        let preset = scale.nearest_preset();
+        self.interface_size = preset;
+        self.interface_scale = if preset.zoom_factor() == scale.get() {
+            None
+        } else {
+            Some(scale)
+        };
+    }
+
+    /// Choose one of the shipped presets and drop any continuous override.
+    pub fn set_interface_size(&mut self, size: InterfaceSize) {
+        self.interface_size = size;
+        self.interface_scale = None;
+    }
+
+    /// The interface language in effect.
+    pub fn interface_locale(&self) -> &InterfaceLocale {
+        &self.interface_locale
+    }
+
+    /// Store the interface language. The default is written as an absent key.
+    pub fn set_interface_locale(&mut self, locale: InterfaceLocale) {
+        self.interface_locale = locale;
+    }
+
+    /// Home hero height percentage in effect. A version 3 document has no key and keeps the
+    /// shipped height.
+    pub fn home_hero_height_percent(&self) -> LayoutHeightPercent {
+        self.home_hero_height_pct
+            .unwrap_or(LayoutHeightPercent::DEFAULT)
+    }
+
+    /// Store the Home hero height. The default is written as an absent key, so a default
+    /// document stays shaped like version 3.
+    pub fn set_home_hero_height_percent(&mut self, percent: LayoutHeightPercent) {
+        self.home_hero_height_pct = (!percent.is_default()).then_some(percent);
+    }
+
+    /// Details backdrop height percentage in effect, with the same version 3 fallback.
+    pub fn details_backdrop_height_percent(&self) -> LayoutHeightPercent {
+        self.details_backdrop_height_pct
+            .unwrap_or(LayoutHeightPercent::DEFAULT)
+    }
+
+    /// Store the details backdrop height; the default clears the key.
+    pub fn set_details_backdrop_height_percent(&mut self, percent: LayoutHeightPercent) {
+        self.details_backdrop_height_pct = (!percent.is_default()).then_some(percent);
+    }
+
+    /// Contrast boost in effect. A version 3 document has no key and keeps the shipped
+    /// palette.
+    pub fn contrast_level(&self) -> ContrastLevel {
+        self.contrast.unwrap_or(ContrastLevel::DEFAULT)
+    }
+
+    /// Store the contrast boost. The default is written as an absent key, so a default
+    /// document stays shaped like version 3.
+    pub fn set_contrast_level(&mut self, level: ContrastLevel) {
+        self.contrast = (!level.is_default()).then_some(level);
+    }
+
     /// Clamp the numeric fields into their ranges. Returns the dotted names of the fields that
     /// changed, so the caller can log one warning per field.
     pub fn clamp_ranges(&mut self) -> Vec<&'static str> {
@@ -322,11 +521,11 @@ pub enum ThemePreset {
     JellyfinDark,
     /// A dark brown and amber color scheme.
     WarmDark,
-    /// Retired light preset, kept so older settings files still load. Resolves to
-    /// [`Self::JellyfinDark`] and is no longer offered in Settings.
+    /// Light interface, individually selectable in Settings and preserved as saved.
     Light,
-    /// Retired follow-the-OS preset, kept so older settings files still load. Resolves to
-    /// [`Self::JellyfinDark`] and is no longer offered in Settings.
+    /// Legacy follow-the-OS value from older settings files. Kept loadable so existing
+    /// files still parse; it resolves to [`Self::JellyfinDark`] at runtime and is not
+    /// offered as a separate Settings choice.
     System,
 }
 
@@ -379,6 +578,445 @@ impl InterfaceSize {
             Self::Standard => 1.0,
             Self::Large => 1.25,
             Self::TenFoot => 1.6,
+        }
+    }
+}
+
+/// Lowest interface scale. Everything is drawn at 80% of the DPI-scaled size.
+pub const INTERFACE_SCALE_MIN: f32 = 0.8;
+/// Highest interface scale. The couch-distance ("10-foot") size is at this end.
+pub const INTERFACE_SCALE_MAX: f32 = 1.6;
+
+/// Continuous interface scale, persisted as a number and applied on top of the display's DPI
+/// scale (egui composes `pixels_per_point = native_dpi * zoom`). It is an additive option next
+/// to [`InterfaceSize`], never a replacement: an older build still reads the preset, and a
+/// document without this key loads at exactly the preset's factor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InterfaceScale(f32);
+
+impl InterfaceScale {
+    pub const MIN: Self = Self(INTERFACE_SCALE_MIN);
+    pub const MAX: Self = Self(INTERFACE_SCALE_MAX);
+    pub const DEFAULT: Self = Self(1.0);
+    /// Slider bounds as whole percentages.
+    pub const MIN_PERCENT: u32 = 80;
+    pub const MAX_PERCENT: u32 = 160;
+    /// The three former enum steps, kept as shortcuts in Settings.
+    pub const PRESETS: [Self; 3] = [Self::STANDARD, Self::LARGE, Self::TEN_FOOT];
+    pub const STANDARD: Self = Self(1.0);
+    pub const LARGE: Self = Self(1.25);
+    pub const TEN_FOOT: Self = Self(INTERFACE_SCALE_MAX);
+
+    /// Clamp a raw factor into [`Self::MIN`]..=[`Self::MAX`]. NaN and infinities become
+    /// [`Self::DEFAULT`], so a hand-edited or corrupt value can never poison layout math.
+    pub fn new(value: f32) -> Self {
+        if value.is_finite() {
+            Self(value.clamp(INTERFACE_SCALE_MIN, INTERFACE_SCALE_MAX))
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    /// Clamp a percentage (80-160) into the supported range.
+    pub fn from_percent(percent: u32) -> Self {
+        Self::new(percent as f32 / 100.0)
+    }
+
+    pub const fn get(self) -> f32 {
+        self.0
+    }
+
+    /// Rounded percentage, for the Settings slider and its label.
+    pub fn percent(self) -> u32 {
+        (self.0 * 100.0).round() as u32
+    }
+
+    /// The shipped preset closest to this scale, for the legacy field an older build reads.
+    /// A tie keeps the smaller preset.
+    pub fn nearest_preset(self) -> InterfaceSize {
+        let mut nearest = InterfaceSize::Standard;
+        let mut best = f32::INFINITY;
+        for size in InterfaceSize::ALL {
+            let distance = (size.zoom_factor() - self.0).abs();
+            if distance < best {
+                nearest = size;
+                best = distance;
+            }
+        }
+        nearest
+    }
+
+    /// The effective pixels-per-point for a host whose native DPI scale is `native`.
+    ///
+    /// egui already multiplies the native scale by the zoom factor, so the interface scale
+    /// must compose with DPI instead of replacing it: a 150% display at 160% interface is
+    /// 2.4 px per point, and a 200% display at 80% is 1.6.
+    pub fn effective_pixels_per_point(self, native: f32) -> f32 {
+        let native = if native.is_finite() && native > 0.0 {
+            native
+        } else {
+            1.0
+        };
+        native * self.0
+    }
+
+    /// The value rounded to four decimals. TOML stores f64, so widening an f32 directly
+    /// would write binary noise (`1.6` becomes `1.600000023841858`); four decimals keep the
+    /// file readable and a reload exact.
+    pub(crate) fn stable_f64(self) -> f64 {
+        (f64::from(self.0) * 10_000.0).round() / 10_000.0
+    }
+}
+
+impl Default for InterfaceScale {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl From<InterfaceSize> for InterfaceScale {
+    fn from(size: InterfaceSize) -> Self {
+        Self(size.zoom_factor())
+    }
+}
+
+impl Serialize for InterfaceScale {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.stable_f64())
+    }
+}
+
+impl<'de> Deserialize<'de> for InterfaceScale {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ScaleVisitor;
+
+        impl serde::de::Visitor<'_> for ScaleVisitor {
+            type Value = InterfaceScale;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .write_str("a scale between 0.8 and 1.6, or one of standard, large, ten-foot")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(InterfaceScale::new(value as f32))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(InterfaceScale::new(value as f32))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(InterfaceScale::new(value as f32))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "standard" => Ok(InterfaceScale::STANDARD),
+                    "large" => Ok(InterfaceScale::LARGE),
+                    "ten-foot" => Ok(InterfaceScale::TEN_FOOT),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ScaleVisitor)
+    }
+}
+
+/// A user-chosen interface language tag: `language` or `language-REGION`.
+///
+/// The tag is normalized when it is built: the language is lowercased and the region
+/// uppercased. It is only a tag; the catalogs and the text direction live in
+/// `kattri-i18n`, which parses the same grammar. An unknown but valid tag is kept, so a
+/// file written by a build with more languages still loads and falls back to English at
+/// runtime instead of failing the whole settings load.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InterfaceLocale(String);
+
+impl InterfaceLocale {
+    /// The shipped default: English (United States).
+    pub const DEFAULT_TAG: &'static str = "en-US";
+    /// The only other shipped catalog today.
+    pub const GERMAN_TAG: &'static str = "de-DE";
+    /// The RTL pseudo-locale, listed in Settings for layout testing.
+    pub const PSEUDO_RTL_TAG: &'static str = "ar-XB";
+
+    /// Parses and normalizes a tag. Accepts `-` or `_` as the separator and rejects a
+    /// script or variant subtag, like `kattri_i18n::LocaleId`.
+    pub fn parse(tag: &str) -> Result<Self, SettingsError> {
+        match Self::normalize(tag) {
+            Some(tag) => Ok(Self(tag)),
+            None => Err(SettingsError::Invalid {
+                field: "general.interface_locale",
+                reason: "expected a language or language-REGION tag such as en-US".to_owned(),
+            }),
+        }
+    }
+
+    fn normalize(tag: &str) -> Option<String> {
+        let mut parts = tag.split(['-', '_']);
+        let language = parts.next()?;
+        if !(2..=3).contains(&language.len()) || !language.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        let mut normalized = language.to_ascii_lowercase();
+        match parts.next() {
+            None => {}
+            Some(region)
+                if region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()) =>
+            {
+                normalized.push('-');
+                normalized.push_str(&region.to_ascii_uppercase());
+            }
+            Some(_) => return None,
+        }
+        parts.next().is_none().then_some(normalized)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True for the shipped default, which is omitted from the document.
+    pub fn is_default(&self) -> bool {
+        self.0 == Self::DEFAULT_TAG
+    }
+}
+
+impl Default for InterfaceLocale {
+    fn default() -> Self {
+        Self(Self::DEFAULT_TAG.to_owned())
+    }
+}
+
+impl std::fmt::Display for InterfaceLocale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Serialize for InterfaceLocale {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for InterfaceLocale {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::normalize(&raw).map(Self).ok_or_else(|| {
+            serde::de::Error::custom("expected a language or language-REGION tag such as en-US")
+        })
+    }
+}
+
+/// A user-adjustable region height, as a percentage of the height this build computes by
+/// default. 100 is the shipped layout and 45 is the smallest allowed value. It is an additive
+/// option next to the existing layout defaults: a version 3 document without it looks exactly
+/// as before, and an older build keeps the key in `[general._unknown]` when it saves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutHeightPercent(u8);
+
+impl LayoutHeightPercent {
+    pub const MIN: Self = Self(LAYOUT_HEIGHT_PCT_MIN);
+    pub const MAX: Self = Self(LAYOUT_HEIGHT_PCT_MAX);
+    pub const DEFAULT: Self = Self(LAYOUT_HEIGHT_PCT_DEFAULT);
+
+    /// Clamp into [`Self::MIN`]..=[`Self::MAX`]. An invalid value is corrected, never refused.
+    pub const fn new(percent: u8) -> Self {
+        Self(if percent < LAYOUT_HEIGHT_PCT_MIN {
+            LAYOUT_HEIGHT_PCT_MIN
+        } else if percent > LAYOUT_HEIGHT_PCT_MAX {
+            LAYOUT_HEIGHT_PCT_MAX
+        } else {
+            percent
+        })
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    pub const fn is_default(self) -> bool {
+        self.0 == LAYOUT_HEIGHT_PCT_DEFAULT
+    }
+
+    /// Scale a responsive base height. At 100% the base is returned unchanged, so the shipped
+    /// layout is preserved exactly. Lower percentages shrink it, but never below `min_usable`,
+    /// and never above the base itself (a base smaller than the minimum stays as it is instead
+    /// of growing).
+    pub fn scale(self, base: f32, min_usable: f32) -> f32 {
+        if !base.is_finite() {
+            return 0.0;
+        }
+        let base = base.max(0.0);
+        let floor = if min_usable.is_finite() {
+            min_usable.max(0.0).min(base)
+        } else {
+            0.0
+        };
+        (base * f32::from(Self::new(self.0).0) / 100.0).max(floor)
+    }
+}
+
+impl Default for LayoutHeightPercent {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl Serialize for LayoutHeightPercent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for LayoutHeightPercent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PercentVisitor;
+
+        impl serde::de::Visitor<'_> for PercentVisitor {
+            type Value = LayoutHeightPercent;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a height percentage between 45 and 100")
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(LayoutHeightPercent::new(value.clamp(0, 255) as u8))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(LayoutHeightPercent::new(value.min(255) as u8))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(LayoutHeightPercent::new(value.clamp(0.0, 255.0) as u8))
+            }
+        }
+
+        deserializer.deserialize_any(PercentVisitor)
+    }
+}
+
+/// Lowest contrast boost: the shipped palette.
+pub const CONTRAST_MIN: f32 = 0.0;
+/// Highest contrast boost: the high-contrast preset.
+pub const CONTRAST_MAX: f32 = 1.0;
+
+/// Contrast boost over the selected theme, persisted as a number from 0 to 1.
+///
+/// It is an additive option next to the existing theme preset: a version 3 document without
+/// the key looks exactly as before, and an older build keeps it in `[general._unknown]` when
+/// it saves. Zero is the shipped palette and one is the high-contrast preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContrastLevel(f32);
+
+impl ContrastLevel {
+    pub const MIN: Self = Self(CONTRAST_MIN);
+    pub const MAX: Self = Self(CONTRAST_MAX);
+    pub const DEFAULT: Self = Self(CONTRAST_MIN);
+    /// Slider bounds as whole percentages.
+    pub const MIN_PERCENT: u32 = 0;
+    pub const MAX_PERCENT: u32 = 100;
+    pub const DEFAULT_PERCENT: u32 = 0;
+
+    /// Clamp into [`Self::MIN`]..=[`Self::MAX`]. NaN and infinities become
+    /// [`Self::DEFAULT`], so a hand-edited or corrupt value can never poison the palette.
+    pub fn new(value: f32) -> Self {
+        if value.is_finite() {
+            Self(value.clamp(CONTRAST_MIN, CONTRAST_MAX))
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    /// Clamp a percentage (0-100) into the supported range.
+    pub fn from_percent(percent: u32) -> Self {
+        Self::new(percent as f32 / 100.0)
+    }
+
+    pub const fn get(self) -> f32 {
+        self.0
+    }
+
+    /// Rounded percentage, for the Settings slider and its label.
+    pub fn percent(self) -> u32 {
+        (self.0 * 100.0).round() as u32
+    }
+
+    pub fn is_default(self) -> bool {
+        self.0 == CONTRAST_MIN
+    }
+
+    /// The value rounded to four decimals. TOML stores f64, so widening an f32 directly
+    /// would write binary noise (`0.6` becomes `0.6000000238418579`); four decimals keep the
+    /// file readable and a reload exact.
+    pub(crate) fn stable_f64(self) -> f64 {
+        (f64::from(self.0) * 10_000.0).round() / 10_000.0
+    }
+}
+
+impl Default for ContrastLevel {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl Serialize for ContrastLevel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.stable_f64())
+    }
+}
+
+impl<'de> Deserialize<'de> for ContrastLevel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LevelVisitor;
+
+        impl serde::de::Visitor<'_> for LevelVisitor {
+            type Value = ContrastLevel;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a contrast between 0 and 1")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(ContrastLevel::new(value as f32))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(ContrastLevel::new(value as f32))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ContrastLevel::new(value as f32))
+            }
+        }
+
+        deserializer.deserialize_any(LevelVisitor)
+    }
+}
+
+/// Named contrast shortcuts in Settings. Only the level is persisted; a preset is a button
+/// that sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContrastPreset {
+    /// The shipped palette.
+    #[default]
+    Standard,
+    /// Maximum boost: the high-contrast preset.
+    High,
+}
+
+impl ContrastPreset {
+    pub const ALL: [Self; 2] = [Self::Standard, Self::High];
+
+    pub const fn level(self) -> ContrastLevel {
+        match self {
+            Self::Standard => ContrastLevel::DEFAULT,
+            Self::High => ContrastLevel::MAX,
         }
     }
 }
@@ -482,45 +1120,71 @@ impl Settings {
             }
         }
 
-        if self.home_hidden_series.len() > MAX_HOME_SERIES_SUPPRESSIONS {
-            return Err(invalid(
-                "home_hidden_series",
-                "must contain at most 500 entries",
-            ));
-        }
-        let mut suppression_scopes = BTreeSet::new();
-        for record in &self.home_hidden_series {
-            let Some(server_id) = canonical_guid_key(&record.server_id) else {
-                return Err(invalid(
-                    "home_hidden_series.server_id",
-                    "must be a non-zero Jellyfin GUID",
-                ));
-            };
-            let Some(series_id) = canonical_guid_key(&record.series_id) else {
-                return Err(invalid(
-                    "home_hidden_series.series_id",
-                    "must be a non-zero Jellyfin GUID",
-                ));
-            };
-            if record.profile.is_empty()
-                || record.profile.len() > 32
-                || !record
-                    .profile
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            {
-                return Err(invalid(
-                    "home_hidden_series.profile",
-                    "must be a profile identifier of at most 32 lowercase ASCII letters, digits, or hyphens",
-                ));
-            }
-            if !suppression_scopes.insert((server_id, record.profile.as_str(), series_id)) {
-                return Err(invalid(
-                    "home_hidden_series",
-                    "server, profile, and series scopes must be unique",
-                ));
-            }
-        }
+        validate_home_suppressions(
+            "home_hidden_series",
+            "home_hidden_series.server_id",
+            "home_hidden_series.profile",
+            "home_hidden_series.series_id",
+            MAX_HOME_SERIES_SUPPRESSIONS,
+            self.home_hidden_series.len(),
+            self.home_hidden_series.iter().map(|record| {
+                (
+                    record.server_id.as_str(),
+                    record.profile.as_str(),
+                    record.series_id.as_str(),
+                )
+            }),
+        )?;
+        validate_home_suppressions(
+            "home_hidden_items",
+            "home_hidden_items.server_id",
+            "home_hidden_items.profile",
+            "home_hidden_items.item_id",
+            MAX_HOME_ITEM_SUPPRESSIONS,
+            self.home_hidden_items.len(),
+            self.home_hidden_items.iter().map(|record| {
+                (
+                    record.server_id.as_str(),
+                    record.profile.as_str(),
+                    record.item_id.as_str(),
+                )
+            }),
+        )?;
+        validate_series_version_preferences(
+            MAX_SERIES_VERSION_PREFERENCES,
+            self.series_version_preferences.len(),
+            self.series_version_preferences.iter().map(|record| {
+                (
+                    record.server_id.as_str(),
+                    record.profile.as_str(),
+                    record.series_id.as_str(),
+                    record.version_name.as_str(),
+                )
+            }),
+        )?;
+        validate_series_skip_overrides(
+            MAX_SERIES_SKIP_OVERRIDES,
+            self.series_skip_overrides.len(),
+            self.series_skip_overrides.iter().map(|record| {
+                (
+                    record.server_id.as_str(),
+                    record.profile.as_str(),
+                    record.series_id.as_str(),
+                    record.intro.as_str(),
+                    record.credits.as_str(),
+                )
+            }),
+        )?;
+        validate_play_on_devices(
+            self.play_on_devices.len(),
+            self.play_on_devices.iter().map(|record| {
+                (
+                    record.server_id.as_str(),
+                    record.profile.as_str(),
+                    record.device_id.as_str(),
+                )
+            }),
+        )?;
 
         let speed = self.playback.default_speed;
         if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
@@ -665,9 +1329,242 @@ fn canonical_guid_key(raw: &str) -> Option<String> {
     )
 }
 
+/// Checks one Home suppression table: bounded size, canonical non-zero GUIDs, a valid profile
+/// name, and unique server/profile/target scopes. `table` and the `*_field` names are the dotted
+/// paths reported in [`SettingsError::Invalid`].
+fn validate_home_suppressions<'a>(
+    table: &'static str,
+    server_field: &'static str,
+    profile_field: &'static str,
+    target_field: &'static str,
+    max: usize,
+    count: usize,
+    records: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Result<(), SettingsError> {
+    if count > max {
+        return Err(SettingsError::Invalid {
+            field: table,
+            reason: format!("must contain at most {max} entries"),
+        });
+    }
+    let mut scopes = BTreeSet::new();
+    for (server_id, profile, target_id) in records {
+        let Some(server_id) = canonical_guid_key(server_id) else {
+            return Err(SettingsError::Invalid {
+                field: server_field,
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        let Some(target_id) = canonical_guid_key(target_id) else {
+            return Err(SettingsError::Invalid {
+                field: target_field,
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        if !valid_profile_key(profile) {
+            return Err(SettingsError::Invalid {
+                field: profile_field,
+                reason: "must be a profile identifier of at most 32 lowercase ASCII letters, digits, or hyphens".to_owned(),
+            });
+        }
+        if !scopes.insert((server_id, profile.to_owned(), target_id)) {
+            return Err(SettingsError::Invalid {
+                field: table,
+                reason: "server, profile, and target scopes must be unique".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `profile` is one of the stored profile identifiers: 1..=32 lowercase ASCII
+/// letters, digits or hyphens.
+fn valid_profile_key(profile: &str) -> bool {
+    !profile.is_empty()
+        && profile.len() <= 32
+        && profile
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Checks the remembered-version table: bounded size, canonical non-zero GUIDs, a valid
+/// profile name, a trimmed printable version name, and unique server/profile/series scopes.
+fn validate_series_version_preferences<'a>(
+    max: usize,
+    count: usize,
+    records: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+) -> Result<(), SettingsError> {
+    if count > max {
+        return Err(SettingsError::Invalid {
+            field: "series_version_preferences",
+            reason: format!("must contain at most {max} entries"),
+        });
+    }
+    let mut scopes = BTreeSet::new();
+    for (server_id, profile, series_id, version_name) in records {
+        let Some(server_id) = canonical_guid_key(server_id) else {
+            return Err(SettingsError::Invalid {
+                field: "series_version_preferences.server_id",
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        let Some(series_id) = canonical_guid_key(series_id) else {
+            return Err(SettingsError::Invalid {
+                field: "series_version_preferences.series_id",
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        if !valid_profile_key(profile) {
+            return Err(SettingsError::Invalid {
+                field: "series_version_preferences.profile",
+                reason: "must be a profile identifier of at most 32 lowercase ASCII letters, digits, or hyphens".to_owned(),
+            });
+        }
+        if version_name.trim() != version_name
+            || version_name.is_empty()
+            || version_name.chars().count() > 128
+            || version_name.chars().any(char::is_control)
+        {
+            return Err(SettingsError::Invalid {
+                field: "series_version_preferences.version_name",
+                reason: "must be trimmed printable text of 1 to 128 characters".to_owned(),
+            });
+        }
+        if !scopes.insert((server_id, profile.to_owned(), series_id)) {
+            return Err(SettingsError::Invalid {
+                field: "series_version_preferences",
+                reason: "server, profile, and series scopes must be unique".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `choice` is a stored skip choice: 1 to 16 lowercase ASCII letters. Unknown words are
+/// accepted for forward compatibility and read as [`SKIP_CHOICE_ASK`].
+fn valid_skip_choice(choice: &str) -> bool {
+    !choice.is_empty()
+        && choice.len() <= MAX_SKIP_CHOICE_CHARS
+        && choice.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
+/// Checks the skip-override table: bounded size, canonical non-zero GUIDs, a valid profile name,
+/// valid choice words, and unique server/profile/series scopes.
+fn validate_series_skip_overrides<'a>(
+    max: usize,
+    count: usize,
+    records: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str, &'a str)>,
+) -> Result<(), SettingsError> {
+    if count > max {
+        return Err(SettingsError::Invalid {
+            field: "series_skip_overrides",
+            reason: format!("must contain at most {max} entries"),
+        });
+    }
+    let mut scopes = BTreeSet::new();
+    for (server_id, profile, series_id, intro, credits) in records {
+        let Some(server_id) = canonical_guid_key(server_id) else {
+            return Err(SettingsError::Invalid {
+                field: "series_skip_overrides.server_id",
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        let Some(series_id) = canonical_guid_key(series_id) else {
+            return Err(SettingsError::Invalid {
+                field: "series_skip_overrides.series_id",
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        if !valid_profile_key(profile) {
+            return Err(SettingsError::Invalid {
+                field: "series_skip_overrides.profile",
+                reason: "must be a profile identifier of at most 32 lowercase ASCII letters, digits, or hyphens".to_owned(),
+            });
+        }
+        for (field, choice) in [
+            ("series_skip_overrides.intro", intro),
+            ("series_skip_overrides.credits", credits),
+        ] {
+            if !valid_skip_choice(choice) {
+                return Err(SettingsError::Invalid {
+                    field,
+                    reason: "must be 1 to 16 lowercase ASCII letters".to_owned(),
+                });
+            }
+        }
+        if !scopes.insert((server_id, profile.to_owned(), series_id)) {
+            return Err(SettingsError::Invalid {
+                field: "series_skip_overrides",
+                reason: "server, profile, and series scopes must be unique".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Checks the last-device table: bounded size, canonical non-zero server GUIDs, a valid profile
+/// name, a bounded printable device identifier, and one record per server/profile scope.
+fn validate_play_on_devices<'a>(
+    count: usize,
+    records: impl Iterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Result<(), SettingsError> {
+    if count > MAX_PLAY_ON_DEVICES {
+        return Err(SettingsError::Invalid {
+            field: "play_on_devices",
+            reason: format!("must contain at most {MAX_PLAY_ON_DEVICES} entries"),
+        });
+    }
+    let mut scopes = BTreeSet::new();
+    for (server_id, profile, device_id) in records {
+        let Some(server_id) = canonical_guid_key(server_id) else {
+            return Err(SettingsError::Invalid {
+                field: "play_on_devices.server_id",
+                reason: "must be a non-zero Jellyfin GUID".to_owned(),
+            });
+        };
+        if !valid_profile_key(profile) {
+            return Err(SettingsError::Invalid {
+                field: "play_on_devices.profile",
+                reason: "must be a profile identifier of at most 32 lowercase ASCII letters, digits, or hyphens".to_owned(),
+            });
+        }
+        if device_id.is_empty()
+            || device_id.len() > MAX_PLAY_ON_DEVICE_ID_CHARS
+            || !device_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(SettingsError::Invalid {
+                field: "play_on_devices.device_id",
+                reason: format!(
+                    "must be 1 to {MAX_PLAY_ON_DEVICE_ID_CHARS} printable ASCII characters"
+                ),
+            });
+        }
+        if !scopes.insert((server_id, profile.to_owned())) {
+            return Err(SettingsError::Invalid {
+                field: "play_on_devices",
+                reason: "server and profile scopes must be unique".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Playback
 // ---------------------------------------------------------------------------
+
+/// Which desktop program the external-player handoff starts.
+///
+/// `Custom` uses [`PlaybackSettings::external_player_path`] and never falls
+/// back to another player.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalPlayerKind {
+    #[default]
+    Mpv,
+    Vlc,
+    Custom,
+}
 
 /// Playback behaviour that is not specific to audio or video output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -712,6 +1609,10 @@ pub struct PlaybackSettings {
     pub auto_play_next_episode: bool,
     /// Legacy `video.external_player`: hand video off to an external player.
     pub external_player: bool,
+    /// Which external program to start. `Custom` requires a path.
+    pub external_player_kind: ExternalPlayerKind,
+    /// Absolute executable path for `Custom`; ignored for mpv and VLC.
+    pub external_player_path: Option<PathBuf>,
     /// Legacy `video.max_streaming_bitrate` in bits per second. 0 means no cap.
     pub max_streaming_bitrate: u64,
     /// Play a server theme intro/theme video/theme song when an item detail page opens, when
@@ -740,6 +1641,8 @@ impl Default for PlaybackSettings {
             resume_rewind_seconds: 0,
             auto_play_next_episode: true,
             external_player: false,
+            external_player_kind: ExternalPlayerKind::Mpv,
+            external_player_path: None,
             max_streaming_bitrate: 0,
             theme_media: true,
             unknown: toml::Table::new(),
@@ -1386,6 +2289,82 @@ impl std::fmt::Debug for ParentalSettings {
     }
 }
 
+/// Per-profile watched/favorite sync switches.
+///
+/// Each switch is tri-state. `None` means the user has not chosen, so the default rule
+/// applies: on only when more than one server is explicitly linked to the profile. A stored
+/// `Some` always wins, and watched and favorites are independent of each other.
+///
+/// The document omits an unset switch, so an older version 3 build keeps `[sync]` in
+/// `[_unknown]` when it saves instead of losing it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncSettings {
+    /// Sync watched state to the other linked servers. `None` uses the default rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watched: Option<bool>,
+    /// Sync favorite state to the other linked servers. `None` uses the default rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    favorites: Option<bool>,
+    #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+    unknown: toml::Table,
+}
+
+impl SyncSettings {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The stored watched choice, or `None` while the default rule applies.
+    pub const fn watched(&self) -> Option<bool> {
+        self.watched
+    }
+
+    /// The stored favorite choice, or `None` while the default rule applies.
+    pub const fn favorites(&self) -> Option<bool> {
+        self.favorites
+    }
+
+    /// The watched switch the sync planner should use.
+    ///
+    /// `linked_servers` must be the number of servers explicitly linked to this profile
+    /// (not saved servers, and not open sessions). With one or zero targets there is
+    /// nothing to fan out to, so the unset default is off.
+    pub fn watched_effective(&self, linked_servers: usize) -> bool {
+        self.watched.unwrap_or(linked_servers > 1)
+    }
+
+    /// The favorite switch the sync planner should use; same rule as [`Self::watched_effective`].
+    pub fn favorites_effective(&self, linked_servers: usize) -> bool {
+        self.favorites.unwrap_or(linked_servers > 1)
+    }
+
+    /// Store an explicit watched choice, overriding the default rule.
+    pub fn set_watched(&mut self, enabled: bool) {
+        self.watched = Some(enabled);
+    }
+
+    /// Store an explicit favorite choice, overriding the default rule.
+    pub fn set_favorites(&mut self, enabled: bool) {
+        self.favorites = Some(enabled);
+    }
+
+    /// Return the watched switch to the default rule.
+    pub fn clear_watched(&mut self) {
+        self.watched = None;
+    }
+
+    /// Return the favorite switch to the default rule.
+    pub fn clear_favorites(&mut self) {
+        self.favorites = None;
+    }
+
+    /// Whether this section can be left out of the saved document.
+    pub fn is_unset(&self) -> bool {
+        self.watched.is_none() && self.favorites.is_none() && self.unknown.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod aspect_tests {
     use super::AspectMode;
@@ -1430,5 +2409,355 @@ mod aspect_tests {
         ] {
             assert!(!mode.label().is_empty(), "{mode:?} has no label");
         }
+    }
+}
+
+#[cfg(test)]
+mod theme_preset_tests {
+    use super::{GeneralSettings, ThemePreset};
+
+    #[test]
+    fn explicit_light_preset_parses_and_serializes_faithfully() {
+        let parsed: GeneralSettings =
+            toml::from_str("theme_preset = \"light\"\n").expect("light preset parses");
+        assert_eq!(parsed.theme_preset, ThemePreset::Light);
+        let text = toml::to_string(&parsed).expect("light preset serializes");
+        assert!(
+            text.contains("theme_preset = \"light\""),
+            "explicit Light must round-trip, got: {text}"
+        );
+        let reparsed: GeneralSettings = toml::from_str(&text).expect("serialized Light reparses");
+        assert_eq!(reparsed.theme_preset, ThemePreset::Light);
+    }
+
+    #[test]
+    fn new_profiles_and_missing_keys_default_to_jellyfin_dark() {
+        assert_eq!(
+            GeneralSettings::default().theme_preset,
+            ThemePreset::JellyfinDark
+        );
+        let parsed: GeneralSettings =
+            toml::from_str("reduce_motion = false\n").expect("partial general parses");
+        assert_eq!(parsed.theme_preset, ThemePreset::JellyfinDark);
+    }
+}
+
+#[cfg(test)]
+mod interface_scale_tests {
+    use super::{GeneralSettings, InterfaceScale, InterfaceSize};
+
+    #[test]
+    fn interface_scale_clamps_and_rejects_non_finite_values() {
+        assert_eq!(InterfaceScale::new(0.1), InterfaceScale::MIN);
+        assert_eq!(InterfaceScale::new(9.0), InterfaceScale::MAX);
+        assert_eq!(InterfaceScale::new(f32::NAN), InterfaceScale::DEFAULT);
+        assert_eq!(InterfaceScale::new(f32::INFINITY), InterfaceScale::DEFAULT);
+        assert_eq!(InterfaceScale::new(1.25), InterfaceScale::LARGE);
+    }
+
+    #[test]
+    fn interface_scale_percent_round_trips_across_the_slider_range() {
+        for percent in 80..=160 {
+            assert_eq!(InterfaceScale::from_percent(percent).percent(), percent);
+        }
+        assert_eq!(InterfaceScale::from_percent(10), InterfaceScale::MIN);
+        assert_eq!(InterfaceScale::from_percent(500), InterfaceScale::MAX);
+    }
+
+    #[test]
+    fn interface_scale_composes_with_dpi_instead_of_replacing_it() {
+        // 150% display at the 160% preset is 2.4 px per point; 200% at 80% is 1.6.
+        assert!((InterfaceScale::TEN_FOOT.effective_pixels_per_point(1.5) - 2.4).abs() < 1e-6);
+        assert!((InterfaceScale::MIN.effective_pixels_per_point(2.0) - 1.6).abs() < 1e-6);
+        // A nonsense native scale falls back to 1.0 instead of poisoning the product.
+        assert_eq!(
+            InterfaceScale::LARGE.effective_pixels_per_point(f32::NAN),
+            InterfaceScale::LARGE.get()
+        );
+        assert_eq!(
+            InterfaceScale::LARGE.effective_pixels_per_point(0.0),
+            InterfaceScale::LARGE.get()
+        );
+    }
+
+    #[test]
+    fn every_preset_keeps_its_shipped_factor() {
+        assert_eq!(InterfaceScale::STANDARD.get(), 1.0);
+        assert_eq!(InterfaceScale::LARGE.get(), 1.25);
+        assert_eq!(InterfaceScale::TEN_FOOT.get(), 1.6);
+        assert_eq!(InterfaceSize::Large.zoom_factor(), 1.25);
+        assert_eq!(InterfaceSize::TenFoot.zoom_factor(), 1.6);
+    }
+
+    #[test]
+    fn a_scale_maps_to_its_nearest_preset_and_a_tie_keeps_the_smaller() {
+        assert_eq!(
+            InterfaceScale::MIN.nearest_preset(),
+            InterfaceSize::Standard
+        );
+        assert_eq!(
+            InterfaceScale::new(1.31).nearest_preset(),
+            InterfaceSize::Large
+        );
+        assert_eq!(InterfaceScale::MAX.nearest_preset(), InterfaceSize::TenFoot);
+        // 1.125 is halfway between 1.0 and 1.25.
+        assert_eq!(
+            InterfaceScale::new(1.125).nearest_preset(),
+            InterfaceSize::Standard
+        );
+    }
+
+    #[test]
+    fn the_preset_is_the_fallback_and_an_exact_preset_needs_no_override() {
+        let mut general = GeneralSettings::default();
+        assert_eq!(
+            general.effective_interface_scale(),
+            InterfaceScale::STANDARD
+        );
+        general.set_interface_size(InterfaceSize::TenFoot);
+        assert_eq!(general.interface_scale, None);
+        assert_eq!(
+            general.effective_interface_scale(),
+            InterfaceScale::TEN_FOOT
+        );
+
+        general.set_interface_scale(InterfaceScale::new(1.31));
+        assert_eq!(general.interface_size, InterfaceSize::Large);
+        assert_eq!(
+            general.effective_interface_scale(),
+            InterfaceScale::new(1.31)
+        );
+
+        general.set_interface_scale(InterfaceScale::LARGE);
+        assert_eq!(general.interface_scale, None, "a preset is written alone");
+        assert_eq!(general.effective_interface_scale(), InterfaceScale::LARGE);
+    }
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct ScaleDocument {
+        scale: InterfaceScale,
+    }
+
+    #[test]
+    fn interface_scale_reads_numbers_and_legacy_spellings() {
+        let numeric: ScaleDocument = toml::from_str("scale = 1.25").expect("numeric scale");
+        assert_eq!(numeric.scale, InterfaceScale::LARGE);
+        let legacy: ScaleDocument =
+            toml::from_str("scale = \"ten-foot\"").expect("legacy spelling");
+        assert_eq!(legacy.scale, InterfaceScale::TEN_FOOT);
+        assert!(toml::from_str::<ScaleDocument>("scale = \"huge\"").is_err());
+    }
+
+    #[test]
+    fn interface_scale_serializes_as_a_number() {
+        let text = toml::to_string(&ScaleDocument {
+            scale: InterfaceScale::new(0.9),
+        })
+        .expect("scale serializes");
+        assert!(text.contains("scale = 0.9"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod interface_locale_tests {
+    use super::{GeneralSettings, InterfaceLocale};
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LocaleDocument {
+        locale: InterfaceLocale,
+    }
+
+    #[test]
+    fn the_default_is_english_and_is_omitted() {
+        let default = InterfaceLocale::default();
+        assert_eq!(default.as_str(), "en-US");
+        assert!(default.is_default());
+        assert!(!InterfaceLocale::parse("de-DE").expect("valid").is_default());
+
+        let general = GeneralSettings::default();
+        let text = toml::to_string(&general).expect("general serializes");
+        assert!(!text.contains("interface_locale"), "{text}");
+    }
+
+    #[test]
+    fn tags_are_normalized_and_bad_tags_are_refused() {
+        for (input, expected) in [
+            ("en-US", "en-US"),
+            ("DE_de", "de-DE"),
+            ("ar-xb", "ar-XB"),
+            ("he", "he"),
+            ("ckb-IR", "ckb-IR"),
+        ] {
+            assert_eq!(
+                InterfaceLocale::parse(input).expect("valid").as_str(),
+                expected,
+                "{input}"
+            );
+        }
+        for bad in [
+            "", "e", "english", "de-AT-x", "de-1", "en.UTF-8", "-en", "de-",
+        ] {
+            assert!(InterfaceLocale::parse(bad).is_err(), "{bad:?} should fail");
+        }
+    }
+
+    #[test]
+    fn locale_reads_and_writes_as_a_string() {
+        let document: LocaleDocument = toml::from_str("locale = \"de-de\"").expect("locale parses");
+        assert_eq!(document.locale.as_str(), "de-DE");
+        let text = toml::to_string(&LocaleDocument {
+            locale: InterfaceLocale::parse("ar-XB").expect("valid"),
+        })
+        .expect("locale serializes");
+        assert!(text.contains("locale = \"ar-XB\""), "{text}");
+        assert!(toml::from_str::<LocaleDocument>("locale = \"not a tag\"").is_err());
+        assert!(toml::from_str::<LocaleDocument>("locale = 3").is_err());
+    }
+
+    #[test]
+    fn a_saved_locale_survives_a_general_settings_round_trip() {
+        let mut general = GeneralSettings::default();
+        general.set_interface_locale(InterfaceLocale::parse("de-DE").expect("valid"));
+        let text = toml::to_string(&general).expect("general serializes");
+        assert!(text.contains("interface_locale = \"de-DE\""), "{text}");
+        let reparsed: GeneralSettings = toml::from_str(&text).expect("general reparses");
+        assert_eq!(reparsed.interface_locale().as_str(), "de-DE");
+
+        let mut cleared = reparsed;
+        cleared.set_interface_locale(InterfaceLocale::default());
+        let text = toml::to_string(&cleared).expect("general serializes");
+        assert!(!text.contains("interface_locale"), "{text}");
+    }
+
+    #[test]
+    fn a_version_three_document_without_the_key_keeps_english() {
+        let general: GeneralSettings =
+            toml::from_str("interface_size = \"large\"\n").expect("v3 general parses");
+        assert_eq!(general.interface_locale().as_str(), "en-US");
+        assert!(general.interface_locale().is_default());
+    }
+}
+
+#[cfg(test)]
+mod layout_height_tests {
+    use super::{GeneralSettings, LayoutHeightPercent};
+
+    #[test]
+    fn height_percent_clamps_to_45_through_100() {
+        assert_eq!(LayoutHeightPercent::new(0), LayoutHeightPercent::MIN);
+        assert_eq!(LayoutHeightPercent::new(44), LayoutHeightPercent::MIN);
+        assert_eq!(LayoutHeightPercent::new(45).get(), 45);
+        assert_eq!(LayoutHeightPercent::new(100), LayoutHeightPercent::DEFAULT);
+        assert_eq!(LayoutHeightPercent::new(101), LayoutHeightPercent::MAX);
+        assert_eq!(LayoutHeightPercent::new(u8::MAX), LayoutHeightPercent::MAX);
+    }
+
+    #[test]
+    fn height_percent_scales_to_the_shipped_layout_and_stops_at_a_usable_floor() {
+        // 100% is exactly today's responsive height.
+        assert_eq!(LayoutHeightPercent::DEFAULT.scale(340.0, 280.0), 340.0);
+        assert_eq!(LayoutHeightPercent::DEFAULT.scale(460.0, 240.0), 460.0);
+        // 45% shrinks, but never under the floor...
+        assert_eq!(LayoutHeightPercent::MIN.scale(340.0, 280.0), 280.0);
+        assert_eq!(LayoutHeightPercent::MIN.scale(640.0, 280.0), 288.0);
+        assert_eq!(LayoutHeightPercent::MIN.scale(320.0, 240.0), 240.0);
+        // ...and never grows a base that is already smaller than the floor.
+        assert_eq!(LayoutHeightPercent::MIN.scale(200.0, 280.0), 200.0);
+        // A nonsense base cannot poison layout math.
+        assert_eq!(LayoutHeightPercent::DEFAULT.scale(f32::NAN, 280.0), 0.0);
+        assert_eq!(LayoutHeightPercent::DEFAULT.scale(-5.0, 280.0), 0.0);
+    }
+
+    #[test]
+    fn the_two_height_percentages_are_independent_and_clear_at_default() {
+        let mut general = GeneralSettings::default();
+        assert_eq!(
+            general.home_hero_height_percent(),
+            LayoutHeightPercent::DEFAULT
+        );
+        assert_eq!(
+            general.details_backdrop_height_percent(),
+            LayoutHeightPercent::DEFAULT
+        );
+        general.set_home_hero_height_percent(LayoutHeightPercent::new(80));
+        assert_eq!(
+            general.home_hero_height_pct,
+            Some(LayoutHeightPercent::new(80))
+        );
+        assert_eq!(general.details_backdrop_height_pct, None);
+        general.set_details_backdrop_height_percent(LayoutHeightPercent::new(45));
+        assert_eq!(
+            general.details_backdrop_height_percent(),
+            LayoutHeightPercent::MIN
+        );
+        general.set_home_hero_height_percent(LayoutHeightPercent::DEFAULT);
+        assert_eq!(general.home_hero_height_pct, None);
+        assert_eq!(
+            general.details_backdrop_height_percent(),
+            LayoutHeightPercent::MIN
+        );
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::{ContrastLevel, ContrastPreset, GeneralSettings};
+
+    #[test]
+    fn contrast_clamps_and_rejects_non_finite_values() {
+        assert_eq!(ContrastLevel::new(-1.0), ContrastLevel::MIN);
+        assert_eq!(ContrastLevel::new(0.0), ContrastLevel::DEFAULT);
+        assert_eq!(ContrastLevel::new(9.0), ContrastLevel::MAX);
+        assert_eq!(ContrastLevel::new(f32::NAN), ContrastLevel::DEFAULT);
+        assert_eq!(ContrastLevel::new(f32::INFINITY), ContrastLevel::DEFAULT);
+        assert_eq!(
+            ContrastLevel::new(f32::NEG_INFINITY),
+            ContrastLevel::DEFAULT
+        );
+    }
+
+    #[test]
+    fn contrast_percent_round_trips_across_the_slider_range() {
+        for percent in 0..=100 {
+            assert_eq!(ContrastLevel::from_percent(percent).percent(), percent);
+        }
+        assert_eq!(ContrastLevel::from_percent(500), ContrastLevel::MAX);
+    }
+
+    #[test]
+    fn the_presets_are_the_ends_of_the_range() {
+        assert_eq!(ContrastPreset::ALL.len(), 2);
+        assert_eq!(ContrastPreset::Standard.level(), ContrastLevel::DEFAULT);
+        assert_eq!(ContrastPreset::High.level(), ContrastLevel::MAX);
+        assert_eq!(ContrastPreset::default(), ContrastPreset::Standard);
+    }
+
+    #[test]
+    fn contrast_reads_numbers_and_serializes_stably() {
+        let parsed: GeneralSettings =
+            toml::from_str("contrast = 0.35\n").expect("a contrast number parses");
+        assert!((parsed.contrast_level().get() - 0.35).abs() < 1e-6);
+        // Out of range documents are corrected, never refused.
+        let parsed: GeneralSettings =
+            toml::from_str("contrast = 7\n").expect("an out-of-range contrast parses");
+        assert_eq!(parsed.contrast_level(), ContrastLevel::MAX);
+        // TOML stores f64; the writer must not emit binary noise.
+        let mut general = GeneralSettings::default();
+        general.set_contrast_level(ContrastLevel::new(0.6));
+        let text = toml::to_string(&general).expect("contrast serializes");
+        assert!(text.contains("contrast = 0.6"), "{text}");
+        let reparsed: GeneralSettings = toml::from_str(&text).expect("stable text reparses");
+        assert_eq!(reparsed.contrast_level().percent(), 60);
+    }
+
+    #[test]
+    fn the_contrast_level_falls_back_and_clears_at_default() {
+        let mut general = GeneralSettings::default();
+        assert_eq!(general.contrast, None);
+        assert_eq!(general.contrast_level(), ContrastLevel::DEFAULT);
+        general.set_contrast_level(ContrastLevel::from_percent(80));
+        assert_eq!(general.contrast, Some(ContrastLevel::from_percent(80)));
+        general.set_contrast_level(ContrastLevel::DEFAULT);
+        assert_eq!(general.contrast, None, "the default is an absent key");
     }
 }

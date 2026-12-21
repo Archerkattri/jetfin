@@ -15,6 +15,7 @@
 //!   Credentials must never be written to the settings file (`kattri-settings`).
 
 pub mod app_dirs;
+pub mod appearance;
 pub mod memory;
 mod os_credentials;
 mod power;

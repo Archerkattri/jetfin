@@ -62,6 +62,7 @@ impl ReleaseInstallError {
 pub(crate) struct ReleaseInstallOutcome {
     pub(crate) version: String,
     pub(crate) should_exit: bool,
+    pub(crate) launched_installer: bool,
 }
 
 #[derive(Deserialize)]
@@ -88,8 +89,19 @@ fn select_platform_asset_url(
     let suffixes: &[&str] = match (os, arch) {
         ("windows", "x86_64") => &["-x64.msi", "-universal.msi", "-x64-portable.zip"],
         ("windows", "aarch64") => &["-arm64.msi", "-universal.msi", "-arm64-portable.zip"],
-        ("macos", _) => &["-macos-universal.dmg", ".pkg"],
-        ("linux", "x86_64") => &["-linux-x64.AppImage", ".deb", ".rpm", ".flatpak"],
+        ("macos", "aarch64" | "x86_64") => &["-macos-universal.dmg", "-universal.pkg", ".pkg"],
+        ("linux", "x86_64") => &[
+            "-linux-x64.AppImage",
+            "-amd64.deb",
+            "-x86_64.rpm",
+            "-linux-x64.flatpak",
+        ],
+        ("linux", "aarch64") => &[
+            "-linux-arm64.AppImage",
+            "-arm64.deb",
+            "-aarch64.rpm",
+            "-linux-arm64.flatpak",
+        ],
         _ => return (None, None),
     };
     for suffix in suffixes {
@@ -331,8 +343,8 @@ pub(crate) async fn download_and_launch_release(
     let result = write_verified_installer(&mut response, &dest_path, expected_sha256)
         .await
         .and_then(|()| launch_downloaded_installer(&dest_path));
-    let should_exit = match result {
-        Ok(should_exit) => should_exit,
+    let (should_exit, launched_installer) = match result {
+        Ok(disposition) => (disposition.should_exit, disposition.launched_installer),
         Err(error) => {
             let _ = tokio::fs::remove_file(&dest_path).await;
             let _ = tokio::fs::remove_dir(&dest_dir).await;
@@ -342,6 +354,7 @@ pub(crate) async fn download_and_launch_release(
     Ok(ReleaseInstallOutcome {
         version: version.to_owned(),
         should_exit,
+        launched_installer,
     })
 }
 
@@ -383,7 +396,28 @@ async fn write_verified_installer(
     file.flush().await.map_err(|_| ReleaseInstallError::Io)
 }
 
-fn launch_downloaded_installer(path: &Path) -> Result<bool, ReleaseInstallError> {
+struct LaunchDisposition {
+    should_exit: bool,
+    launched_installer: bool,
+}
+
+impl LaunchDisposition {
+    fn installer(should_exit: bool) -> Self {
+        Self {
+            should_exit,
+            launched_installer: true,
+        }
+    }
+
+    fn opened_externally() -> Self {
+        Self {
+            should_exit: false,
+            launched_installer: false,
+        }
+    }
+}
+
+fn launch_downloaded_installer(path: &Path) -> Result<LaunchDisposition, ReleaseInstallError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -393,13 +427,13 @@ fn launch_downloaded_installer(path: &Path) -> Result<bool, ReleaseInstallError>
     {
         if ext == "msi" {
             launch_windows_update(path)?;
-            return Ok(true);
+            return Ok(LaunchDisposition::installer(true));
         }
         std::process::Command::new("explorer.exe")
             .arg(path)
             .spawn()
             .map_err(|_| ReleaseInstallError::LaunchFailed)?;
-        Ok(false)
+        Ok(LaunchDisposition::opened_externally())
     }
     #[cfg(target_os = "macos")]
     {
@@ -421,29 +455,41 @@ launch_app="$dest_app"
 case "$dest_app" in
   */Jellyfin\ Kattri.app) launch_app="$(dirname "$dest_app")/Jetfin.app" ;;
 esac
-for tick in $(seq 1 150); do
-  kill -0 "$pid" 2>/dev/null || break
-  sleep 0.2
-done
-if kill -0 "$pid" 2>/dev/null; then exit 1; fi
-mnt=$(mktemp -d /tmp/jetfin-dmg.XXXXXX)
-stage=
+log_dir="${HOME:-/tmp}/Library/Logs/Jetfin"
+if ! mkdir -p "$log_dir" 2>/dev/null; then log_dir="${TMPDIR:-/tmp}"; fi
+log="$log_dir/update.log"
+exec >>"$log" 2>&1
+echo "--- jetfin update $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+notify_failure() {
+  if [ -n "${HOME:-}" ] && [ -x /usr/bin/osascript ]; then
+    /usr/bin/osascript -e 'display alert "Jetfin update failed" message "See ~/Library/Logs/Jetfin/update.log for details. You can also download the latest release manually." as warning' >/dev/null 2>&1 || true
+  fi
+}
+mnt=""
+stage=""
 swapped=0
 cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
+    echo "update failed (exit $status)"
+    notify_failure
     if [ -n "$stage" ] && [ -d "$stage/Previous.app" ]; then
-      if [ "$swapped" -eq 1 ]; then mv "$launch_app" "$stage/Failed.app" || return; fi
-      mv "$stage/Previous.app" "$dest_app" || return
+      if [ "$swapped" -eq 1 ] && [ -e "$launch_app" ]; then mv "$launch_app" "$stage/Failed.app" 2>/dev/null || true; fi
+      mv "$stage/Previous.app" "$dest_app" 2>/dev/null || true
     fi
-    open -a "$dest_app" || true
+    if [ -d "$dest_app" ]; then open -a "$dest_app" >/dev/null 2>&1 || true; fi
   fi
-  hdiutil detach "$mnt" >/dev/null 2>&1 || true
-  rmdir "$mnt" 2>/dev/null || true
-  if [ -n "$stage" ]; then rm -rf "$stage"; fi
+  if [ -n "$mnt" ]; then hdiutil detach "$mnt" >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; fi
+  if [ -n "$stage" ]; then rm -rf "$stage" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
-hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null 2>&1
+for tick in $(seq 1 150); do
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.2
+done
+if kill -0 "$pid" 2>/dev/null; then echo "old app did not exit"; exit 1; fi
+mnt=$(mktemp -d /tmp/jetfin-dmg.XXXXXX)
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null
 src_app="$mnt/Jetfin.app"
 [ -d "$src_app" ]
 bundle_id() {
@@ -451,14 +497,54 @@ bundle_id() {
 }
 source_id=$(bundle_id "$src_app")
 installed_id=$(bundle_id "$dest_app")
-[ -n "$source_id" ] && [ "$source_id" = "$installed_id" ] || exit 1
-if [ "$launch_app" != "$dest_app" ] && [ -e "$launch_app" ]; then exit 1; fi
-stage=$(mktemp -d "$(dirname "$dest_app")/.jetfin-update.XXXXXX")
+if [ -z "$source_id" ] || [ "$source_id" != "$installed_id" ]; then echo "bundle identifier mismatch"; exit 1; fi
+if [ "$launch_app" != "$dest_app" ] && [ -e "$launch_app" ]; then echo "launch target already exists"; exit 1; fi
+stage_parent="$(dirname "$dest_app")"
+if [ -w "$stage_parent" ]; then
+  stage=$(mktemp -d "$stage_parent/.jetfin-update.XXXXXX")
+else
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/jetfin-update.XXXXXX")
+fi
 ditto "$src_app" "$stage/Candidate.app"
 codesign --verify --deep --strict "$stage/Candidate.app"
-mv "$dest_app" "$stage/Previous.app"
+if [ -w "$stage_parent" ]; then
+  mv "$dest_app" "$stage/Previous.app"
+  mv "$stage/Candidate.app" "$launch_app"
+  swapped=1
+else
+  cat > "$stage/install-root.sh" <<'HELPER'
+#!/bin/sh
+set -eu
+candidate="$1"
+dest_app="$2"
+launch_app="$3"
+parent="$(dirname "$launch_app")"
+stage="$(mktemp -d "$parent/.jetfin-update-root.XXXXXX")"
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    if [ -d "$stage/Previous.app" ]; then
+      rm -rf "$launch_app" 2>/dev/null || true
+      mv "$stage/Previous.app" "$dest_app" 2>/dev/null || true
+    fi
+  fi
+  rm -rf "$stage" 2>/dev/null || true
+}
+trap cleanup EXIT
+ditto "$candidate" "$stage/Candidate.app"
+/usr/bin/codesign --verify --deep --strict "$stage/Candidate.app"
+if [ -e "$dest_app" ]; then mv "$dest_app" "$stage/Previous.app"; fi
+if [ "$launch_app" != "$dest_app" ] && [ -e "$launch_app" ]; then echo "launch target exists"; exit 1; fi
 mv "$stage/Candidate.app" "$launch_app"
-swapped=1
+HELPER
+  chmod 755 "$stage/install-root.sh"
+  /usr/bin/osascript \
+    -e 'on run argv' \
+    -e 'do shell script "/bin/sh " & quoted form of (item 1 of argv) & " " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv) & " " & quoted form of (item 4 of argv) with administrator privileges' \
+    -e 'end run' \
+    "$stage/install-root.sh" "$stage/Candidate.app" "$dest_app" "$launch_app"
+  swapped=1
+fi
 open -a "$launch_app"
 rm -f "$dmg" || true
 rmdir "$(dirname "$dmg")" 2>/dev/null || true
@@ -470,13 +556,13 @@ rmdir "$(dirname "$dmg")" 2>/dev/null || true
                 .arg(app_bundle)
                 .spawn()
                 .map_err(|_| ReleaseInstallError::LaunchFailed)?;
-            return Ok(true);
+            return Ok(LaunchDisposition::installer(true));
         }
         std::process::Command::new("open")
             .arg(path)
             .spawn()
             .map_err(|_| ReleaseInstallError::LaunchFailed)?;
-        Ok(false)
+        Ok(LaunchDisposition::opened_externally())
     }
     #[cfg(target_os = "linux")]
     {
@@ -484,13 +570,13 @@ rmdir "$(dirname "$dmg")" 2>/dev/null || true
             && let Some(appimage_target) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())
         {
             replace_appimage(path, Path::new(&appimage_target))?;
-            return Ok(true);
+            return Ok(LaunchDisposition::installer(true));
         }
         std::process::Command::new("xdg-open")
             .arg(path)
             .spawn()
             .map_err(|_| ReleaseInstallError::LaunchFailed)?;
-        Ok(false)
+        Ok(LaunchDisposition::opened_externally())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -504,38 +590,88 @@ fn launch_windows_update(installer: &Path) -> Result<(), ReleaseInstallError> {
     use std::os::windows::process::CommandExt;
 
     let executable = std::env::current_exe().map_err(|_| ReleaseInstallError::LaunchFailed)?;
+    let parent = installer
+        .parent()
+        .ok_or(ReleaseInstallError::LaunchFailed)?;
+    let script_path = parent.join("update.ps1");
     let script = r#"
 $ErrorActionPreference = 'Stop'
-$old = Get-Process -Id ([int]$env:JETFIN_UPDATE_PID) -ErrorAction SilentlyContinue
-if ($old -and -not $old.WaitForExit(30000)) { exit 1 }
+$msi = $env:JETFIN_UPDATE_MSI
+$exe = $env:JETFIN_UPDATE_EXE
+$script = $env:JETFIN_UPDATE_SCRIPT
+$logDir = Join-Path $env:LOCALAPPDATA 'Jetfin'
+$log = Join-Path $logDir 'update.log'
+try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } catch {}
+function Write-UpdateLog($message) {
+    try { Add-Content -LiteralPath $log -Value ("{0} {1}" -f (Get-Date -Format o), $message) } catch {}
+}
+$exitCode = 1
 try {
-    $installerArguments = @('/i', ('"' + $env:JETFIN_UPDATE_MSI + '"'), '/passive', '/norestart')
+    Write-UpdateLog "Starting update from $msi"
+    $old = Get-Process -Id ([int]$env:JETFIN_UPDATE_PID) -ErrorAction SilentlyContinue
+    if ($old -and -not $old.WaitForExit(30000)) { throw "The running app did not exit." }
+    $installerArguments = @('/i', ('"' + $msi + '"'), '/passive', '/norestart')
     $result = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $installerArguments -Wait -PassThru
     $exitCode = $result.ExitCode
+    Write-UpdateLog "msiexec exited with $exitCode"
 } catch {
+    Write-UpdateLog ("Update failed: " + $_.Exception.Message)
     $exitCode = 1
-} finally {
-    Remove-Item -LiteralPath $env:JETFIN_UPDATE_MSI -ErrorAction SilentlyContinue
 }
-if ($exitCode -notin 1641,3010 -and (Test-Path -LiteralPath $env:JETFIN_UPDATE_EXE -PathType Leaf)) {
-    Start-Process -FilePath $env:JETFIN_UPDATE_EXE
+$success = $exitCode -in 0,1641,3010
+if (-not $success) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.MessageBox]::Show("Jetfin update did not complete (code $exitCode). See $log for details.", "Jetfin update", 'OK', 'Warning') | Out-Null
+    } catch {}
+    if (Test-Path -LiteralPath $exe -PathType Leaf) { Start-Process -FilePath $exe }
+}
+Remove-Item -LiteralPath $msi -ErrorAction SilentlyContinue
+if ($script) { Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue }
+$dir = Split-Path -Parent $msi
+if ($dir -and (Split-Path -Leaf $dir).StartsWith('jetfin-update-')) {
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
 }
 exit $exitCode
 "#;
+    let cleanup = || {
+        let _ = std::fs::remove_file(&script_path);
+        let _ = std::fs::remove_file(installer);
+        let _ = std::fs::remove_dir(parent);
+    };
+    if std::fs::write(&script_path, script).is_err() {
+        cleanup();
+        return Err(ReleaseInstallError::Io);
+    }
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let root = std::env::var_os("SystemRoot").ok_or(ReleaseInstallError::LaunchFailed)?;
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        cleanup();
+        return Err(ReleaseInstallError::LaunchFailed);
+    };
     let powershell =
         std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    let spawned = std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&script_path)
         .env("JETFIN_UPDATE_PID", std::process::id().to_string())
         .env("JETFIN_UPDATE_MSI", installer)
         .env("JETFIN_UPDATE_EXE", executable)
+        .env("JETFIN_UPDATE_SCRIPT", &script_path)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map(|_| ())
-        .map_err(|_| ReleaseInstallError::LaunchFailed)
+        .is_ok();
+    if !spawned {
+        cleanup();
+        return Err(ReleaseInstallError::LaunchFailed);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,8 @@
 //! Refresh-rate matching (M6-04): pick the display mode that suits the content's frame rate, and
-//! remember the original mode so it is always put back. Pure: the display itself sits behind
-//! [`DisplayBackend`], which the platform code implements and the tests fake.
+//! remember the original mode so it is always put back. Mode selection is pure: the display
+//! itself sits behind [`DisplayBackend`], which the platform code implements and the tests fake.
+//! Session classification is pure too ([`DisplayServerKind::classify`]); only
+//! [`DisplayServerKind::detect`] reads the process environment.
 //!
 //! The rule, in one place:
 //! - Only modes with the current resolution are considered. Switching resolution is never done.
@@ -12,6 +14,8 @@
 //! - Among modes with the same multiple, the smaller error wins (24.000 for 24 fps, not 23.976
 //!   when both are offered and the content is exactly 24).
 //! - If the current mode already matches, nothing changes.
+//! - A backend that reports it cannot switch the refresh rate is never asked to: the matcher
+//!   returns [`Outcome::Unsupported`] and leaves the display alone.
 
 use std::fmt;
 
@@ -45,6 +49,107 @@ impl DisplayMode {
 impl fmt::Display for DisplayMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}x{} @ {:.3} Hz", self.width, self.height, self.hz())
+    }
+}
+
+/// What a display backend can change. Resolution switching is reported for the settings UI but
+/// is never attempted by the matcher: a target mode is only picked at the current resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayModeCapability {
+    pub can_switch_rate: bool,
+    pub can_switch_resolution: bool,
+}
+
+impl DisplayModeCapability {
+    /// Nothing can be changed. The safe default for a backend that has not opted in.
+    pub const NONE: Self = Self {
+        can_switch_rate: false,
+        can_switch_resolution: false,
+    };
+
+    /// The refresh rate can be changed; the resolution cannot.
+    pub const RATE_ONLY: Self = Self {
+        can_switch_rate: true,
+        can_switch_resolution: false,
+    };
+}
+
+/// The window system the host runs on, for capability reporting. This is not a Jellyfin server:
+/// it only decides whether display refresh-rate switching is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayServerKind {
+    Windows,
+    MacOs,
+    Wayland,
+    X11,
+    Other,
+}
+
+impl DisplayServerKind {
+    /// What display switching this server supports. Only Windows and macOS have a backend;
+    /// Wayland and X11 keep the current mode and explain why.
+    pub const fn capability(self) -> DisplayModeCapability {
+        match self {
+            Self::Windows | Self::MacOs => DisplayModeCapability::RATE_ONLY,
+            Self::Wayland | Self::X11 | Self::Other => DisplayModeCapability::NONE,
+        }
+    }
+
+    /// One line for the viewer when [`Self::capability`] has no rate switching, or `None` when
+    /// the platform has a backend.
+    pub const fn unsupported_note(self) -> Option<&'static str> {
+        match self {
+            Self::Windows | Self::MacOs => None,
+            Self::Wayland => Some(
+                "Refresh-rate switching is not supported on the Wayland display server; the current mode is kept.",
+            ),
+            Self::X11 => Some(
+                "Refresh-rate switching is not supported on the X11 display server; the current mode is kept.",
+            ),
+            Self::Other => Some(
+                "Refresh-rate switching is not supported on this platform; the current mode is kept.",
+            ),
+        }
+    }
+
+    /// Classify a session from values the host already has. Pure, so every platform's decision
+    /// can be tested on any platform.
+    pub fn classify(
+        windows: bool,
+        macos: bool,
+        session_type: Option<&str>,
+        wayland_display: bool,
+        x11_display: bool,
+    ) -> Self {
+        if windows {
+            return Self::Windows;
+        }
+        if macos {
+            return Self::MacOs;
+        }
+        let session_is =
+            |name: &str| session_type.is_some_and(|value| value.eq_ignore_ascii_case(name));
+        // A Wayland session usually also exports DISPLAY for XWayland, so Wayland is checked
+        // first.
+        if wayland_display || session_is("wayland") {
+            return Self::Wayland;
+        }
+        if x11_display || session_is("x11") {
+            return Self::X11;
+        }
+        Self::Other
+    }
+
+    /// Classify the running host. Windows and macOS are known from the target; elsewhere the
+    /// session environment decides.
+    pub fn detect() -> Self {
+        Self::classify(
+            cfg!(windows),
+            cfg!(target_os = "macos"),
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            std::env::var_os("DISPLAY").is_some(),
+        )
     }
 }
 
@@ -104,6 +209,11 @@ fn is_25_or_30(hz: f64) -> bool {
 /// The display, as the platform code sees it.
 pub trait DisplayBackend {
     type Error: fmt::Display;
+    /// What this backend can change. Defaults to nothing, so a new backend must opt in before
+    /// the matcher touches the display.
+    fn capability(&mut self) -> DisplayModeCapability {
+        DisplayModeCapability::NONE
+    }
     fn current_mode(&mut self) -> Result<DisplayMode, Self::Error>;
     fn available_modes(&mut self) -> Result<Vec<DisplayMode>, Self::Error>;
     fn set_mode(&mut self, mode: DisplayMode) -> Result<(), Self::Error>;
@@ -125,6 +235,8 @@ pub enum Outcome {
     Switched(DisplayMode),
     /// The current mode already suits the content, or nothing suits it: nothing changed.
     Unchanged,
+    /// The host cannot switch the refresh rate. Nothing changed.
+    Unsupported,
     /// The original mode was restored.
     Restored(DisplayMode),
     /// There was nothing to restore.
@@ -182,9 +294,22 @@ impl<B: DisplayBackend, S: RecordStore> Matcher<B, S> {
         }
     }
 
+    /// What this backend can change. Asked before anything touches the display.
+    pub fn capability(&mut self) -> DisplayModeCapability {
+        self.backend.capability()
+    }
+
     /// Put the display back after a crash: if a record of an original mode is stored, restore it
     /// and clear the record. Call once at start-up, before any playback.
+    ///
+    /// When the backend cannot switch the refresh rate this returns [`Outcome::Unsupported`]
+    /// without touching the display or the stored record; the record is kept for a host that
+    /// can act on it later. When a restore fails, the original mode stays in memory so
+    /// [`Self::restore`] can retry it in the same run.
     pub fn recover(&mut self) -> Result<Outcome, MatchError> {
+        if !self.capability().can_switch_rate {
+            return Ok(Outcome::Unsupported);
+        }
         let Some(original) = self
             .store
             .load()
@@ -192,12 +317,27 @@ impl<B: DisplayBackend, S: RecordStore> Matcher<B, S> {
         else {
             return Ok(Outcome::NothingToRestore);
         };
-        self.restore_to(original)
+        match self.restore_to(original) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                // The display may still be on the mode a crash left behind. Keep the original
+                // so a later restore (idle or exit) can retry instead of waiting for the next
+                // launch. A record-clear failure already put the mode back; the next launch
+                // clears that record.
+                if matches!(&error, MatchError::RestoreFailed { .. }) {
+                    self.original = Some(original);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Switch to the mode that suits `content_fps`. The original mode is saved before the switch
     /// and kept across later calls (changing from 24 to 50 Hz still restores the first mode).
     pub fn apply(&mut self, content_fps: f64, avoid_25_30_hz: bool) -> Result<Outcome, MatchError> {
+        if !self.capability().can_switch_rate {
+            return Ok(Outcome::Unsupported);
+        }
         let current = self
             .backend
             .current_mode()
@@ -443,6 +583,8 @@ mod tests {
         modes: Vec<DisplayMode>,
         history: Vec<DisplayMode>,
         fail_set_for: Vec<DisplayMode>,
+        capability: DisplayModeCapability,
+        calls: Vec<&'static str>,
     }
 
     impl FakeDisplay {
@@ -453,24 +595,40 @@ mod tests {
                     modes: standard_modes(),
                     history: Vec::new(),
                     fail_set_for: Vec::new(),
+                    capability: DisplayModeCapability::RATE_ONLY,
+                    calls: Vec::new(),
                 })),
             }
         }
         fn mode(&self) -> DisplayMode {
             self.state.borrow().mode
         }
+        fn calls(&self) -> Vec<&'static str> {
+            self.state.borrow().calls.clone()
+        }
+        fn set_capability(&self, capability: DisplayModeCapability) {
+            self.state.borrow_mut().capability = capability;
+        }
     }
 
     impl DisplayBackend for FakeDisplay {
         type Error = String;
+        fn capability(&mut self) -> DisplayModeCapability {
+            self.state.borrow().capability
+        }
         fn current_mode(&mut self) -> Result<DisplayMode, String> {
-            Ok(self.state.borrow().mode)
+            let mut state = self.state.borrow_mut();
+            state.calls.push("current");
+            Ok(state.mode)
         }
         fn available_modes(&mut self) -> Result<Vec<DisplayMode>, String> {
-            Ok(self.state.borrow().modes.clone())
+            let mut state = self.state.borrow_mut();
+            state.calls.push("available");
+            Ok(state.modes.clone())
         }
         fn set_mode(&mut self, mode: DisplayMode) -> Result<(), String> {
             let mut state = self.state.borrow_mut();
+            state.calls.push("set");
             if state.fail_set_for.contains(&mode) {
                 return Err(format!("{mode} is not supported"));
             }
@@ -643,5 +801,175 @@ mod tests {
         std::fs::write(&path, "not a mode").unwrap();
         assert_eq!(store.load().unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- capability and restoration ------------------------------------------------------
+
+    #[test]
+    fn a_backend_that_does_not_opt_in_reports_no_capability() {
+        struct Minimal;
+        impl DisplayBackend for Minimal {
+            type Error = String;
+            fn current_mode(&mut self) -> Result<DisplayMode, String> {
+                Ok(m(60_000))
+            }
+            fn available_modes(&mut self) -> Result<Vec<DisplayMode>, String> {
+                Ok(standard_modes())
+            }
+            fn set_mode(&mut self, _mode: DisplayMode) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut matcher = Matcher::new(Minimal, FakeRecord::default());
+        assert_eq!(matcher.capability(), DisplayModeCapability::NONE);
+        assert_eq!(matcher.apply(24.0, true), Ok(Outcome::Unsupported));
+    }
+
+    #[test]
+    fn a_backend_without_rate_switching_is_never_asked_to_change_the_display() {
+        let display = FakeDisplay::new(m(60_000));
+        display.set_capability(DisplayModeCapability::NONE);
+        let record = FakeRecord::default();
+        let mut matcher = Matcher::new(display.clone(), record.clone());
+
+        assert_eq!(matcher.apply(24.0, true), Ok(Outcome::Unsupported));
+        assert_eq!(display.mode(), m(60_000));
+        assert!(display.calls().is_empty(), "{:?}", display.calls());
+        assert_eq!(*record.stored.borrow(), None);
+        assert!(!matcher.is_switched());
+
+        // A record left by an earlier run is kept, not obeyed: this host cannot change it.
+        *record.stored.borrow_mut() = Some(m(60_000));
+        assert_eq!(matcher.recover(), Ok(Outcome::Unsupported));
+        assert_eq!(display.mode(), m(60_000));
+        assert_eq!(*record.stored.borrow(), Some(m(60_000)));
+        assert!(display.calls().is_empty(), "{:?}", display.calls());
+    }
+
+    #[test]
+    fn resolution_switching_alone_never_allows_a_rate_change() {
+        let display = FakeDisplay::new(m(60_000));
+        display.set_capability(DisplayModeCapability {
+            can_switch_rate: false,
+            can_switch_resolution: true,
+        });
+        let mut matcher = Matcher::new(display.clone(), FakeRecord::default());
+        assert_eq!(matcher.apply(24.0, true), Ok(Outcome::Unsupported));
+        assert_eq!(display.mode(), m(60_000));
+    }
+
+    #[test]
+    fn every_display_server_reports_its_own_capability_and_note() {
+        let matrix = [
+            (DisplayServerKind::Windows, true, None),
+            (DisplayServerKind::MacOs, true, None),
+            (DisplayServerKind::Wayland, false, Some("Wayland")),
+            (DisplayServerKind::X11, false, Some("X11")),
+            (DisplayServerKind::Other, false, Some("platform")),
+        ];
+        for (kind, can_switch_rate, note_names) in matrix {
+            let capability = kind.capability();
+            assert_eq!(capability.can_switch_rate, can_switch_rate, "{kind:?}");
+            // The matcher never changes resolution, whatever a host reports.
+            assert!(!capability.can_switch_resolution, "{kind:?}");
+            match (kind.unsupported_note(), note_names) {
+                (Some(note), Some(name)) => assert!(note.contains(name), "{kind:?}: {note}"),
+                (None, None) => {}
+                (note, names) => panic!("{kind:?}: {note:?} does not match {names:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_display_server_is_classified_from_the_session_values() {
+        use DisplayServerKind as Kind;
+        // The target wins over a stale environment.
+        assert_eq!(
+            Kind::classify(true, false, Some("wayland"), true, true),
+            Kind::Windows
+        );
+        assert_eq!(
+            Kind::classify(false, true, Some("x11"), false, true),
+            Kind::MacOs
+        );
+        assert_eq!(
+            Kind::classify(false, false, Some("wayland"), false, false),
+            Kind::Wayland
+        );
+        assert_eq!(
+            Kind::classify(false, false, Some("Wayland"), false, false),
+            Kind::Wayland
+        );
+        assert_eq!(
+            Kind::classify(false, false, None, true, false),
+            Kind::Wayland
+        );
+        // A Wayland session also exports DISPLAY for XWayland: Wayland wins.
+        assert_eq!(
+            Kind::classify(false, false, None, true, true),
+            Kind::Wayland
+        );
+        assert_eq!(
+            Kind::classify(false, false, Some("x11"), false, false),
+            Kind::X11
+        );
+        assert_eq!(Kind::classify(false, false, None, false, true), Kind::X11);
+        assert_eq!(
+            Kind::classify(false, false, Some("tty"), false, false),
+            Kind::Other
+        );
+        assert_eq!(
+            Kind::classify(false, false, None, false, false),
+            Kind::Other
+        );
+    }
+
+    #[test]
+    fn a_failed_restore_is_retried_and_can_still_succeed() {
+        let (display, record, mut matcher) = rig();
+        matcher.apply(24.0, true).unwrap();
+        display.state.borrow_mut().fail_set_for = vec![m(60_000)];
+        assert!(matcher.restore().is_err());
+        assert!(matcher.is_switched());
+        assert_eq!(*record.stored.borrow(), Some(m(60_000)));
+
+        display.state.borrow_mut().fail_set_for.clear();
+        assert_eq!(matcher.restore(), Ok(Outcome::Restored(m(60_000))));
+        assert_eq!(display.mode(), m(60_000));
+        assert_eq!(*record.stored.borrow(), None);
+    }
+
+    #[test]
+    fn a_failed_recovery_keeps_the_original_for_a_later_restore() {
+        let (display, record, mut matcher) = rig();
+        matcher.apply(24.0, true).unwrap();
+        // The process dies on 24 Hz with 60 Hz recorded.
+        drop(matcher);
+        assert_eq!(display.mode(), m(24_000));
+
+        display.state.borrow_mut().fail_set_for = vec![m(60_000)];
+        let mut next_launch = Matcher::new(display.clone(), record.clone());
+        assert!(next_launch.recover().is_err());
+        assert!(next_launch.is_switched());
+        assert_eq!(*record.stored.borrow(), Some(m(60_000)));
+
+        display.state.borrow_mut().fail_set_for.clear();
+        assert_eq!(next_launch.restore(), Ok(Outcome::Restored(m(60_000))));
+        assert_eq!(display.mode(), m(60_000));
+        assert_eq!(*record.stored.borrow(), None);
+    }
+
+    #[test]
+    fn a_failed_second_switch_keeps_the_first_original_for_the_exit_restore() {
+        let (display, record, mut matcher) = rig();
+        matcher.apply(24.0, true).unwrap();
+        display.state.borrow_mut().fail_set_for = vec![m(50_000)];
+        assert!(matcher.apply(25.0, true).is_err());
+        assert!(matcher.is_switched());
+        assert_eq!(*record.stored.borrow(), Some(m(60_000)));
+
+        display.state.borrow_mut().fail_set_for.clear();
+        assert_eq!(matcher.restore(), Ok(Outcome::Restored(m(60_000))));
+        assert_eq!(display.mode(), m(60_000));
     }
 }

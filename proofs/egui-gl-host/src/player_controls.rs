@@ -35,9 +35,11 @@ use kattri_client_core::segments::{
 use kattri_settings::{AspectMode, PlaybackSettings};
 use mpv_render_proof::{CalibrationMarker, TrackSelection};
 
-use crate::blur::{BackdropBlur, show_frosted_glass_frame};
+use crate::blur::{
+    BackdropBlur, OVERLAY_CORNER_RADIUS, OVERLAY_PADDING, overlay_margin, show_frosted_glass_frame,
+};
 use crate::player_icons::{self, OsdIcon};
-use jellyfin_egui_client::SeekThumbnail;
+use jellyfin_egui_client::{SeekThumbnail, active_palette};
 
 /// Width of the seek preview thumbnail in points.
 const SEEK_PREVIEW_WIDTH: f32 = 240.0;
@@ -198,6 +200,9 @@ pub enum PlayerControlAction {
     SeekRelative(i64),
     /// Seek to an absolute position.
     SeekAbsolute(Duration),
+    /// One manual skip press for this segment kind, emitted after the seek. The app uses it to
+    /// offer the one-time per-show prompt.
+    SegmentSkipped(SegmentKind),
     /// Toggle paused/playing state.
     TogglePause,
     /// Move to the previous queued track, or restart the current track.
@@ -308,7 +313,6 @@ const OSD_BUFFERED: Color32 = Color32::from_rgba_premultiplied(92, 92, 92, 92);
 const OSD_FOCUS: Color32 = Color32::from_rgb(0x7D, 0xD8, 0xF4);
 const OSD_TEXT: Color32 = Color32::from_rgb(242, 244, 245);
 pub const OSD_MUTED: Color32 = Color32::from_rgb(176, 182, 188);
-const OSD_POPOVER: Color32 = Color32::from_rgb(20, 21, 23);
 const SYNCED_SPEED_TOOLTIP: &str = "Playback speed is synchronized by Watch Together.";
 
 /// Multiply `color`'s opacity. `gamma_multiply` scales the premultiplied channels, which is the
@@ -575,15 +579,13 @@ fn paint_seek_preview(
         .max(screen.left() + 4.0);
     let top = (bar.top() - 10.0 - size.y).max(screen.top() + 4.0);
     let frame = egui::Rect::from_min_size(egui::pos2(left, top), size);
-    painter.rect_filled(
-        frame,
-        egui::CornerRadius::same(8),
-        faded(OSD_POPOVER, opacity),
-    );
+    let palette = active_palette();
+    let rounding = egui::CornerRadius::same(OVERLAY_CORNER_RADIUS);
+    painter.rect_filled(frame, rounding, faded(palette.panel, opacity));
     painter.rect_stroke(
         frame,
-        egui::CornerRadius::same(8),
-        egui::Stroke::new(1.0, faded(Color32::from_white_alpha(40), opacity)),
+        rounding,
+        egui::Stroke::new(1.0, faded(palette.divider, opacity)),
         egui::StrokeKind::Inside,
     );
     let mut cursor = frame.min + egui::vec2(padding, padding);
@@ -1416,6 +1418,7 @@ fn draw_controls(
                         actions.push(PlayerControlAction::SeekAbsolute(ticks_to_duration(
                             decision.seek_to_ticks,
                         )));
+                        actions.push(PlayerControlAction::SegmentSkipped(decision.kind));
                     }
                 }
 
@@ -1723,31 +1726,25 @@ fn playback_popover(
         .width(width)
         .frame(egui::Frame::NONE)
         .show(|ui| {
-            show_frosted_glass_frame(
-                ui,
-                backdrop,
-                opacity.max(0.94),
-                egui::Margin::same(8),
-                |ui| {
-                    ui.set_max_width(width - 16.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(max_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            chosen = content(ui, opening);
-                        });
-                    if chosen.is_some()
-                        && matches!(
-                            popover,
-                            PlaybackPopover::Audio
-                                | PlaybackPopover::Subtitles
-                                | PlaybackPopover::Speed
-                        )
-                    {
-                        ui.close();
-                    }
-                },
-            );
+            show_frosted_glass_frame(ui, backdrop, opacity.max(0.94), overlay_margin(), |ui| {
+                ui.set_max_width(width - 2.0 * f32::from(OVERLAY_PADDING));
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        chosen = content(ui, opening);
+                    });
+                if chosen.is_some()
+                    && matches!(
+                        popover,
+                        PlaybackPopover::Audio
+                            | PlaybackPopover::Subtitles
+                            | PlaybackPopover::Speed
+                    )
+                {
+                    ui.close();
+                }
+            });
         });
     let open_now = egui::Popup::is_id_open(ui.ctx(), popup_id);
     ui.ctx()
@@ -2207,12 +2204,13 @@ fn settings_playback_rows(
 }
 
 fn settings_heading(ui: &mut egui::Ui, label: &str, opacity: f32) {
+    let palette = active_palette();
     ui.add_space(6.0);
     ui.label(
         RichText::new(label)
             .size(11.0)
             .strong()
-            .color(faded(OSD_MUTED, opacity)),
+            .color(faded(palette.muted, opacity)),
     );
     ui.add_space(2.0);
 }
@@ -2235,10 +2233,11 @@ fn settings_row(
         response.request_focus();
     }
     let hover = response.hovered() && enabled;
+    let palette = active_palette();
     let fill = if selected {
-        Color32::from_white_alpha(24)
+        palette.raised
     } else if hover {
-        Color32::from_white_alpha(14)
+        palette.hover
     } else {
         Color32::TRANSPARENT
     };
@@ -2252,10 +2251,10 @@ fn settings_row(
                 egui::vec2(14.0, 14.0),
             ),
             OsdIcon::Check,
-            faded(OSD_ACCENT, opacity),
+            faded(palette.accent, opacity),
         );
     }
-    let color = if enabled { OSD_TEXT } else { OSD_MUTED };
+    let color = if enabled { palette.text } else { palette.muted };
     let text_left = rect.left() + 28.0;
     let text_width = (rect.right() - 8.0 - text_left).max(1.0);
     let color = faded(color, opacity);
@@ -2275,7 +2274,7 @@ fn settings_row(
         ui.painter().rect_stroke(
             rect,
             egui::CornerRadius::same(8),
-            egui::Stroke::new(2.0, faded(OSD_FOCUS, opacity)),
+            egui::Stroke::new(2.0, faded(palette.focus, opacity)),
             egui::StrokeKind::Inside,
         );
     }
@@ -2296,8 +2295,9 @@ fn settings_disabled_note(ui: &mut egui::Ui, label: &str, note: &str, opacity: f
         response.request_focus();
     }
     let text_width = (width - 16.0).max(1.0);
-    let label_color = faded(OSD_MUTED, opacity);
-    let note_color = faded(Color32::from_white_alpha(150), opacity);
+    let palette = active_palette();
+    let label_color = faded(palette.muted, opacity);
+    let note_color = faded(palette.muted.gamma_multiply(0.85), opacity);
     let display_label = ellipsized_galley(
         ui,
         label,
@@ -2457,9 +2457,14 @@ fn track_combo<T: Copy>(
     picked
 }
 
-/// True when the frame has Ctrl+S pressed, the default `host:screenshot` binding in kattri-input.
-/// Repeats are ignored so a held key takes one picture. The host does not depend on kattri-input
-/// yet, so the default is repeated here; keep it equal to that crate's legacy map.
+fn primary_shortcut_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command || modifiers.mac_cmd
+}
+
+/// True when the frame has Ctrl+S (or Cmd+S on macOS) pressed, the default `host:screenshot`
+/// binding in kattri-input. Repeats are ignored so a held key takes one picture. The host does
+/// not depend on kattri-input yet, so the default is repeated here; keep it equal to that crate's
+/// legacy map.
 pub fn screenshot_key_pressed(events: &[egui::Event]) -> bool {
     events.iter().any(|event| {
         matches!(
@@ -2470,12 +2475,14 @@ pub fn screenshot_key_pressed(events: &[egui::Event]) -> bool {
                 repeat: false,
                 modifiers,
                 ..
-            } if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
+            } if primary_shortcut_modifier(*modifiers)
+                && !modifiers.shift
+                && !modifiers.alt
         )
     })
 }
 
-/// The player action for a Ctrl shortcut in one frame of input, if one was pressed.
+/// The player action for a Ctrl (or macOS Cmd) shortcut in one frame of input, if one was pressed.
 ///
 /// Ctrl+1 asks for a 1:1 window, Ctrl+2 toggles normal and double speed, Ctrl+Up / Ctrl+Down step
 /// the playback rate, Ctrl+0 returns it to normal, and Ctrl+A cycles the aspect ratio. Repeats are
@@ -2495,7 +2502,7 @@ pub fn player_shortcut_action(events: &[egui::Event]) -> Option<PlayerControlAct
         else {
             return None;
         };
-        if !modifiers.ctrl || modifiers.shift || modifiers.alt || modifiers.mac_cmd {
+        if !primary_shortcut_modifier(*modifiers) || modifiers.shift || modifiers.alt {
             return None;
         }
         match key {
@@ -2541,6 +2548,38 @@ fn keyboard_seek_actions(ctx: &egui::Context, seek_available: bool) -> Vec<Playe
         }
     });
     actions
+}
+
+/// Consistent palette-styled button for host-injected overlays and popovers. `emphasized` uses
+/// the accent fill for the primary action; other buttons use the raised surface with a divider.
+pub(crate) fn overlay_button(ui: &mut egui::Ui, label: &str, emphasized: bool) -> egui::Response {
+    overlay_button_styled(ui, label, emphasized, true, 1.0)
+}
+
+pub(crate) fn overlay_button_styled(
+    ui: &mut egui::Ui,
+    label: &str,
+    emphasized: bool,
+    enabled: bool,
+    opacity: f32,
+) -> egui::Response {
+    let palette = active_palette();
+    let opacity = opacity.clamp(0.0, 1.0);
+    let (fill, stroke, text) = if !enabled {
+        (palette.panel, palette.divider, palette.muted)
+    } else if emphasized {
+        (palette.accent, palette.accent, palette.background)
+    } else {
+        (palette.raised, palette.divider, palette.text)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(13.0).color(faded(text, opacity)))
+            .fill(faded(fill, opacity))
+            .stroke(egui::Stroke::new(1.0, faded(stroke, opacity)))
+            .corner_radius(egui::CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 28.0)),
+    )
 }
 
 /// A white pill for the skip action. It is the only filled label on the row, and it is the one
@@ -2673,32 +2712,29 @@ pub fn sync_marker_button(
     width: f32,
 ) -> bool {
     let rounding = egui::CornerRadius::same(8);
+    let palette = active_palette();
     let (rect, response) = ui
         .add_enabled_ui(enabled, |ui| {
             ui.allocate_exact_size(egui::vec2(width, 38.0), Sense::click())
         })
         .inner;
     let hover = response.hovered() && enabled;
-    let fill = if hover {
-        Color32::from_white_alpha(42)
+    let fill = if !enabled {
+        palette.panel
+    } else if hover {
+        palette.hover
     } else {
-        Color32::from_white_alpha(18)
+        palette.raised
     };
     ui.painter()
         .rect_filled(rect, rounding, faded(fill, opacity));
     ui.painter().rect_stroke(
         rect,
         rounding,
-        egui::Stroke::new(1.0, faded(Color32::from_white_alpha(44), opacity)),
+        egui::Stroke::new(1.0, faded(palette.divider, opacity)),
         egui::StrokeKind::Inside,
     );
-    let color = if !enabled {
-        OSD_MUTED
-    } else if hover {
-        Color32::WHITE
-    } else {
-        OSD_TEXT
-    };
+    let color = if enabled { palette.text } else { palette.muted };
     let icon_rect =
         egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 7.0), egui::vec2(24.0, 24.0));
     player_icons::paint(ui.painter(), icon_rect, icon, faded(color, opacity));
@@ -2715,7 +2751,14 @@ pub fn sync_marker_button(
             faded(color, opacity),
         );
     }
-    focus_ring(ui, &response, rounding, opacity);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(3.0),
+            rounding,
+            egui::Stroke::new(2.0, faded(palette.focus, opacity)),
+            egui::StrokeKind::Outside,
+        );
+    }
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     response.on_hover_text(label).clicked()
 }
@@ -3005,10 +3048,77 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    #[test]
-    fn top_chrome_opens_media_info_by_click_hover_and_focus() {
+    fn run_output(
+        context: &Context,
+        input: RawInput,
+        run: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut output = context.run_ui(input, run);
+        output.textures_delta.clear();
+        output
+    }
+
+    fn run_central(context: &Context, input: RawInput, run: impl FnMut(&mut egui::Ui)) {
+        let _ = run_central_output(context, input, run);
+    }
+
+    fn run_central_output(
+        context: &Context,
+        input: RawInput,
+        mut run: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        run_output(context, input, |ui| {
+            CentralPanel::default().show(ui, |ui| run(ui));
+        })
+    }
+
+    fn accesskit_context() -> Context {
         let context = Context::default();
         context.enable_accesskit();
+        context
+    }
+
+    fn screen_input(screen_rect: egui::Rect) -> RawInput {
+        RawInput {
+            screen_rect: Some(screen_rect),
+            ..RawInput::default()
+        }
+    }
+
+    fn pointer_button_event(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn physical_key_event(
+        key: egui::Key,
+        pressed: bool,
+        repeat: bool,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        }
+    }
+
+    fn physical_key_input(key: egui::Key, modifiers: egui::Modifiers) -> RawInput {
+        RawInput {
+            events: vec![physical_key_event(key, true, false, modifiers)],
+            ..RawInput::default()
+        }
+    }
+
+    #[test]
+    fn top_chrome_opens_media_info_by_click_hover_and_focus() {
+        let context = accesskit_context();
         let view = TopChromeView {
             title: Some("Sample film"),
             subtitle: None,
@@ -3017,15 +3127,12 @@ mod tests {
             show_media_info: true,
         };
         let mut media_info_rect = None;
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let initial = draw_top_chrome_outcome(ui, view);
-                assert_eq!(initial.action, TopChromeAction::None);
-                assert!(!initial.media_info_hot);
-                media_info_rect = Some(initial.media_info_rect);
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            let initial = draw_top_chrome_outcome(ui, view);
+            assert_eq!(initial.action, TopChromeAction::None);
+            assert!(!initial.media_info_hot);
+            media_info_rect = Some(initial.media_info_rect);
         });
-        output.textures_delta.clear();
         let tree = output
             .platform_output
             .accesskit_update
@@ -3053,16 +3160,14 @@ mod tests {
         for frame in 0..3 {
             let mut open_view = view;
             open_view.media_info_open = frame > 0;
-            run_ui(
+            run_central(
                 &context,
                 RawInput {
                     events: vec![egui::Event::PointerMoved(trigger_center)],
                     ..RawInput::default()
                 },
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        outcome = draw_top_chrome_outcome(ui, open_view);
-                    });
+                    outcome = draw_top_chrome_outcome(ui, open_view);
                 },
             );
             assert!(
@@ -3074,62 +3179,38 @@ mod tests {
 
         // Back is first in the row; focusing Media info is the next keyboard stop.
         let context = Context::default();
-        run_ui(&context, key_press(egui::Key::Tab), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                assert_eq!(
-                    draw_top_chrome_outcome(ui, view).action,
-                    TopChromeAction::None
-                );
-            });
+        run_central(&context, key_press(egui::Key::Tab), |ui| {
+            assert_eq!(
+                draw_top_chrome_outcome(ui, view).action,
+                TopChromeAction::None
+            );
         });
-        run_ui(&context, key_press(egui::Key::Tab), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                outcome = draw_top_chrome_outcome(ui, view);
-            });
+        run_central(&context, key_press(egui::Key::Tab), |ui| {
+            outcome = draw_top_chrome_outcome(ui, view);
         });
         assert!(outcome.media_info_hot, "focus opens details");
 
         // Clicking Media info emits TopChromeAction::MediaInfo once.
         let context = Context::default();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                assert_eq!(
-                    draw_top_chrome_outcome(ui, view).action,
-                    TopChromeAction::None
-                );
-            });
+        run_central(&context, RawInput::default(), |ui| {
+            assert_eq!(
+                draw_top_chrome_outcome(ui, view).action,
+                TopChromeAction::None
+            );
         });
         let mut click_rect = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                click_rect = Some(draw_top_chrome_outcome(ui, view).media_info_rect);
-            });
+        run_central(&context, RawInput::default(), |ui| {
+            click_rect = Some(draw_top_chrome_outcome(ui, view).media_info_rect);
         });
         let position = click_rect.expect("Media info trigger").center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(position),
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: position,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(position),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    outcome = draw_top_chrome_outcome(ui, view);
-                });
+                outcome = draw_top_chrome_outcome(ui, view);
             },
         );
         assert_eq!(
@@ -3141,8 +3222,7 @@ mod tests {
 
     #[test]
     fn top_chrome_hides_media_info_on_skeleton_and_aligns_title_without_collision() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let skeleton_view = TopChromeView {
             title: Some("Loading film"),
             subtitle: None,
@@ -3155,12 +3235,9 @@ mod tests {
             media_info_hot: false,
             media_info_rect: egui::Rect::NOTHING,
         };
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                skeleton_outcome = draw_top_chrome_outcome(ui, skeleton_view);
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            skeleton_outcome = draw_top_chrome_outcome(ui, skeleton_view);
         });
-        output.textures_delta.clear();
         assert_eq!(skeleton_outcome.media_info_rect, egui::Rect::NOTHING);
         assert!(!skeleton_outcome.media_info_hot);
         let tree = output
@@ -3194,12 +3271,9 @@ mod tests {
             )),
             ..RawInput::default()
         };
-        let mut live_output = context.run_ui(narrow_input, |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                live_outcome = draw_top_chrome_outcome(ui, live_view);
-            });
+        let live_output = run_central_output(&context, narrow_input, |ui| {
+            live_outcome = draw_top_chrome_outcome(ui, live_view);
         });
-        live_output.textures_delta.clear();
         let live_tree = live_output
             .platform_output
             .accesskit_update
@@ -3243,33 +3317,20 @@ mod tests {
     fn pip_overlay_exposes_exit_and_play_pause_actions() {
         use super::{PipOverlayAction, draw_pip_overlay};
 
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let stage = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 270.0));
-        let mut warmup = context.run_ui(
-            RawInput {
-                screen_rect: Some(stage),
-                ..RawInput::default()
-            },
-            |ui| {
-                assert_eq!(
-                    draw_pip_overlay(ui.ctx(), stage, Some(false), 1.0),
-                    PipOverlayAction::None
-                );
-            },
-        );
-        warmup.textures_delta.clear();
-        let input = RawInput {
-            screen_rect: Some(stage),
-            ..RawInput::default()
-        };
-        let mut output = context.run_ui(input, |ui| {
+        run_ui(&context, screen_input(stage), |ui| {
             assert_eq!(
                 draw_pip_overlay(ui.ctx(), stage, Some(false), 1.0),
                 PipOverlayAction::None
             );
         });
-        output.textures_delta.clear();
+        let output = run_output(&context, screen_input(stage), |ui| {
+            assert_eq!(
+                draw_pip_overlay(ui.ctx(), stage, Some(false), 1.0),
+                PipOverlayAction::None
+            );
+        });
         let tree = output
             .platform_output
             .accesskit_update
@@ -3307,21 +3368,7 @@ mod tests {
             let mut action = PipOverlayAction::None;
             let click = RawInput {
                 screen_rect: Some(stage),
-                events: vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(pos),
                 ..RawInput::default()
             };
             run_ui(&context, click, |ui| {
@@ -3464,15 +3511,13 @@ mod tests {
     fn unknown_duration_hides_seek_bar_and_seek_buttons_are_disabled() {
         let context = Context::default();
         let mut seek_bar = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let mut state = view(&[]);
-                state.duration = None;
-                let _ = draw_inner(ui, state, |id, rect| {
-                    if id == ControlId::SeekBar {
-                        seek_bar = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            let mut state = view(&[]);
+            state.duration = None;
+            let _ = draw_inner(ui, state, |id, rect| {
+                if id == ControlId::SeekBar {
+                    seek_bar = Some(rect);
+                }
             });
         });
         assert!(seek_bar.is_none());
@@ -3535,31 +3580,22 @@ mod tests {
 
     #[test]
     fn single_row_bar_shows_numeric_speed_pill_and_right_aligned_icons() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 420.0));
 
         for (multiplier, expected_text) in [(None, "1×"), (Some(1.0), "1×"), (Some(1.25), "1.25×")]
         {
             let mut rects = Vec::new();
-            let mut output = context.run_ui(
-                RawInput {
-                    screen_rect: Some(screen),
-                    ..RawInput::default()
-                },
-                |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        let _ = draw_inner(
-                            ui,
-                            PlayerControlsView {
-                                speed_multiplier: multiplier,
-                                ..view(&[])
-                            },
-                            |id, rect| rects.push((id, rect)),
-                        );
-                    });
-                },
-            );
+            let output = run_central_output(&context, screen_input(screen), |ui| {
+                let _ = draw_inner(
+                    ui,
+                    PlayerControlsView {
+                        speed_multiplier: multiplier,
+                        ..view(&[])
+                    },
+                    |id, rect| rects.push((id, rect)),
+                );
+            });
             let painted_texts: Vec<String> = output
                 .shapes
                 .iter()
@@ -3568,7 +3604,6 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            output.textures_delta.clear();
 
             assert!(
                 painted_texts.iter().any(|text| text == expected_text),
@@ -3641,26 +3676,17 @@ mod tests {
             title: "An unusually long subtitle track name".into(),
         }];
         let mut rects = Vec::new();
-        let mut output = context.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                ..RawInput::default()
-            },
-            |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    let _ = draw_inner(
-                        ui,
-                        PlayerControlsView {
-                            chapters: &chapters,
-                            secondary_subtitles: &secondary,
-                            ..view(&[])
-                        },
-                        |id, rect| rects.push((id, rect)),
-                    );
-                });
-            },
-        );
-        output.textures_delta.clear();
+        run_central(&context, screen_input(screen), |ui| {
+            let _ = draw_inner(
+                ui,
+                PlayerControlsView {
+                    chapters: &chapters,
+                    secondary_subtitles: &secondary,
+                    ..view(&[])
+                },
+                |id, rect| rects.push((id, rect)),
+            );
+        });
         assert!(rects.iter().any(|(id, _)| *id == ControlId::SeekBar));
         // The narrow tier keeps the transport essentials, folds playback actions into More, and
         // gives the four named groups their own compact row.
@@ -3697,22 +3723,12 @@ mod tests {
 
     #[test]
     fn icon_only_playback_groups_fit_a_200px_viewport() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 420.0));
         let mut rects = Vec::new();
-        let mut output = context.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                ..RawInput::default()
-            },
-            |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    let _ = draw_inner(ui, view(&[]), |id, rect| rects.push((id, rect)));
-                });
-            },
-        );
-        output.textures_delta.clear();
+        let output = run_central_output(&context, screen_input(screen), |ui| {
+            let _ = draw_inner(ui, view(&[]), |id, rect| rects.push((id, rect)));
+        });
         let mut row_rects = Vec::new();
         for id in [
             ControlId::PlayPause,
@@ -3757,58 +3773,23 @@ mod tests {
     fn hovering_the_timeline_asks_for_the_preview_at_the_pointer() {
         let context = Context::default();
         let mut seek_bar = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::SeekBar {
-                        seek_bar = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::SeekBar {
+                    seek_bar = Some(rect);
+                }
             });
         });
         let bar = seek_bar.expect("seek bar is rendered");
         let mut asked = Vec::new();
         for _ in 0..2 {
-            run_ui(
+            run_central(
                 &context,
                 RawInput {
                     events: vec![egui::Event::PointerMoved(bar.center())],
                     ..RawInput::default()
                 },
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        let _ = super::draw_controls(
-                            ui,
-                            view(&[]),
-                            None,
-                            |_, _| {},
-                            None::<fn(&mut egui::Ui)>,
-                            |time| {
-                                asked.push(time);
-                                None
-                            },
-                            None,
-                        );
-                    });
-                },
-            );
-        }
-        let time = asked.last().copied().expect("preview asked while hovering");
-        assert!(
-            time.abs_diff(Duration::from_secs(59)) < Duration::from_secs(2),
-            "{time:?}"
-        );
-        // Without a thumbnail the bubble still shows the time; nothing is asked once the
-        // pointer leaves the bar.
-        asked.clear();
-        run_ui(
-            &context,
-            RawInput {
-                events: vec![egui::Event::PointerGone],
-                ..RawInput::default()
-            },
-            |ui| {
-                CentralPanel::default().show(ui, |ui| {
                     let _ = super::draw_controls(
                         ui,
                         view(&[]),
@@ -3821,7 +3802,36 @@ mod tests {
                         },
                         None,
                     );
-                });
+                },
+            );
+        }
+        let time = asked.last().copied().expect("preview asked while hovering");
+        assert!(
+            time.abs_diff(Duration::from_secs(59)) < Duration::from_secs(2),
+            "{time:?}"
+        );
+        // Without a thumbnail the bubble still shows the time; nothing is asked once the
+        // pointer leaves the bar.
+        asked.clear();
+        run_central(
+            &context,
+            RawInput {
+                events: vec![egui::Event::PointerGone],
+                ..RawInput::default()
+            },
+            |ui| {
+                let _ = super::draw_controls(
+                    ui,
+                    view(&[]),
+                    None,
+                    |_, _| {},
+                    None::<fn(&mut egui::Ui)>,
+                    |time| {
+                        asked.push(time);
+                        None
+                    },
+                    None,
+                );
             },
         );
         assert!(asked.is_empty());
@@ -3831,53 +3841,37 @@ mod tests {
     fn clicking_timeline_emits_seek_preview_position() {
         let context = Context::default();
         let mut seek_bar = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::SeekBar {
-                        seek_bar = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::SeekBar {
+                    seek_bar = Some(rect);
+                }
             });
         });
         let center = seek_bar.expect("seek bar is rendered").center();
         let mut actions = Vec::new();
-        run_ui(
+        run_central(
             &context,
             RawInput {
                 events: vec![
                     egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
+                    pointer_button_event(center, true),
                 ],
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw_inner(ui, view(&[]), |_, _| {});
-                });
+                actions = draw_inner(ui, view(&[]), |_, _| {});
             },
         );
         if actions.is_empty() {
-            run_ui(
+            run_central(
                 &context,
                 RawInput {
-                    events: vec![egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
+                    events: vec![pointer_button_event(center, false)],
                     ..RawInput::default()
                 },
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        actions = draw_inner(ui, view(&[]), |_, _| {});
-                    });
+                    actions = draw_inner(ui, view(&[]), |_, _| {});
                 },
             );
         }
@@ -3914,41 +3908,23 @@ mod tests {
         let context = Context::default();
         let mut stop_rect = None;
         let mut actions = Vec::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::Stop {
-                        stop_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            actions = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::Stop {
+                    stop_rect = Some(rect);
+                }
             });
         });
         assert!(actions.is_empty());
         let center = stop_rect.expect("stop button is rendered").center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw(ui, view(&[]));
-                });
+                actions = draw(ui, view(&[]));
             },
         );
         assert!(actions.contains(&PlayerControlAction::Stop));
@@ -3961,40 +3937,22 @@ mod tests {
         state.stop_enabled = false;
         let mut stop_rect = None;
         let mut actions = Vec::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner(ui, state, |id, rect| {
-                    if id == ControlId::Stop {
-                        stop_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            actions = draw_inner(ui, state, |id, rect| {
+                if id == ControlId::Stop {
+                    stop_rect = Some(rect);
+                }
             });
         });
         let center = stop_rect.expect("stop button is rendered").center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw(ui, state);
-                });
+                actions = draw(ui, state);
             },
         );
         assert!(!actions.contains(&PlayerControlAction::Stop));
@@ -4010,41 +3968,23 @@ mod tests {
                 ..view(&[])
             };
             let mut pip_rect = None;
-            run_ui(&context, RawInput::default(), |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    draw_inner(ui, pip_view(), |id, rect| {
-                        if id == ControlId::PipToggle {
-                            pip_rect = Some(rect);
-                        }
-                    });
+            run_central(&context, RawInput::default(), |ui| {
+                draw_inner(ui, pip_view(), |id, rect| {
+                    if id == ControlId::PipToggle {
+                        pip_rect = Some(rect);
+                    }
                 });
             });
             let center = pip_rect.expect("PiP button is rendered").center();
             let mut action = Vec::new();
-            run_ui(
+            run_central(
                 &context,
                 RawInput {
-                    events: vec![
-                        egui::Event::PointerMoved(center),
-                        egui::Event::PointerButton {
-                            pos: center,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                        egui::Event::PointerButton {
-                            pos: center,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
+                    events: click_events(center),
                     ..RawInput::default()
                 },
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        action = draw(ui, pip_view());
-                    });
+                    action = draw(ui, pip_view());
                 },
             );
             action
@@ -4087,43 +4027,51 @@ mod tests {
             false,
             ctrl | egui::Modifiers::ALT
         )]));
+        for command in [egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD] {
+            assert!(
+                screenshot_key_pressed(&[key(true, false, command)]),
+                "Cmd+S works on macOS"
+            );
+            assert!(
+                !screenshot_key_pressed(&[key(true, false, command | egui::Modifiers::SHIFT)]),
+                "other chords do not take a screenshot"
+            );
+        }
     }
 
     #[test]
     fn ctrl_number_shortcuts_select_the_player_actions() {
-        let key = |key, pressed, repeat, modifiers| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed,
-            repeat,
-            modifiers,
-        };
         let ctrl = egui::Modifiers::CTRL;
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num1, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::Num1, true, false, ctrl)]),
             Some(PlayerControlAction::FitWindowToVideo)
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num2, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::Num2, true, false, ctrl)]),
             Some(PlayerControlAction::ToggleDoubleSpeed)
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num1, false, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::Num1, false, false, ctrl)]),
             None,
             "release"
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num2, true, true, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::Num2, true, true, ctrl)]),
             None,
             "repeat"
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num1, true, false, egui::Modifiers::NONE)]),
+            player_shortcut_action(&[physical_key_event(
+                egui::Key::Num1,
+                true,
+                false,
+                egui::Modifiers::NONE
+            )]),
             None,
             "Ctrl is required"
         );
         assert_eq!(
-            player_shortcut_action(&[key(
+            player_shortcut_action(&[physical_key_event(
                 egui::Key::Num2,
                 true,
                 false,
@@ -4132,41 +4080,66 @@ mod tests {
             None,
             "other chords do not toggle speed"
         );
+        for command in [egui::Modifiers::COMMAND, egui::Modifiers::MAC_CMD] {
+            assert_eq!(
+                player_shortcut_action(&[physical_key_event(
+                    egui::Key::Num1,
+                    true,
+                    false,
+                    command
+                )]),
+                Some(PlayerControlAction::FitWindowToVideo),
+                "Cmd+1 works on macOS"
+            );
+            assert_eq!(
+                player_shortcut_action(&[physical_key_event(egui::Key::A, true, false, command)]),
+                Some(PlayerControlAction::CycleAspect),
+                "Cmd+A works on macOS"
+            );
+            assert_eq!(
+                player_shortcut_action(&[physical_key_event(
+                    egui::Key::Num2,
+                    true,
+                    false,
+                    command | egui::Modifiers::SHIFT
+                )]),
+                None,
+                "other chords do not toggle speed"
+            );
+        }
     }
 
     #[test]
     fn ctrl_speed_and_aspect_shortcuts_select_the_player_actions() {
-        let key = |key, pressed, repeat, modifiers| egui::Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed,
-            repeat,
-            modifiers,
-        };
         let ctrl = egui::Modifiers::CTRL;
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::ArrowUp, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::ArrowUp, true, false, ctrl)]),
             Some(PlayerControlAction::StepSpeed { up: true })
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::ArrowDown, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::ArrowDown, true, false, ctrl)]),
             Some(PlayerControlAction::StepSpeed { up: false })
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::Num0, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::Num0, true, false, ctrl)]),
             Some(PlayerControlAction::ResetSpeed)
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::A, true, false, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::A, true, false, ctrl)]),
             Some(PlayerControlAction::CycleAspect)
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::ArrowUp, true, false, egui::Modifiers::NONE)]),
+            player_shortcut_action(&[physical_key_event(
+                egui::Key::ArrowUp,
+                true,
+                false,
+                egui::Modifiers::NONE
+            )]),
             None,
             "bare arrows belong to seeking, not speed"
         );
         assert_eq!(
-            player_shortcut_action(&[key(egui::Key::A, true, true, ctrl)]),
+            player_shortcut_action(&[physical_key_event(egui::Key::A, true, true, ctrl)]),
             None,
             "repeat"
         );
@@ -4177,41 +4150,23 @@ mod tests {
         let context = Context::default();
         let mut action = Vec::new();
         let mut play_rect = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                action = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::PlayPause {
-                        play_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            action = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::PlayPause {
+                    play_rect = Some(rect);
+                }
             });
         });
         assert!(action.is_empty());
         let center = play_rect.expect("play/pause button is rendered").center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    action = draw(ui, view(&[]));
-                });
+                action = draw(ui, view(&[]));
             },
         );
         assert!(action.contains(&PlayerControlAction::TogglePause));
@@ -4222,42 +4177,24 @@ mod tests {
         let context = Context::default();
         let mut previous_rect = None;
         let mut actions = Vec::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::PreviousTrack {
-                        previous_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            actions = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::PreviousTrack {
+                    previous_rect = Some(rect);
+                }
             });
         });
         let center = previous_rect
             .expect("previous track button is rendered")
             .center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw(ui, view(&[]));
-                });
+                actions = draw(ui, view(&[]));
             },
         );
         assert!(actions.contains(&PlayerControlAction::PreviousTrack));
@@ -4266,13 +4203,11 @@ mod tests {
         let mut disabled = view(&[]);
         disabled.previous_track_enabled = false;
         let mut previous_rect = None;
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, disabled, |id, rect| {
-                    if id == ControlId::PreviousTrack {
-                        previous_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, disabled, |id, rect| {
+                if id == ControlId::PreviousTrack {
+                    previous_rect = Some(rect);
+                }
             });
         });
         assert!(
@@ -4286,40 +4221,22 @@ mod tests {
         let context = Context::default();
         let mut next_rect = None;
         let mut actions = Vec::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner(ui, view(&[]), |id, rect| {
-                    if id == ControlId::NextTrack {
-                        next_rect = Some(rect);
-                    }
-                });
+        run_central(&context, RawInput::default(), |ui| {
+            actions = draw_inner(ui, view(&[]), |id, rect| {
+                if id == ControlId::NextTrack {
+                    next_rect = Some(rect);
+                }
             });
         });
         let center = next_rect.expect("next track button is rendered").center();
-        run_ui(
+        run_central(
             &context,
             RawInput {
-                events: vec![
-                    egui::Event::PointerMoved(center),
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos: center,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
+                events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw(ui, view(&[]));
-                });
+                actions = draw(ui, view(&[]));
             },
         );
         assert!(actions.contains(&PlayerControlAction::NextTrack));
@@ -4333,22 +4250,11 @@ mod tests {
         ] {
             let context = Context::default();
             let mut actions = Vec::new();
-            run_ui(
+            run_central(
                 &context,
-                RawInput {
-                    events: vec![egui::Event::Key {
-                        key,
-                        physical_key: Some(key),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                    ..RawInput::default()
-                },
+                physical_key_input(key, egui::Modifiers::NONE),
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        actions = draw(ui, view(&[]));
-                    });
+                    actions = draw(ui, view(&[]));
                 },
             );
             assert_eq!(actions, [expected]);
@@ -4359,11 +4265,9 @@ mod tests {
     fn arrow_seek_does_not_run_while_a_text_editor_is_focused() {
         let context = Context::default();
         let mut text = String::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let response = ui.add(egui::TextEdit::singleline(&mut text));
-                response.request_focus();
-            });
+        run_central(&context, RawInput::default(), |ui| {
+            let response = ui.add(egui::TextEdit::singleline(&mut text));
+            response.request_focus();
         });
         assert!(context.egui_wants_keyboard_input());
 
@@ -4378,22 +4282,11 @@ mod tests {
         assert!(egui::Popup::is_any_open(&context));
 
         let mut actions = Vec::new();
-        run_ui(
+        run_central(
             &context,
-            RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    physical_key: Some(egui::Key::ArrowRight),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                ..RawInput::default()
-            },
+            physical_key_input(egui::Key::ArrowRight, egui::Modifiers::NONE),
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw(ui, view(&[]));
-                });
+                actions = draw(ui, view(&[]));
             },
         );
         assert!(actions.is_empty());
@@ -4405,16 +4298,7 @@ mod tests {
         let mut actions = Vec::new();
         run_ui(
             &context,
-            RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::ArrowRight,
-                    physical_key: Some(egui::Key::ArrowRight),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
-                }],
-                ..RawInput::default()
-            },
+            physical_key_input(egui::Key::ArrowRight, egui::Modifiers::CTRL),
             |ui| {
                 actions = keyboard_seek_actions(ui.ctx(), true);
             },
@@ -4443,18 +4327,8 @@ mod tests {
     fn click_events(center: egui::Pos2) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(center),
-            egui::Event::PointerButton {
-                pos: center,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos: center,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
+            pointer_button_event(center, true),
+            pointer_button_event(center, false),
         ]
     }
 
@@ -4465,49 +4339,48 @@ mod tests {
         let settings = SkipSettings::new(true, false, false, false, 0).expect("settings");
         let mut skip_rect = None;
         let mut actions = Vec::new();
-        run_ui(&context, RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner_with_skip(
-                    ui,
-                    skip_view(),
-                    Some(SkipControls {
-                        skipper: &mut skipper,
-                        settings,
-                    }),
-                    |id, rect| {
-                        if id == ControlId::SkipSegment {
-                            skip_rect = Some(rect);
-                        }
-                    },
-                    |_| {},
-                );
-            });
+        run_central(&context, RawInput::default(), |ui| {
+            actions = draw_inner_with_skip(
+                ui,
+                skip_view(),
+                Some(SkipControls {
+                    skipper: &mut skipper,
+                    settings,
+                }),
+                |id, rect| {
+                    if id == ControlId::SkipSegment {
+                        skip_rect = Some(rect);
+                    }
+                },
+                |_| {},
+            );
         });
         assert!(actions.is_empty(), "the button alone must not seek");
         let center = skip_rect.expect("skip button is rendered").center();
 
-        run_ui(
+        run_central(
             &context,
             RawInput {
                 events: click_events(center),
                 ..RawInput::default()
             },
             |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw_with_skip(
-                        ui,
-                        skip_view(),
-                        Some(SkipControls {
-                            skipper: &mut skipper,
-                            settings,
-                        }),
-                    );
-                });
+                actions = draw_with_skip(
+                    ui,
+                    skip_view(),
+                    Some(SkipControls {
+                        skipper: &mut skipper,
+                        settings,
+                    }),
+                );
             },
         );
         assert_eq!(
             actions,
-            [PlayerControlAction::SeekAbsolute(Duration::from_secs(30))]
+            [
+                PlayerControlAction::SeekAbsolute(Duration::from_secs(30)),
+                PlayerControlAction::SegmentSkipped(SegmentKind::Intro),
+            ]
         );
         assert!(
             skipper
@@ -4525,23 +4398,21 @@ mod tests {
         let mut skip_rect = None;
         let mut actions = Vec::new();
         for frame in 0..2 {
-            run_ui(&context, RawInput::default(), |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw_inner_with_skip(
-                        ui,
-                        skip_view(),
-                        Some(SkipControls {
-                            skipper: &mut skipper,
-                            settings,
-                        }),
-                        |id, rect| {
-                            if id == ControlId::SkipSegment {
-                                skip_rect = Some(rect);
-                            }
-                        },
-                        |_| {},
-                    );
-                });
+            run_central(&context, RawInput::default(), |ui| {
+                actions = draw_inner_with_skip(
+                    ui,
+                    skip_view(),
+                    Some(SkipControls {
+                        skipper: &mut skipper,
+                        settings,
+                    }),
+                    |id, rect| {
+                        if id == ControlId::SkipSegment {
+                            skip_rect = Some(rect);
+                        }
+                    },
+                    |_| {},
+                );
             });
             if frame == 0 {
                 assert_eq!(
@@ -4569,23 +4440,21 @@ mod tests {
             let mut skipper = intro_skipper();
             let mut skip_rect = None;
             let mut actions = Vec::new();
-            run_ui(&context, RawInput::default(), |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    actions = draw_inner_with_skip(
-                        ui,
-                        skip_view(),
-                        Some(SkipControls {
-                            skipper: &mut skipper,
-                            settings,
-                        }),
-                        |id, rect| {
-                            if id == ControlId::SkipSegment {
-                                skip_rect = Some(rect);
-                            }
-                        },
-                        |_| {},
-                    );
-                });
+            run_central(&context, RawInput::default(), |ui| {
+                actions = draw_inner_with_skip(
+                    ui,
+                    skip_view(),
+                    Some(SkipControls {
+                        skipper: &mut skipper,
+                        settings,
+                    }),
+                    |id, rect| {
+                        if id == ControlId::SkipSegment {
+                            skip_rect = Some(rect);
+                        }
+                    },
+                    |_| {},
+                );
             });
             assert!(actions.is_empty());
             assert!(skip_rect.is_none());
@@ -4758,23 +4627,20 @@ mod tests {
         let mut actions = Vec::new();
         let mut rects = Vec::new();
         let mut extra = Some(extra);
-        let mut output = context.run_ui(input, |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner_with_skip(
-                    ui,
-                    view,
-                    Some(SkipControls {
-                        skipper: &mut skipper,
-                        settings,
-                    }),
-                    |id, rect| rects.push((id, rect)),
-                    extra
-                        .take()
-                        .unwrap_or_else(|| panic!("extra is consumed once")),
-                );
-            });
+        let output = run_central_output(context, input, |ui| {
+            actions = draw_inner_with_skip(
+                ui,
+                view,
+                Some(SkipControls {
+                    skipper: &mut skipper,
+                    settings,
+                }),
+                |id, rect| rects.push((id, rect)),
+                extra
+                    .take()
+                    .unwrap_or_else(|| panic!("extra is consumed once")),
+            );
         });
-        output.textures_delta.clear();
         OverlayFrame {
             actions,
             rects,
@@ -4841,8 +4707,7 @@ mod tests {
 
     #[test]
     fn accessible_controls_are_named_and_disabled_buttons_report_their_state() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let state = PlayerControlsView {
             duration: None,
             paused: None,
@@ -4853,12 +4718,9 @@ mod tests {
             pip_available: false,
             ..view(&[])
         };
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, state, |_, _| {});
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, state, |_, _| {});
         });
-        output.textures_delta.clear();
         let tree = output
             .platform_output
             .accesskit_update
@@ -4904,8 +4766,7 @@ mod tests {
 
     #[test]
     fn synchronized_speed_is_disabled_and_has_an_accessible_explanation() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let state = PlayerControlsView {
             speed_enabled: false,
             ..view(&[])
@@ -4927,12 +4788,9 @@ mod tests {
             },
             state,
         );
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, state, |_, _| {});
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, state, |_, _| {});
         });
-        output.textures_delta.clear();
         let tree = output
             .platform_output
             .accesskit_update
@@ -4972,12 +4830,9 @@ mod tests {
         let pointer_context = Context::default();
         egui::Popup::open_id(&pointer_context, PlaybackPopover::Speed.id());
         let mut actions = Vec::new();
-        let mut output = pointer_context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                actions = draw_inner(ui, state, |_, _| {});
-            });
+        run_central(&pointer_context, RawInput::default(), |ui| {
+            actions = draw_inner(ui, state, |_, _| {});
         });
-        output.textures_delta.clear();
         assert!(
             !actions
                 .iter()
@@ -5022,22 +4877,20 @@ mod tests {
         // egui schedules a follow-up pass for each immediate repaint. Warm the
         // same layout (without a changing skip button), then require idle frames.
         for frame in 0..7 {
-            let mut output = context.run_ui(
+            let output = run_central_output(
+                &context,
                 RawInput {
                     time: Some(f64::from(frame) / 60.0),
                     ..RawInput::default()
                 },
                 |ui| {
-                    CentralPanel::default().show(ui, |ui| {
-                        let _ = draw_inner(ui, state, |_, _| {});
-                    });
+                    let _ = draw_inner(ui, state, |_, _| {});
                 },
             );
             let repaint_delay = output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
                 .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
-            output.textures_delta.clear();
             if frame >= 3 {
                 assert_ne!(
                     repaint_delay,
@@ -5164,15 +5017,11 @@ mod tests {
     fn assistive_technology_can_set_the_playback_position() {
         use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
 
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let state = keyboard_view(&[], &[]);
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let _ = draw_inner(ui, state, |_, _| {});
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            let _ = draw_inner(ui, state, |_, _| {});
         });
-        output.textures_delta.clear();
         let tree = output
             .platform_output
             .accesskit_update
@@ -5214,8 +5063,11 @@ mod tests {
             frame
                 .actions
                 .iter()
-                .any(|action| matches!(action, PlayerControlAction::SeekAbsolute(_))),
-            "Enter on the skip button seeks, got {:?}",
+                .any(|action| matches!(action, PlayerControlAction::SeekAbsolute(_)))
+                && frame
+                    .actions
+                    .contains(&PlayerControlAction::SegmentSkipped(SegmentKind::Intro)),
+            "Enter on the skip button seeks and reports the kind, got {:?}",
             frame.actions
         );
     }
@@ -5467,15 +5319,11 @@ mod tests {
     ) -> TrackFrame {
         let mut observed = Vec::new();
         let mut picked: (Option<&'static str>, Option<&'static str>) = (None, None);
-        let mut output = context.run_ui(input, |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                picked =
-                    track_section_inner(ui, Some(audio), Some(subtitle), None, |control, id| {
-                        observed.push((control, id));
-                    });
+        run_central(context, input, |ui| {
+            picked = track_section_inner(ui, Some(audio), Some(subtitle), None, |control, id| {
+                observed.push((control, id));
             });
         });
-        output.textures_delta.clear();
         TrackFrame {
             audio: picked.0,
             subtitle: picked.1,
@@ -5498,20 +5346,11 @@ mod tests {
         let context = Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 320.0));
         let mut contents_rect = None;
-        let mut output = context.run_ui(
-            RawInput {
-                screen_rect: Some(screen),
-                ..RawInput::default()
-            },
-            |ui| {
-                CentralPanel::default().show(ui, |ui| {
-                    let picked = track_menu_contents(ui, Some(&audio), Some(&subtitle), None);
-                    assert_eq!(picked, (None, None));
-                    contents_rect = Some(ui.min_rect());
-                });
-            },
-        );
-        output.textures_delta.clear();
+        run_central(&context, screen_input(screen), |ui| {
+            let picked = track_menu_contents(ui, Some(&audio), Some(&subtitle), None);
+            assert_eq!(picked, (None, None));
+            contents_rect = Some(ui.min_rect());
+        });
         let contents_rect = contents_rect.expect("track menus were rendered");
         assert!(
             contents_rect.min.x >= screen.min.x,
@@ -5525,17 +5364,13 @@ mod tests {
 
     #[test]
     fn audio_and_subtitle_track_combos_have_accessible_names() {
-        let context = Context::default();
-        context.enable_accesskit();
+        let context = accesskit_context();
         let audio = audio_choices();
         let subtitle = subtitle_choices();
-        let mut output = context.run_ui(RawInput::default(), |ui| {
-            CentralPanel::default().show(ui, |ui| {
-                let picked = track_menu_contents(ui, Some(&audio), Some(&subtitle), None);
-                assert_eq!(picked, (None, None));
-            });
+        let output = run_central_output(&context, RawInput::default(), |ui| {
+            let picked = track_menu_contents(ui, Some(&audio), Some(&subtitle), None);
+            assert_eq!(picked, (None, None));
         });
-        output.textures_delta.clear();
         let tree = output
             .platform_output
             .accesskit_update

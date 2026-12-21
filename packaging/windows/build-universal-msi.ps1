@@ -131,6 +131,11 @@ function Get-KattriPayload {
         throw ("{0} has PE machine 0x{1:X4}; expected 0x{2:X4} for platform {3}." -f $libmpvPath, $libmpvMachine, $PeMachineByPlatform[$Platform], $Platform)
     }
 
+    $unexpectedDirectories = @(Get-ChildItem -LiteralPath $payloadRoot -Directory -Recurse)
+    if ($unexpectedDirectories.Count -gt 0) {
+        throw "The $Platform payload directory must be flat; found subdirectory $($unexpectedDirectories[0].FullName)."
+    }
+
     $extraFiles = @(Get-ChildItem -LiteralPath $payloadRoot -File |
         Where-Object { $_.Name -ne $expectedExecutableName -and $_.Name -ne $expectedLibmpvName } |
         Sort-Object -Property Name)

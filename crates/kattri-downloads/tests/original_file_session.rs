@@ -273,6 +273,7 @@ async fn token_stays_out_of_debug_output_the_url_and_the_persisted_records() {
         temp_name: transfer.temp_name(),
         final_name: None,
         verification: None,
+        content_digest: None,
         failed: false,
         added_at: 1,
     });

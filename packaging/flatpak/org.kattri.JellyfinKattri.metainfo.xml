@@ -39,9 +39,9 @@
     <keyword>streaming</keyword>
   </keywords>
 
-  <url type="homepage">https://github.com/Archerkattri/jellyfin-kattri</url>
-  <url type="bugtracker">https://github.com/Archerkattri/jellyfin-kattri/issues</url>
-  <url type="vcs-browser">https://github.com/Archerkattri/jellyfin-kattri</url>
+  <url type="homepage">https://github.com/Archerkattri/jetfin</url>
+  <url type="bugtracker">https://github.com/Archerkattri/jetfin/issues</url>
+  <url type="vcs-browser">https://github.com/Archerkattri/jetfin</url>
 
   <screenshots>
     <screenshot type="default">
@@ -67,6 +67,11 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.12" date="2026-12-16">
+      <description>
+        <p>Security and stability hardening across playback, SyncPlay, downloads, profiles, updates, TLS/SSRF handling, Roku source/packaging and release documentation.</p>
+      </description>
+    </release>
     <release version="1.0.11" date="2026-12-13">
       <description>
         <p>Rename macOS app bundle and DMG volume to Jetfin.app and support silent in-place .app updates from DMG.</p>

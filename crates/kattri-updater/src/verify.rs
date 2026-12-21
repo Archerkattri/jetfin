@@ -68,16 +68,26 @@ impl VerifiedManifest {
     }
 }
 
-/// Verify a signed manifest envelope and check it against the install state.
+/// A payload that passed the envelope, key and signature checks.
 ///
-/// `state` is read only. Nothing is recorded here: call [`InstallState::record`] after the
-/// manifest is accepted.
-pub fn open_envelope(
+/// It is not yet a manifest: the caller must parse it with a validated schema
+/// before using any field.
+pub(crate) struct SignedPayload {
+    pub(crate) payload: Vec<u8>,
+    pub(crate) kid: String,
+    pub(crate) payload_sha256: [u8; 32],
+}
+
+/// Check the signed envelope and return its payload bytes and signing key id.
+///
+/// This is the shared trust step for app updates and managed media engine
+/// updates. It checks the size cap, the envelope shape, the key state (unknown,
+/// retired and revoked keys are refused) and the Ed25519 signature over the
+/// exact payload bytes.
+pub(crate) fn open_signed_payload(
     keyring: &Keyring,
     envelope_text: &str,
-    expected_channel: Channel,
-    state: &InstallState,
-) -> Result<VerifiedManifest, UpdateError> {
+) -> Result<SignedPayload, UpdateError> {
     if envelope_text.len() > MAX_ENVELOPE_BYTES {
         return Err(UpdateError::TooLarge {
             what: "update envelope",
@@ -110,8 +120,28 @@ pub fn open_envelope(
     key.verify_strict(&payload, &signature)
         .map_err(|_| UpdateError::VerificationFailed("signature not accepted".to_owned()))?;
 
+    let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
+    Ok(SignedPayload {
+        payload,
+        kid: envelope.kid,
+        payload_sha256,
+    })
+}
+
+/// Verify a signed manifest envelope and check it against the install state.
+///
+/// `state` is read only. Nothing is recorded here: call [`InstallState::record`] after the
+/// manifest is accepted.
+pub fn open_envelope(
+    keyring: &Keyring,
+    envelope_text: &str,
+    expected_channel: Channel,
+    state: &InstallState,
+) -> Result<VerifiedManifest, UpdateError> {
+    let signed = open_signed_payload(keyring, envelope_text)?;
+
     // Only now is the payload trusted enough to parse.
-    let text = std::str::from_utf8(&payload)
+    let text = std::str::from_utf8(&signed.payload)
         .map_err(|_| UpdateError::Json("manifest is not UTF-8".to_owned()))?;
     let manifest = UpdateManifest::from_json(text)?;
 
@@ -122,11 +152,10 @@ pub fn open_envelope(
         });
     }
 
-    let payload_sha256: [u8; 32] = Sha256::digest(&payload).into();
     let verified = VerifiedManifest {
         manifest,
-        kid: envelope.kid,
-        payload_sha256,
+        kid: signed.kid,
+        payload_sha256: signed.payload_sha256,
     };
     check_verified_state(state, &verified)?;
     Ok(verified)

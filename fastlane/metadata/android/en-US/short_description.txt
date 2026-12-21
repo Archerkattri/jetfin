@@ -1,0 +1,1 @@
+Native Jellyfin client for Android TV, built for D-pad remotes

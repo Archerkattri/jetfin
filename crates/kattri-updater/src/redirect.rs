@@ -176,10 +176,9 @@ mod tests {
 
     #[test]
     fn validate_final_response_allows_github_cdn_only_when_allowlisted() {
-        let initial = Url::parse(
-            "https://github.com/Archerkattri/jellyfin-kattri/releases/download/v1.0.7/app.msi",
-        )
-        .expect("initial");
+        let initial =
+            Url::parse("https://github.com/Archerkattri/jetfin/releases/download/v1.0.7/app.msi")
+                .expect("initial");
         let origin = Url::parse("https://github.com/").expect("origin");
         let cdn = Url::parse(
             "https://release-assets.githubusercontent.com/github-production-release-asset/123",

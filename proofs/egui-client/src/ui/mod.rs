@@ -5,14 +5,18 @@ pub mod anim;
 mod artwork;
 pub(crate) mod avatars;
 pub(crate) mod detail;
+pub(crate) mod devices;
+pub(crate) mod direction;
 pub mod downloads;
+mod engine;
 pub mod hero;
 pub mod home;
 pub(crate) mod item_menu;
 pub mod live_tv;
 mod local_playlist;
+mod localization;
 mod lyrics;
-mod media_source;
+pub(crate) mod media_source;
 pub(crate) mod metadata_editor;
 pub mod music;
 pub(crate) mod open_url;
@@ -25,6 +29,7 @@ pub mod playlists;
 // are wired in a later change. Only the unit tests use it until then.
 #[allow(dead_code)]
 pub mod profile_picker;
+pub(crate) mod profiles_servers;
 pub mod row;
 pub(crate) mod screensaver;
 pub(crate) mod search;
@@ -36,6 +41,7 @@ mod settings;
 mod settings_input;
 mod settings_media;
 mod settings_parental;
+pub(crate) mod skip_overrides;
 pub(crate) mod status;
 pub(crate) mod subtitle_search;
 pub(crate) mod syncplay;
@@ -54,10 +60,16 @@ use crate::worker::HomeRowKind;
 use egui::{self, Align, Align2, Color32, CornerRadius, FontId, RichText, Stroke};
 use jellyfin_api::{ItemFilter, ItemSortOrder};
 use kattri_client_core::focus::{FocusGraph, FocusId, FocusNode, NavAction};
+use kattri_client_core::server_compat::{CompatibilityVerdict, ServerCompatibility};
 use kattri_i18n::ids;
-use std::collections::BTreeMap;
-use std::sync::OnceLock;
 use std::time::Duration;
+
+pub(crate) use localization::{text as ui_text, text_args as ui_text_args};
+
+/// Applies the saved interface language before the first frame is drawn.
+pub(crate) fn install_locale(tag: &str) {
+    localization::install(tag);
+}
 
 /// Gives a control the accessible name the catalog holds for `id`. The visible label does not
 /// change; only assistive technology reads the name.
@@ -77,59 +89,72 @@ fn state_access_id(action: StateAction) -> Option<&'static str> {
     }
 }
 
-/// The accessible name for a control, read from the en-US catalog. The catalog is parsed once.
-/// A missing message falls back to the English literal, so a raw id never reaches a screen reader.
+/// The accessible name for a control, read from the active catalog. A missing message falls
+/// back to the English literal, so a raw id never reaches a screen reader.
 fn accessible_name(id: &str, fallback: &'static str) -> String {
-    static CATALOG: OnceLock<Option<kattri_i18n::Catalog>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| kattri_i18n::english().ok())
-        .as_ref()
-        .and_then(|catalog| catalog.get(id))
-        .unwrap_or(fallback)
-        .to_owned()
+    let text = ui_text(id);
+    if text == kattri_i18n::MISSING_TEXT {
+        fallback.to_owned()
+    } else {
+        text.to_owned()
+    }
 }
 
-/// The en-US catalog, rendered once. The templates are kept for messages with placeholders.
-struct UiCatalog {
-    plain: BTreeMap<String, String>,
-    templates: BTreeMap<String, String>,
+/// Short label for a server compatibility verdict, used by the admin dashboard.
+pub(crate) fn server_compat_label(verdict: CompatibilityVerdict) -> &'static str {
+    match verdict {
+        CompatibilityVerdict::Tested => ui_text(ids::SERVER_COMPAT_TESTED),
+        CompatibilityVerdict::OlderThanTested => ui_text(ids::SERVER_COMPAT_OLDER),
+        CompatibilityVerdict::NewerThanTested => ui_text(ids::SERVER_COMPAT_NEWER),
+        CompatibilityVerdict::BelowMinimum => ui_text(ids::SERVER_COMPAT_BELOW_MINIMUM),
+        CompatibilityVerdict::Unknown => ui_text(ids::SERVER_COMPAT_UNKNOWN),
+    }
 }
 
-fn ui_catalog() -> Option<&'static UiCatalog> {
-    static CATALOG: OnceLock<Option<UiCatalog>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            let catalog = kattri_i18n::english().ok()?;
-            let mut plain = BTreeMap::new();
-            let mut templates = BTreeMap::new();
-            for id in catalog.ids() {
-                let template = catalog.get(id)?;
-                let rendered = kattri_i18n::render(template, &[]).ok()?;
-                plain.insert(id.to_owned(), rendered.text);
-                templates.insert(id.to_owned(), template.to_owned());
-            }
-            Some(UiCatalog { plain, templates })
-        })
-        .as_ref()
-}
-
-/// Catalog text for a message without placeholders. A missing id shows the catalog's missing
-/// marker, never the raw id.
-pub(crate) fn ui_text(id: &str) -> &'static str {
-    ui_catalog()
-        .and_then(|catalog| catalog.plain.get(id))
-        .map_or(kattri_i18n::MISSING_TEXT, String::as_str)
-}
-
-/// Catalog text with `{name}` placeholders filled from `args`. Values are inserted literally.
-pub(crate) fn ui_text_args(id: &str, args: &[(&str, &str)]) -> String {
-    let Some(template) = ui_catalog().and_then(|catalog| catalog.templates.get(id)) else {
-        return kattri_i18n::MISSING_TEXT.to_owned();
-    };
-    kattri_i18n::render(template, args).map_or_else(
-        |_| kattri_i18n::MISSING_TEXT.to_owned(),
-        |rendered| rendered.text,
-    )
+/// One-line compatibility notice for a server version. `None` inside the
+/// tested range or once the viewer continued past this exact version; the
+/// shipped policy never refuses a connection.
+pub(crate) fn server_version_notice(version: Option<&str>, acknowledged: bool) -> Option<String> {
+    let policy = ServerCompatibility::shipped();
+    let assessment = policy.classify(version);
+    // An old acknowledgment never hides a hard refusal.
+    if acknowledged && assessment.verdict().can_continue_anyway() {
+        return None;
+    }
+    let reported = assessment.parsed().map_or_else(
+        || ui_text(ids::SHELL_SERVER_VERSION_UNKNOWN).to_owned(),
+        ToString::to_string,
+    );
+    match assessment.verdict() {
+        CompatibilityVerdict::Tested => None,
+        CompatibilityVerdict::OlderThanTested => {
+            let oldest = policy.oldest_tested().to_string();
+            Some(ui_text_args(
+                ids::CONNECT_WARNING_SERVER_VERSION_OLDER,
+                &[("version", &reported), ("tested", &oldest)],
+            ))
+        }
+        CompatibilityVerdict::NewerThanTested => {
+            let newest = policy.max_tested().to_string();
+            Some(ui_text_args(
+                ids::CONNECT_WARNING_SERVER_VERSION_NEWER,
+                &[("version", &reported), ("tested", &newest)],
+            ))
+        }
+        CompatibilityVerdict::BelowMinimum => {
+            let minimum = policy
+                .minimum()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            Some(ui_text_args(
+                ids::CONNECT_WARNING_SERVER_VERSION_BELOW_MINIMUM,
+                &[("version", &reported), ("minimum", &minimum)],
+            ))
+        }
+        CompatibilityVerdict::Unknown => {
+            Some(ui_text(ids::CONNECT_WARNING_SERVER_VERSION_UNKNOWN).to_owned())
+        }
+    }
 }
 
 thread_local! {
@@ -239,6 +264,13 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         app.player_nav_actions.append(&mut gamepad_actions);
     }
 
+    if app.saved_servers.has_pending_writes() {
+        app.saved_servers.poll_ack_writes();
+        if app.saved_servers.has_pending_writes() {
+            root.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
     app.request_custom_backdrop();
     let connected = matches!(app.connection, ConnectionStatus::Connected);
     let show_ambient = !connected
@@ -273,6 +305,30 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         .show(root, |ui| topbar(ui, app, colors))
         .inner;
 
+    // A version warning learned after connecting (an automatic saved sign-in,
+    // or a server upgraded since the preview) is shown until dismissed.
+    if let Some(advisory) = app.compat_advisory.clone() {
+        egui::Panel::top("server_compat_banner")
+            .exact_size(42.0)
+            .frame(egui::Frame::new().fill(colors.panel))
+            .show(root, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(
+                        RichText::new(advisory.message.as_str())
+                            .size(12.5)
+                            .color(colors.warning),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(24.0);
+                        if ui.button("Dismiss").clicked() {
+                            app.compat_advisory = None;
+                        }
+                    });
+                });
+            });
+    }
+
     let showing_catalog_error_banner = app.browse.catalog_error.is_some()
         && (matches!(app.connection, ConnectionStatus::Connected)
             || (matches!(app.connection, ConnectionStatus::LibraryError(_))
@@ -285,6 +341,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                 | Page::LiveTv
                 | Page::Dashboard
                 | Page::SyncPlay
+                | Page::Devices
                 | Page::Photos
         );
     if app.network_notice.is_some() && !showing_catalog_error_banner {
@@ -312,6 +369,9 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                         crate::worker::update::ReleaseInstallStatus::Launched { version } => {
                             format!("Installer launched for Jetfin {version}.")
                         }
+                        crate::worker::update::ReleaseInstallStatus::Opened { version } => {
+                            format!("Opened the downloaded file for Jetfin {version}.")
+                        }
                         crate::worker::update::ReleaseInstallStatus::Failed { reason, .. } => {
                             reason.clone()
                         }
@@ -320,16 +380,6 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                         }
                     };
                     ui.label(RichText::new(status_text).color(colors.text));
-                    let installing = matches!(
-                        app.update.release_install,
-                        crate::worker::update::ReleaseInstallStatus::Installing { .. }
-                    );
-                    if ui
-                        .add_enabled(!installing, egui::Button::new("Install now"))
-                        .clicked()
-                    {
-                        app.install_release();
-                    }
                     if ui.button("Dismiss").clicked() {
                         app.update.banner_dismissed = true;
                     }
@@ -368,15 +418,23 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(22.0);
-                    ui.horizontal(|ui| {
+                    ui.with_layout(direction::horizontal(Align::Center), |ui| {
                         ui.add_space(24.0);
-                        ui.vertical(|ui| {
-                            // A right gutter that matches the left one.
+                        ui.with_layout(direction::vertical(), |ui| {
+                            // A gutter on the far side that matches the near one.
                             ui.set_max_width((ui.available_width() - 24.0).max(240.0));
                             if app.navigation.view == AppView::Library
                                 && app.navigation.page == Page::Settings
                             {
                                 settings::show(ui, app, colors, &mut gamepad_actions);
+                                return;
+                            }
+                            // Downloads are local, so the page is reachable and usable without
+                            // a server connection. Everything on it reads the profile folder.
+                            if app.navigation.view == AppView::Library
+                                && app.navigation.page == Page::Downloads
+                            {
+                                downloads_page(ui, app, colors);
                                 return;
                             }
                             match &app.connection {
@@ -653,16 +711,17 @@ fn topbar_tab(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
     let painter = ui.painter_at(rect);
+    let radius = theme::corner_radius(theme::RADIUS_CONTROL);
     if active {
-        painter.rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(30));
+        painter.rect_filled(rect, radius, colors.active);
     } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(14));
+        painter.rect_filled(rect, radius, colors.hover);
     }
     if response.has_focus() {
         painter.rect_stroke(
             rect.shrink(1.0),
-            CornerRadius::same(10),
-            Stroke::new(2.0, colors.focus),
+            radius,
+            Stroke::new(theme::FOCUS_RING_WIDTH, colors.focus),
             egui::StrokeKind::Inside,
         );
     }
@@ -722,7 +781,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
     let mut clear_search = false;
     let mut search_changed = false;
     let connected = has_server(&app.connection);
-    ui.horizontal_centered(|ui| {
+    ui.with_layout(direction::horizontal(Align::Center), |ui| {
         ui.add_space(20.0);
         app.ensure_brand_logo(ui.ctx());
         let brand_label = match app.settings.settings().general.brand_display {
@@ -785,12 +844,24 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             .size()
             .x
             + 24.0;
-        if connected {
+        // Offline, Downloads is the one destination that still works: it reads only this
+        // profile's folder. Other tabs need a server and stay hidden.
+        let tab_pages: Vec<Page> = if connected {
+            navigation_pages(app)
+        } else {
+            vec![Page::Downloads]
+        };
+        {
             let mut tabs: Vec<(String, TopbarTarget)> = Vec::new();
-            for page in navigation_pages(app) {
+            for page in tab_pages {
                 tabs.push((page.label().to_owned(), TopbarTarget::Page(page)));
             }
-            let reserved = 20.0 + profile_width + 12.0 + search_width + 12.0 + clear_width + 16.0;
+            let reserved = if connected {
+                20.0 + profile_width + 12.0 + search_width + 12.0 + clear_width + 16.0
+            } else {
+                // No search field or profile pill is drawn while disconnected.
+                36.0
+            };
             let nav_width = (ui.available_width() - reserved).max(0.0);
             let measure = |label: &str, font: &FontId| {
                 ui.painter()
@@ -829,7 +900,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             let mut clicked = None;
             ui.allocate_ui_with_layout(
                 egui::vec2(nav_width, 44.0),
-                egui::Layout::left_to_right(Align::Center),
+                direction::horizontal(Align::Center),
                 |ui| {
                     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                     ui.spacing_mut().item_spacing.x = TAB_GAP;
@@ -870,7 +941,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 Some(TopbarTarget::More) | None => {}
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(direction::trailing(Align::Center), |ui| {
             ui.add_space(20.0);
             if connected {
                 let server_name = app.server.as_ref().map(|server| server.name.clone());
@@ -902,7 +973,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     egui::WidgetInfo::labeled(egui::Role::Button, true, ui_text(ids::ACCOUNT_TITLE))
                 });
                 let pill_fill = if pill_resp.hovered() {
-                    colors.raised.gamma_multiply(1.2)
+                    colors.hover
                 } else {
                     colors.raised
                 };
@@ -915,7 +986,10 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     egui::StrokeKind::Inside,
                 );
                 let avatar_rect = egui::Rect::from_min_size(
-                    egui::pos2(pill_rect.left() + 6.0, pill_rect.center().y - 12.0),
+                    egui::pos2(
+                        direction::start_box_left(pill_rect, 6.0, 24.0),
+                        pill_rect.center().y - 12.0,
+                    ),
                     egui::vec2(24.0, 24.0),
                 );
                 avatars::paint_avatar(
@@ -926,16 +1000,20 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     custom_tex.as_ref(),
                     12.0,
                 );
-                ui.painter().galley(
+                let label_pos = if direction::is_rtl() {
+                    egui::pos2(
+                        avatar_rect.left() - 8.0 - label_galley.size().x,
+                        pill_rect.center().y - label_galley.size().y * 0.5,
+                    )
+                } else {
                     egui::pos2(
                         avatar_rect.right() + 8.0,
                         pill_rect.center().y - label_galley.size().y * 0.5,
-                    ),
-                    label_galley,
-                    colors.text,
-                );
+                    )
+                };
+                ui.painter().galley(label_pos, label_galley, colors.text);
                 ui.painter().text(
-                    egui::pos2(pill_rect.right() - 12.0, pill_rect.center().y),
+                    egui::pos2(direction::end_x(pill_rect, 12.0), pill_rect.center().y),
                     egui::Align2::CENTER_CENTER,
                     "▾",
                     FontId::proportional(11.0),
@@ -951,6 +1029,11 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                             ui.label(RichText::new(name).size(12.0).color(colors.muted));
                         });
                         item_menu::menu_separator(ui);
+                    }
+                    if item_menu::menu_row(ui, "Profiles & Servers").clicked() {
+                        profiles_servers::request_open(ui.ctx());
+                        app.navigate_to(Page::Settings);
+                        ui.close();
                     }
                     if item_menu::menu_row(ui, "Profile Avatar & Photo").clicked() {
                         app.avatar_custom_path_input = match &current_avatar {
@@ -1022,13 +1105,20 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             }
             if connected {
                 let search_width = search_width.min((ui.available_width() - 12.0).max(80.0));
+                let (leading, trailing) = (36_i8, if searching { 34_i8 } else { 14 });
+                let (margin_left, margin_right) = if direction::is_rtl() {
+                    (trailing, leading)
+                } else {
+                    (leading, trailing)
+                };
                 let search = ui.add_sized(
                     [search_width, 36.0],
                     egui::TextEdit::singleline(&mut app.search.query)
                         .hint_text(ui_text(ids::BROWSE_SEARCH_HINT))
+                        .align(direction::text_edit_anchor())
                         .margin(egui::Margin {
-                            left: 36,
-                            right: if searching { 34 } else { 14 },
+                            left: margin_left,
+                            right: margin_right,
                             top: 9,
                             bottom: 9,
                         }),
@@ -1046,7 +1136,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     search.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if searching {
                     let clear_rect = egui::Rect::from_center_size(
-                        egui::pos2(search.rect.right() - 16.0, search.rect.center().y),
+                        egui::pos2(direction::end_x(search.rect, 16.0), search.rect.center().y),
                         egui::vec2(22.0, 22.0),
                     );
                     let clear_resp = with_access_name(
@@ -1273,7 +1363,7 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
                                             edit = Some((item.id.clone(), item.name.clone()));
                                         }
                                         ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            direction::trailing(egui::Align::Center),
                                             |ui| {
                                                 if let Some(kind) = &item.item_type {
                                                     ui.weak(kind);
@@ -1516,13 +1606,17 @@ fn active_topbar_index(app: &KattriApp, tabs: &TopbarTabs) -> usize {
         .unwrap_or(0)
 }
 
-/// A magnifier drawn inside the left padding of the search field.
+/// A magnifier drawn inside the start padding of the search field.
 fn search_icon(painter: &egui::Painter, field: egui::Rect, color: Color32) {
-    let center = egui::pos2(field.left() + 18.0, field.center().y - 1.0);
+    let center = egui::pos2(direction::start_x(field, 18.0), field.center().y - 1.0);
     let stroke = Stroke::new(1.6, color);
     painter.circle_stroke(center, 5.5, stroke);
+    let dx = if direction::is_rtl() { -1.0 } else { 1.0 };
     painter.line_segment(
-        [center + egui::vec2(4.0, 4.0), center + egui::vec2(8.0, 8.0)],
+        [
+            center + egui::vec2(4.0 * dx, 4.0),
+            center + egui::vec2(8.0 * dx, 8.0),
+        ],
         stroke,
     );
 }
@@ -1639,6 +1733,14 @@ fn navigation_icon(painter: &egui::Painter, center: egui::Pos2, page: Page, colo
             line([3.0, 1.0], [8.0, 3.0]);
             line([8.0, 3.0], [10.0, 8.0]);
         }
+        Page::Devices => {
+            // A TV beside a phone: the two endpoints a remote command joins.
+            outline([-9.0, -8.0], [1.0, 2.0]);
+            line([-9.0, 5.0], [1.0, 5.0]);
+            line([-4.0, 2.0], [-4.0, 5.0]);
+            outline([3.0, -2.0], [9.0, 8.0]);
+            line([5.0, 5.0], [7.0, 5.0]);
+        }
         Page::Settings => {
             painter.circle_stroke(center, 5.5, stroke);
             painter.circle_stroke(center, 2.0, stroke);
@@ -1722,15 +1824,15 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                         if current == avatar {
                             ui.painter().rect_stroke(
                                 rect.expand(2.0),
-                                CornerRadius::same(14),
-                                Stroke::new(2.5, colors.accent),
+                                theme::corner_radius(theme::RADIUS_CARD),
+                                Stroke::new(theme::FOCUS_RING_WIDTH, colors.accent),
                                 egui::StrokeKind::Outside,
                             );
                         } else if resp.hovered() {
                             ui.painter().rect_stroke(
                                 rect.expand(2.0),
-                                CornerRadius::same(14),
-                                Stroke::new(1.5, Color32::WHITE),
+                                theme::corner_radius(theme::RADIUS_CARD),
+                                Stroke::new(1.5, colors.muted),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -1763,11 +1865,7 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                     ui.label(RichText::new("Downloading character icons…").color(colors.muted));
                 });
             } else if let Some(err) = &app.avatar_pack_error {
-                ui.label(
-                    RichText::new(err)
-                        .size(12.0)
-                        .color(Color32::from_rgb(248, 113, 113)),
-                );
+                ui.label(RichText::new(err).size(12.0).color(colors.danger));
             } else {
                 let pack_id = app.avatar_pack_selected.clone();
                 if !app.avatar_pack_paths.contains_key(&pack_id) {
@@ -1817,15 +1915,15 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                                         if current == avatar {
                                             ui.painter().rect_stroke(
                                                 rect.expand(2.0),
-                                                CornerRadius::same(14),
-                                                Stroke::new(2.5, colors.accent),
+                                                theme::corner_radius(theme::RADIUS_CARD),
+                                                Stroke::new(theme::FOCUS_RING_WIDTH, colors.accent),
                                                 egui::StrokeKind::Outside,
                                             );
                                         } else if resp.hovered() {
                                             ui.painter().rect_stroke(
                                                 rect.expand(2.0),
-                                                CornerRadius::same(14),
-                                                Stroke::new(1.5, Color32::WHITE),
+                                                theme::corner_radius(theme::RADIUS_CARD),
+                                                Stroke::new(1.5, colors.muted),
                                                 egui::StrokeKind::Outside,
                                             );
                                         }
@@ -1885,6 +1983,7 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
 }
 
 fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, error: Option<&str>) {
+    app.poll_saved_server_acks();
     let compact = ui.ctx().content_rect().height() <= 660.0;
     ui.add_space(if compact { 6.0 } else { 28.0 });
     let server_preview = app.visible_server_preview().cloned();
@@ -1911,7 +2010,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
     egui::Frame::new()
         .fill(colors.panel)
         .stroke(Stroke::new(1.0, colors.divider))
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(theme::corner_radius(theme::RADIUS_PANEL))
         .inner_margin(egui::Margin::same(if compact { 16 } else { 24 }))
         .show(ui, |ui| {
             ui.set_min_width(480.0_f32.min(ui.available_width()));
@@ -1930,12 +2029,39 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             .strong()
                             .color(colors.muted),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    ui.with_layout(direction::trailing(Align::Center), |ui| {
                         if ui.button("Switch server").clicked() {
                             app.clear_server_selection();
                         }
                     });
                 });
+                let compatibility = ServerCompatibility::shipped()
+                    .classify(server.version.as_deref())
+                    .verdict();
+                let profile = app.settings.running_name().unwrap_or("default").to_owned();
+                let acknowledged = app.saved_servers.acknowledged(
+                    &app.server_url,
+                    &profile,
+                    server.version.as_deref(),
+                );
+                if let Some(notice) = server_version_notice(server.version.as_deref(), acknowledged)
+                {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(notice).size(12.5).color(colors.warning));
+                    if !acknowledged && compatibility.can_continue_anyway() {
+                        ui.add_space(4.0);
+                        if ui
+                            .button(ui_text(ids::CONNECT_BUTTON_CONTINUE_ANYWAY))
+                            .clicked()
+                        {
+                            app.acknowledge_server_version(server.version.as_deref());
+                        }
+                    }
+                    if let Some(message) = app.saved_servers.ack_notice() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(message).size(12.0).color(colors.warning));
+                    }
+                }
                 ui.add_space(16.0);
 
                 let saved_profiles: Vec<_> = app
@@ -1973,15 +2099,18 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             ui.allocate_exact_size(egui::vec2(92.0, 120.0), egui::Sense::click());
                         let tile_rect =
                             egui::Rect::from_min_size(add_rect.left_top(), egui::vec2(92.0, 92.0));
-                        ui.painter()
-                            .rect_filled(tile_rect, CornerRadius::same(14), colors.raised);
+                        ui.painter().rect_filled(
+                            tile_rect,
+                            theme::corner_radius(theme::RADIUS_CARD),
+                            colors.raised,
+                        );
                         ui.painter().rect_stroke(
                             tile_rect,
-                            CornerRadius::same(14),
+                            theme::corner_radius(theme::RADIUS_CARD),
                             Stroke::new(
                                 if add_resp.hovered() { 2.0 } else { 1.0 },
                                 if add_resp.hovered() {
-                                    Color32::WHITE
+                                    colors.accent
                                 } else {
                                     colors.divider
                                 },
@@ -2014,7 +2143,14 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     }
                 } else {
                     if !saved_profiles.is_empty() {
-                        if ui.button("← Back to profiles").clicked() {
+                        if ui
+                            .button(format!(
+                                "{}  {}",
+                                direction::back_glyph(),
+                                ui_text(ids::SHELL_BUTTON_BACK_TO_PROFILES)
+                            ))
+                            .clicked()
+                        {
                             app.sign_in_show_form = false;
                         }
                         ui.add_space(10.0);
@@ -2027,6 +2163,8 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     let username_response = ui.add_sized(
                         [ui.available_width(), field_height],
                         egui::TextEdit::singleline(&mut app.username)
+                            // The TV keyboard adds a dock and changes automatic widget IDs.
+                            .id(egui::Id::unique("sign-in-username"))
                             .hint_text(ui_text(ids::CONNECT_HINT_USERNAME))
                             .desired_width(f32::INFINITY),
                     );
@@ -2059,6 +2197,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     let password_response = ui.add_sized(
                         [ui.available_width(), field_height],
                         egui::TextEdit::singleline(&mut *app.password_input)
+                            .id(egui::Id::unique("sign-in-password"))
                             .password(true)
                             .hint_text(ui_text(ids::CONNECT_HINT_PASSWORD))
                             .desired_width(f32::INFINITY),
@@ -2178,7 +2317,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                                 RichText::new(format!("{name}   ·   {url}")).color(colors.text),
                             )
                             .fill(colors.raised)
-                            .corner_radius(CornerRadius::same(10)),
+                            .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL)),
                         );
                         if resp.clicked() {
                             app.select_saved_server(&url, allow_http);
@@ -2188,6 +2327,10 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     ui.add_space(16.0);
                 }
                 if let Some(notice) = app.saved_servers.notice() {
+                    ui.label(RichText::new(notice).color(colors.warning));
+                    ui.add_space(8.0);
+                }
+                if let Some(notice) = app.saved_profiles.notice() {
                     ui.label(RichText::new(notice).color(colors.warning));
                     ui.add_space(8.0);
                 }
@@ -2201,6 +2344,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                         ui.add_sized(
                             [ui.available_width(), field_height],
                             egui::TextEdit::singleline(&mut app.server_url)
+                                .id(egui::Id::unique("sign-in-server-address"))
                                 .hint_text(ui_text(ids::CONNECT_HINT_SERVER_ADDRESS))
                                 .desired_width(f32::INFINITY),
                         )
@@ -2426,7 +2570,7 @@ fn live_tv_page(
                         ],
                     )
                 });
-        let direction = match action {
+        let direction = match action.map(direction::logical) {
             Some(NavAction::Up) if current.row == 0 => {
                 if let Some(tab) = topbar {
                     tab.request_focus();
@@ -2606,6 +2750,13 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     if app.downloads.has_running() || app.batch_downloads.is_active() {
         ui.ctx().request_repaint_after(DOWNLOADS_PAGE_REFRESH);
     }
+    let session = match (
+        app.server.as_ref().and_then(|server| server.id.as_deref()),
+        app.current_user_id.as_deref(),
+    ) {
+        (Some(server_id), Some(user_id)) => Some(downloads::SessionOwner { server_id, user_id }),
+        _ => None,
+    };
     let intents = {
         let rows = app
             .downloads
@@ -2614,6 +2765,8 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
             .map(|row| downloads::DownloadRow {
                 id: &row.item_id,
                 title: app.downloads.title(&row.item_id),
+                server_id: row.server_id.as_str(),
+                user_id: row.user_id.as_deref(),
                 job: &row.job,
                 running: row.running,
                 notice: row.notice,
@@ -2623,7 +2776,7 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                     .map(crate::worker::downloads::failure_text),
             })
             .collect::<Vec<_>>();
-        downloads::show(ui, &rows, colors)
+        downloads::show(ui, &rows, colors, session)
     };
     if let Some(message) = app.downloads.error.as_deref() {
         ui.label(RichText::new(message).color(colors.danger));
@@ -2737,6 +2890,7 @@ fn home_view(
             auto_rotate,
             interval_seconds,
             reduce_motion,
+            height_percent: app.settings.settings().general.home_hero_height_percent(),
         },
     ) {
         app.apply_home_action(action);
@@ -2802,7 +2956,14 @@ fn render_connected(
         if app.admin_users_open {
             let mut go_back = false;
             ui.horizontal(|ui| {
-                if ui.button("← Administration overview").clicked() {
+                if ui
+                    .button(format!(
+                        "{}  {}",
+                        direction::back_glyph(),
+                        ui_text(ids::SHELL_BUTTON_BACK_TO_ADMIN)
+                    ))
+                    .clicked()
+                {
                     go_back = true;
                 }
             });
@@ -2854,6 +3015,10 @@ fn render_connected(
     }
     if app.navigation.page == Page::SyncPlay {
         syncplay::show(ui, app, colors);
+        return;
+    }
+    if app.navigation.page == Page::Devices {
+        devices::show(ui, app, colors, gamepad_actions);
         return;
     }
     if app.navigation.page == Page::Photos {
@@ -3051,6 +3216,7 @@ fn render_connected(
                 }
             }
         }
+        linked_results_section(ui, app, colors, entries);
         if app.live_tv_search_loading {
             ui.label(RichText::new(ui_text(ids::LIVE_TV_STATUS_SEARCHING)).color(colors.muted));
         } else if app.live_tv_search_error {
@@ -3084,6 +3250,11 @@ fn render_connected(
     // below the details and reappeared when the viewer scrolled down past the details.
     if app.browse.details.selected_item_id.is_some() || app.person.selected.is_some() {
         return;
+    }
+    // Home already lists the active server's libraries; the linked section is
+    // drawn on search and library pages.
+    if app.navigation.page != Page::Home {
+        linked_results_section(ui, app, colors, entries);
     }
 
     if let Some(context) = app.browse_context.as_ref() {
@@ -3319,6 +3490,7 @@ fn render_connected(
             | Page::LiveTv
             | Page::Dashboard
             | Page::SyncPlay
+            | Page::Devices
             | Page::Settings => |_| false,
         }
     };
@@ -3498,6 +3670,9 @@ fn playlists_page(ui: &mut egui::Ui, app: &mut KattriApp) {
     // The local list is drawn first and regardless of server state: it belongs to this profile.
     for intent in local_playlist::show(ui, app) {
         match intent {
+            local_playlist::LocalPlaylistIntent::Play(entry_id) => {
+                app.play_local_playlist_entry(&entry_id);
+            }
             local_playlist::LocalPlaylistIntent::Remove(entry_id) => {
                 app.remove_local_playlist_entry(&entry_id);
             }
@@ -3690,7 +3865,7 @@ fn catalog_pagination(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     }
     let range_label = catalog_count_label(app.items.len(), app.total_record_count);
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(direction::trailing(Align::Center), |ui| {
             // Once the server has sent every item there is no next page to offer.
             if !app.browse.catalog_end_reached
                 && with_access_name(
@@ -3813,7 +3988,7 @@ fn catalog_selection_toolbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Pal
     egui::Frame::new()
         .fill(colors.raised)
         .stroke(Stroke::new(1.0, colors.accent))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(theme::corner_radius(theme::RADIUS_OVERLAY))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -4187,7 +4362,7 @@ fn library_tab_strip(ui: &mut egui::Ui, app: &mut KattriApp, gamepad_actions: &m
             })
             .flatten()
             .or_else(|| take_gamepad_action(gamepad_actions, &accepted));
-        match action {
+        match action.map(direction::logical) {
             Some(NavAction::Left) if index > 0 => responses[index - 1].1.request_focus(),
             Some(NavAction::Right) if index + 1 < responses.len() => {
                 responses[index + 1].1.request_focus();
@@ -4324,8 +4499,8 @@ fn details_panel(
     let mut requested_chapter_ticks: Option<u64> = None;
     egui::Frame::new()
         .fill(colors.panel)
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(theme::corner_radius(theme::RADIUS_PANEL))
+        .inner_margin(egui::Margin::same(theme::SPACE_LG as i8))
         .show(ui, |ui| {
             if app.browse.details.details_loading {
                 ui.horizontal(|ui| {
@@ -4346,6 +4521,12 @@ fn details_panel(
                         panel.set_logo(app.item_logos.get(&item.id).map(|texture| {
                             egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
                         }));
+                        panel.set_backdrop_height_percent(
+                            app.settings
+                                .settings()
+                                .general
+                                .details_backdrop_height_percent(),
+                        );
                         let header = panel.show(
                             ui,
                             item,
@@ -4458,16 +4639,21 @@ fn details_panel(
                                     .color(colors.muted),
                             );
                             egui::ComboBox::from_id_salt("detail_version")
-                                .selected_text(media_source::version_label(
+                                .selected_text(media_source::picker_label(
                                     &info.media_sources[index],
                                     index,
+                                    item.run_time_ticks,
                                 ))
                                 .show_ui(ui, |ui| {
                                     for (option, source) in info.media_sources.iter().enumerate() {
                                         ui.selectable_value(
                                             &mut picked,
                                             option,
-                                            media_source::version_label(source, option),
+                                            media_source::picker_label(
+                                                source,
+                                                option,
+                                                item.run_time_ticks,
+                                            ),
                                         );
                                     }
                                 });
@@ -4580,35 +4766,36 @@ fn details_panel(
                                         card_rect.left_top(),
                                         egui::vec2(card_w, thumb_h),
                                     );
-                                    let rounding = CornerRadius::same(10);
-                                    ui.painter().rect_filled(
-                                        thumb_rect,
-                                        rounding,
-                                        Color32::from_gray(24),
-                                    );
+                                    let rounding = theme::corner_radius(theme::RADIUS_CONTROL);
+                                    ui.painter()
+                                        .rect_filled(thumb_rect, rounding, colors.raised);
                                     if let Some(texture) = app.episode_thumbnails.get(&sibling.id) {
-                                        ui.painter().image(
-                                            texture.id(),
-                                            thumb_rect,
-                                            egui::Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
+                                        ui.painter().add(
+                                            egui::epaint::RectShape::filled(
+                                                thumb_rect,
+                                                rounding,
+                                                Color32::WHITE,
+                                            )
+                                            .with_texture(
+                                                texture.id(),
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
                                             ),
-                                            Color32::WHITE,
                                         );
                                     }
-                                    let border_color = if resp.hovered() || resp.has_focus() {
-                                        Color32::WHITE
+                                    let (border_color, border_width) = if resp.has_focus() {
+                                        (colors.focus, theme::FOCUS_RING_WIDTH)
+                                    } else if resp.hovered() {
+                                        (colors.accent, 1.5)
                                     } else {
-                                        Color32::from_white_alpha(28)
+                                        (colors.divider, 1.0)
                                     };
                                     ui.painter().rect_stroke(
                                         thumb_rect,
                                         rounding,
-                                        Stroke::new(
-                                            if resp.hovered() { 2.0 } else { 1.0 },
-                                            border_color,
-                                        ),
+                                        Stroke::new(border_width, border_color),
                                         egui::StrokeKind::Inside,
                                     );
                                     if let Some(code) =
@@ -4666,14 +4853,15 @@ fn details_panel(
                                         );
                                         ui.painter().rect_filled(bar, 0.0, colors.accent);
                                     }
+                                    let title_color = if resp.hovered() || resp.has_focus() {
+                                        colors.accent
+                                    } else {
+                                        colors.text
+                                    };
                                     let mut title_job = egui::text::LayoutJob::simple_singleline(
                                         sibling.name.clone(),
                                         FontId::proportional(13.5),
-                                        if resp.hovered() {
-                                            Color32::WHITE
-                                        } else {
-                                            colors.text
-                                        },
+                                        title_color,
                                     );
                                     title_job.wrap =
                                         egui::text::TextWrapping::truncate_at_width(card_w);
@@ -4684,7 +4872,7 @@ fn details_panel(
                                             thumb_rect.bottom() + 6.0,
                                         ),
                                         title_galley,
-                                        colors.text,
+                                        title_color,
                                     );
                                     if let Some(rt) = detail::format_runtime(sibling.run_time_ticks)
                                     {
@@ -4717,7 +4905,7 @@ fn details_panel(
                         let shuffle = egui::Button::new(
                             RichText::new(ui_text(ids::SERIES_BUTTON_SHUFFLE)).size(16.0),
                         )
-                        .fill(Color32::from_white_alpha(46))
+                        .fill(colors.raised)
                         .corner_radius(CornerRadius::same(24))
                         .min_size(egui::vec2(120.0, 48.0));
                         if ui.add(shuffle).clicked() {
@@ -5114,7 +5302,10 @@ struct PlayButtonRequest {
 fn hero_secondary_button(label: &str, min_width: f32) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).size(14.5).color(Color32::WHITE))
         .fill(Color32::from_black_alpha(115))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(48)))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::WHITE.gamma_multiply(48.0 / 255.0),
+        ))
         .corner_radius(CornerRadius::same(22))
         .min_size(egui::vec2(min_width.min(110.0), 42.0))
 }
@@ -5260,7 +5451,7 @@ fn detail_play_buttons(
                 } else {
                     ui_text(ids::PLAYBACK_STATUS_REQUESTING)
                 };
-                ui.label(RichText::new(status).color(Color32::from_gray(210)));
+                ui.label(RichText::new(status).color(Color32::WHITE.gamma_multiply(0.82)));
             }
         });
         if let Some(message) = watched.error.as_deref() {
@@ -5281,8 +5472,8 @@ fn person_page_panel(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     egui::Frame::new()
         .fill(colors.panel)
         .stroke(Stroke::new(1.0, colors.divider))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(theme::corner_radius(theme::RADIUS_PANEL))
+        .inner_margin(egui::Margin::same(theme::SPACE_LG as i8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -5446,7 +5637,7 @@ mod detail_error_panel_tests {
         use super::{KattriApp, details_panel, ids, ui_text};
 
         let context = egui::Context::default();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         app.browse.details.selected_item_id = Some("movie-1".into());
         app.browse.details.selected_details = Some(
             serde_json::from_value(serde_json::json!({
@@ -5766,7 +5957,7 @@ where
             ui.label(RichText::new(title).size(20.0).strong().color(colors.text));
             ui.label(RichText::new(description).size(12.0).color(colors.muted));
         });
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+        ui.with_layout(direction::trailing(Align::Center), |ui| {
             ui.label(
                 RichText::new(ui_text(ids::BROWSE_HINT_KEYBOARD))
                     .size(11.0)
@@ -5886,6 +6077,95 @@ fn push_search_focus(
     });
 }
 
+fn push_linked_focus(
+    entries: &mut Vec<CardFocus>,
+    row: usize,
+    index: usize,
+    response: egui::Response,
+) {
+    entries.push(CardFocus {
+        row,
+        id: FocusId::new(format!("linked:{index}")),
+        center_x: response.rect.center().x,
+        focused: response.has_focus(),
+        response,
+        home_poster: None,
+        // The shared activation dispatcher resolves this prefix to the linked
+        // view before any raw item id is opened.
+        selection: HomeAction::Select(format!("linked:{index}")),
+    });
+}
+
+/// Linked-server results for the active search (FM-01).
+///
+/// The active server keeps its normal result cards; this section shows the
+/// merged rows from the other linked servers, each with its server badges.
+/// Rows join the shared focus graph so a remote can reach them.
+fn linked_results_section(
+    ui: &mut egui::Ui,
+    app: &mut KattriApp,
+    colors: Palette,
+    entries: &mut Vec<CardFocus>,
+) {
+    let Some(linked) = app.linked.as_ref() else {
+        return;
+    };
+    let notice = app.linked_notice.clone();
+    let library = app.linked_library.clone();
+    if linked.groups().is_empty() && notice.is_none() && library.is_none() {
+        return;
+    }
+    let rows: Vec<(usize, String, String)> = linked
+        .groups()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            let primary = group.primary()?;
+            let badges = linked
+                .group_badges(group)
+                .iter()
+                .map(|badge| badge.text())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some((index, primary.title().to_owned(), badges))
+        })
+        .collect();
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("From other servers")
+                .strong()
+                .color(colors.text),
+        );
+        if let Some((_, _, title)) = library.as_ref() {
+            ui.label(RichText::new(title).color(colors.muted));
+        }
+    });
+    if library.is_some() && ui.button("← All linked servers").clicked() {
+        app.close_linked_library();
+    }
+    if let Some(notice) = notice.as_deref() {
+        ui.label(RichText::new(notice).color(colors.muted));
+    }
+    let mut selected = None;
+    for (index, title, badges) in rows {
+        let label = if badges.is_empty() {
+            title
+        } else {
+            format!("{title}  [{badges}]")
+        };
+        let response = ui.button(label);
+        let row = entries.len();
+        push_linked_focus(entries, row, index, response.clone());
+        if response.clicked() {
+            selected = Some(index);
+        }
+    }
+    if let Some(index) = selected {
+        app.activate_linked_group(index);
+    }
+}
+
 fn push_search_show_all_focus(
     entries: &mut Vec<CardFocus>,
     targets: &mut Vec<(FocusId, search::SearchGroup)>,
@@ -5958,7 +6238,7 @@ fn poster_grid(
                 .color(view.colors.muted),
         );
         if view.show_play_actions && !items.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(direction::trailing(egui::Align::Center), |ui| {
                 if ui.button("Shuffle").clicked() {
                     view.play_all_request = Some(true);
                 }
@@ -6088,8 +6368,10 @@ fn catalog_list_row(
         // plain text over artwork is unreadable.
         painter.rect_filled(
             rect,
-            CornerRadius::same(10),
-            if highlighted {
+            theme::corner_radius(theme::RADIUS_CARD),
+            if response.hovered() {
+                view.colors.hover
+            } else if highlighted {
                 view.colors.raised
             } else {
                 view.colors.panel
@@ -6103,7 +6385,7 @@ fn catalog_list_row(
             painter.add(
                 egui::epaint::RectShape::filled(
                     thumb,
-                    egui::CornerRadius::same(6),
+                    theme::corner_radius(theme::RADIUS_CONTROL),
                     egui::Color32::WHITE,
                 )
                 .with_texture(
@@ -6199,14 +6481,14 @@ fn catalog_list_row(
         if response.has_focus() {
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(10),
-                Stroke::new(2.0, view.colors.focus),
+                theme::corner_radius(theme::RADIUS_CARD),
+                Stroke::new(theme::FOCUS_RING_WIDTH, view.colors.focus),
                 egui::StrokeKind::Inside,
             );
         } else if selected {
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(10),
+                theme::corner_radius(theme::RADIUS_CARD),
                 Stroke::new(1.5, view.colors.accent),
                 egui::StrokeKind::Inside,
             );
@@ -6244,10 +6526,10 @@ fn catalog_list_row(
 
 fn error_banner(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, message: &str) {
     egui::Frame::new()
-        .fill(Color32::from_rgb(0x3A, 0x25, 0x2A))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0xD9, 0x7F, 0x78)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(12))
+        .fill(colors.panel)
+        .stroke(Stroke::new(1.0, colors.danger))
+        .corner_radius(theme::corner_radius(theme::RADIUS_OVERLAY))
+        .inner_margin(egui::Margin::same(theme::SPACE_MD as i8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -6272,6 +6554,47 @@ fn error_banner(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, message
     ui.add_space(18.0);
 }
 
+/// Paints the shared empty-state illustration: a rounded inbox tray drawn with vectors so it
+/// stays crisp at every interface scale and does not depend on symbol-font coverage.
+fn paint_empty_state_icon(painter: &egui::Painter, rect: egui::Rect, colors: Palette) {
+    let center = rect.center();
+    let tray = egui::Rect::from_center_size(center, egui::vec2(40.0, 32.0));
+    let radius = theme::corner_radius(theme::RADIUS_CONTROL);
+    painter.rect_stroke(
+        tray,
+        radius,
+        Stroke::new(2.0, colors.accent),
+        egui::StrokeKind::Inside,
+    );
+    let slot_y = tray.center().y + 4.0;
+    painter.line_segment(
+        [
+            egui::pos2(tray.left() + 9.0, slot_y),
+            egui::pos2(tray.right() - 9.0, slot_y),
+        ],
+        Stroke::new(2.0, colors.muted),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(tray.left() + 9.0, tray.top() + 9.0),
+            egui::pos2(tray.right() - 9.0, tray.top() + 9.0),
+        ],
+        Stroke::new(2.0, colors.accent),
+    );
+}
+
+/// Icon + title + supporting copy shared by empty-state panels across pages.
+pub(super) fn empty_state_panel(ui: &mut egui::Ui, colors: Palette, title: &str, message: &str) {
+    let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 48.0), egui::Sense::hover());
+    paint_empty_state_icon(&ui.painter_at(icon_rect), icon_rect, colors);
+    ui.add_space(10.0);
+    ui.label(RichText::new(title).size(23.0).strong().color(colors.text));
+    if !message.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new(message).size(14.0).color(colors.muted));
+    }
+}
+
 fn state_panel(
     ui: &mut egui::Ui,
     colors: Palette,
@@ -6282,11 +6605,7 @@ fn state_panel(
 ) {
     ui.add_space(70.0);
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new("◌").size(42.0).color(colors.accent));
-        ui.add_space(10.0);
-        ui.label(RichText::new(title).size(23.0).strong().color(colors.text));
-        ui.add_space(6.0);
-        ui.label(RichText::new(message).size(14.0).color(colors.muted));
+        empty_state_panel(ui, colors, title, message);
         if let Some((label, action)) = action {
             ui.add_space(16.0);
             let button = ui.button(label);
@@ -6351,7 +6670,7 @@ fn move_navigation_focus(
         })
         .flatten()
         .or_else(|| take_gamepad_action(gamepad_actions, &accepted));
-    match action {
+    match action.map(direction::logical) {
         Some(NavAction::Left) if index > 0 => responses[index - 1].request_focus(),
         Some(NavAction::Right) if index + 1 < responses.len() => {
             responses[index + 1].request_focus();
@@ -6422,13 +6741,13 @@ fn move_media_focus(
     let action = if enter_content {
         None
     } else {
-        (!ctx.egui_wants_keyboard_input())
+        (!ctx.text_edit_focused())
             .then(|| crate::input::take_action(ctx, &accepted, allow_key_repeat))
             .flatten()
             .or_else(|| take_gamepad_action(gamepad_actions, &accepted))
     };
 
-    if let Some(action) = action {
+    if let Some(action) = action.map(direction::logical) {
         let Some(target_id) = graph.navigate(action) else {
             if action == NavAction::Up
                 && let Some(tab) = top_bar_tab
@@ -6491,6 +6810,8 @@ mod search_focus_tests {
             let mut activated = None;
             let mut output = context.run_ui(frame, |ui| {
                 let response = ui.button("Show all Photos");
+                response.request_focus();
+                assert!(ui.ctx().egui_wants_keyboard_input());
                 push_search_show_all_focus(
                     &mut entries,
                     &mut show_all_targets,
@@ -6605,7 +6926,7 @@ fn handle_shell_action(
 #[test]
 fn tv_back_cancels_quick_connect_before_closing_root() {
     let ctx = egui::Context::default();
-    let mut app = KattriApp::new(ctx.clone());
+    let mut app = KattriApp::new_for_test(ctx.clone());
     app.navigation.view = AppView::Home;
     app.quick_connect = Some(crate::sign_in::QuickConnectFlow::new(42));
     let mut back = || {
@@ -6635,6 +6956,7 @@ mod dashboard_gate_tests {
         assert!(!tabs.contains(&Page::Settings));
         assert!(!tabs.contains(&Page::Dashboard));
         assert!(tabs.contains(&Page::SyncPlay));
+        assert!(tabs.contains(&Page::Devices));
         for page in [Page::Movies, Page::Series, Page::Music, Page::Photos] {
             assert!(tabs.contains(&page), "{page:?}");
         }
@@ -6755,6 +7077,7 @@ fn library_page_shown(page: Page, collection_types: Option<&[Option<&str>]>) -> 
         | Page::Downloads
         | Page::Dashboard
         | Page::SyncPlay
+        | Page::Devices
         | Page::Settings => true,
     }
 }
@@ -6789,7 +7112,7 @@ mod narrow_layout_tests {
     fn series_page(width: f32) -> egui::accesskit::TreeUpdate {
         let context = egui::Context::default();
         context.enable_accesskit();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         app.apply_connection_status(ConnectionStatus::Connected);
         app.navigation.view = AppView::Library;
         app.navigation.page = Page::Series;
@@ -6843,7 +7166,7 @@ mod narrow_layout_tests {
         for width in [360.0_f32, 640.0] {
             let context = egui::Context::default();
             context.enable_accesskit();
-            let mut app = KattriApp::new(context.clone());
+            let mut app = KattriApp::new_for_test(context.clone());
             app.apply_connection_status(ConnectionStatus::Connected);
             app.navigation.view = AppView::Library;
             app.navigation.page = Page::Music;
@@ -6920,7 +7243,7 @@ mod accessible_name_tests {
         for width in [640.0, 800.0, 1280.0] {
             let context = egui::Context::default();
             context.enable_accesskit();
-            let mut app = KattriApp::new(context.clone());
+            let mut app = KattriApp::new_for_test(context.clone());
             app.apply_connection_status(ConnectionStatus::Connected);
             app.navigation.view = AppView::Home;
             let mut output = context.run_ui(
@@ -6957,6 +7280,42 @@ mod accessible_name_tests {
     }
 
     #[test]
+    fn offline_navigation_offers_downloads_only() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut app = KattriApp::new_for_test(context.clone());
+        app.apply_connection_status(ConnectionStatus::Disconnected { error: None });
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1180.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                topbar(ui, &mut app, theme::palette());
+            },
+        );
+        output.textures_delta.clear();
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("navigation tree");
+        let labels: Vec<&str> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(
+            labels.contains(&ui_text(ids::SHELL_NAV_DOWNLOADS)),
+            "Downloads must stay reachable without a server"
+        );
+        assert!(!labels.contains(&ui_text(ids::SHELL_NAV_MOVIES)));
+        assert!(!labels.contains(&ui_text(ids::SHELL_NAV_LIVE_TV)));
+    }
+
+    #[test]
     fn tabs_that_do_not_fit_leave_room_for_the_more_button() {
         assert_eq!(visible_tab_count(&[50.0, 50.0], 200.0, 60.0), 2);
         // 60 + 4 for More, then 54 per tab: two tabs fit in 180.
@@ -6967,7 +7326,7 @@ mod accessible_name_tests {
     fn topbar_nodes(width: f32, page: Option<Page>) -> Vec<(Role, String, egui::Rect)> {
         let context = egui::Context::default();
         context.enable_accesskit();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         app.apply_connection_status(ConnectionStatus::Connected);
         match page {
             Some(page) => {
@@ -7080,7 +7439,7 @@ mod accessible_name_tests {
     fn connect_screen_text_fields_buttons_and_checkboxes_have_names() {
         let context = egui::Context::default();
         context.enable_accesskit();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         let mut output = context.run_ui(egui::RawInput::default(), |ui| {
             draw(ui, &mut app, 1280.0);
         });
@@ -7118,7 +7477,7 @@ mod accessible_name_tests {
     #[test]
     fn mouse_extra1_back_navigates_when_idle_and_respects_text_and_popup_guards() {
         let context = egui::Context::default();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         app.set_view(AppView::Library);
         app.navigate_to(Page::Movies);
         app.browse.details.selected_item_id = Some("movie-1".to_owned());

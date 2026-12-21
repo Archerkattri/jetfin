@@ -27,6 +27,7 @@
 pub mod apply;
 pub mod download;
 pub mod download_file;
+pub mod engine;
 pub mod fetch;
 pub mod gate;
 pub mod install_store;

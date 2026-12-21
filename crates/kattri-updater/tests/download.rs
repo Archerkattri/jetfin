@@ -287,7 +287,7 @@ fn an_artifact_above_the_in_memory_floor_asks_for_a_manual_install() {
 fn an_allowlisted_github_redirect_succeeds_and_foreign_host_fails() {
     let github_origin = Url::parse("https://github.com/").expect("origin");
     let github_asset_url =
-        "https://github.com/Archerkattri/jellyfin-kattri/releases/download/v1.0.7/kattri.msi";
+        "https://github.com/Archerkattri/jetfin/releases/download/v1.0.7/kattri.msi";
     let cdn_url = Url::parse(
         "https://release-assets.githubusercontent.com/github-production-release-asset/1",
     )

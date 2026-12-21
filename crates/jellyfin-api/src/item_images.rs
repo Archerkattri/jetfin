@@ -57,9 +57,7 @@ impl JellyfinClient {
         quality: &str,
         tag: Option<&str>,
     ) -> Result<Vec<u8>, BackdropImageError> {
-        if item_id.is_empty() || item_id.len() > 128 || item_id.chars().any(char::is_control) {
-            return Err(ApiError::InvalidResponse.into());
-        }
+        crate::home::validate_id(item_id)?;
 
         let url = self.endpoint(&["Items", item_id, "Images", "Backdrop"]);
         let mut query = vec![
@@ -84,14 +82,8 @@ impl JellyfinClient {
         if status == StatusCode::NOT_FOUND {
             return Err(BackdropImageError::NotFoundOrEmptyImage);
         }
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ApiError::ReauthenticationRequired.into());
-        }
-        if status == StatusCode::FORBIDDEN {
-            return Err(ApiError::Forbidden.into());
-        }
         if !status.is_success() {
-            return Err(ApiError::HttpStatus(status).into());
+            return Err(crate::status_error(status, response.headers()).into());
         }
         if response
             .content_length()

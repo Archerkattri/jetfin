@@ -152,8 +152,11 @@ pub(crate) fn show(
     .resizable(false)
     .order(egui::Order::Foreground)
     .show(ctx, |ui| {
-        ui.set_min_width(460.0);
-        ui.set_max_width(560.0);
+        // Keep the dialog inside the viewport at a high interface scale: points shrink as the
+        // scale grows, and a fixed 460 would otherwise be cut off on a small window.
+        let available = (ui.ctx().content_rect().width() - 24.0).max(240.0);
+        ui.set_min_width(460.0_f32.min(available));
+        ui.set_max_width(560.0_f32.min(available));
         ui.horizontal(|ui| {
             ui.label(ui_text(ids::SUBTITLE_SEARCH_LANGUAGE));
             let selected = cultures

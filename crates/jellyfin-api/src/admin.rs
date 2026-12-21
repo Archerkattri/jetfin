@@ -86,6 +86,7 @@ pub struct SessionNowPlayingItem {
 #[serde(rename_all = "PascalCase", default)]
 pub struct SessionInfo {
     pub id: String,
+    pub is_active: Option<bool>,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub client: Option<String>,
@@ -225,6 +226,7 @@ impl JellyfinClient {
     pub async fn active_sessions(&self, session: &Session) -> Result<Vec<SessionInfo>, ApiError> {
         const MAX_ACTIVE_SESSIONS: usize = 100;
         let mut sessions: Vec<SessionInfo> = self.get_admin_json(session, &["Sessions"]).await?;
+        sessions.retain(|entry| entry.is_active == Some(true));
         sessions.truncate(MAX_ACTIVE_SESSIONS);
         Ok(sessions)
     }
@@ -403,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_sessions_decodes_session_list() {
-        let payload = r#"[{"Id":"sess-1","DeviceId":"dev-1","DeviceName":"Living Room","Client":"Jellyfin Kattri","ApplicationVersion":"0.7.0","UserName":"Alice","LastActivityDate":"2026-10-15T12:00:00Z","NowPlayingItem":{"Name":"Movie"}}]"#;
+        let payload = r#"[{"Id":"sess-1","IsActive":true,"DeviceId":"dev-1","DeviceName":"Living Room","Client":"Jellyfin Kattri","ApplicationVersion":"0.7.0","UserName":"Alice","LastActivityDate":"2026-10-15T12:00:00Z","NowPlayingItem":{"Name":"Movie"}}]"#;
         let (base, task) = serve_json(payload).await;
         let sessions = client(&base)
             .active_sessions(&session())

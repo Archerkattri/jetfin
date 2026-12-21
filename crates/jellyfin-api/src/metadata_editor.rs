@@ -449,6 +449,97 @@ pub struct RemoteImage {
 struct RemoteImageResultDto {
     #[serde(default)]
     images: Vec<RemoteImage>,
+    #[serde(default)]
+    total_record_count: Option<u32>,
+    #[serde(default)]
+    start_index: Option<u32>,
+}
+
+/// One bounded page of the images the providers offer for an item.
+///
+/// `total_record_count` is `None` when the server omits it; then only a
+/// page shorter than `limit` proves that no further page follows.
+/// `images` never holds more than `limit` entries, which is itself capped
+/// at [`MAX_REMOTE_RESULTS`], so one page cannot grow without bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteImagePage {
+    pub start_index: usize,
+    pub limit: usize,
+    pub total_record_count: Option<usize>,
+    pub images: Vec<RemoteImage>,
+}
+
+impl RemoteImagePage {
+    /// Whether another page should follow this one.
+    pub fn has_more(&self) -> bool {
+        if self.images.is_empty() {
+            return false;
+        }
+        let end = self.start_index.saturating_add(self.images.len());
+        match self.total_record_count {
+            Some(total) => end < total,
+            None => self.images.len() >= self.limit,
+        }
+    }
+
+    /// The `startIndex` of the next page, when [`Self::has_more`].
+    pub fn next_start_index(&self) -> Option<usize> {
+        self.has_more()
+            .then(|| self.start_index.saturating_add(self.images.len()))
+    }
+}
+
+/// The per-page limit sent to the server: at least one, at most
+/// [`MAX_REMOTE_RESULTS`].
+fn clamp_remote_image_limit(limit: usize) -> usize {
+    limit.clamp(1, MAX_REMOTE_RESULTS)
+}
+
+/// Query pairs for one remote-image page, in the existing builder's order.
+fn remote_image_page_query(
+    image_type: ImageType,
+    include_all_languages: bool,
+    start_index: usize,
+    limit: usize,
+) -> Vec<(String, String)> {
+    vec![
+        ("type".to_owned(), image_type.as_str().to_owned()),
+        ("startIndex".to_owned(), start_index.to_string()),
+        (
+            "limit".to_owned(),
+            clamp_remote_image_limit(limit).to_string(),
+        ),
+        (
+            "includeAllLanguages".to_owned(),
+            if include_all_languages {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            },
+        ),
+    ]
+}
+
+/// Bounds one decoded response into a page: the server-echoed start wins
+/// when present, an over-long page is cut to the requested limit.
+fn remote_image_page_from_result(
+    result: RemoteImageResultDto,
+    requested_start: usize,
+    limit: usize,
+) -> RemoteImagePage {
+    let limit = clamp_remote_image_limit(limit);
+    let start_index = result
+        .start_index
+        .and_then(|start| usize::try_from(start).ok())
+        .unwrap_or(requested_start);
+    RemoteImagePage {
+        start_index,
+        limit,
+        total_record_count: result
+            .total_record_count
+            .and_then(|total| usize::try_from(total).ok()),
+        images: result.images.into_iter().take(limit).collect(),
+    }
 }
 
 impl JellyfinClient {
@@ -587,7 +678,9 @@ impl JellyfinClient {
             .collect())
     }
 
-    /// Images the providers offer for `item_id` (`GET /Items/{id}/RemoteImages`).
+    /// The first page of images the providers offer for `item_id`
+    /// (`GET /Items/{id}/RemoteImages`). Kept for existing callers; use
+    /// [`Self::remote_images_page`] to page beyond the first page.
     pub async fn remote_images(
         &self,
         session: &Session,
@@ -595,31 +688,46 @@ impl JellyfinClient {
         image_type: ImageType,
         include_all_languages: bool,
     ) -> Result<Vec<RemoteImage>, ApiError> {
+        Ok(self
+            .remote_images_page(
+                session,
+                item_id,
+                image_type,
+                include_all_languages,
+                0,
+                MAX_REMOTE_RESULTS,
+            )
+            .await?
+            .images)
+    }
+
+    /// One bounded page of the images the providers offer for `item_id`
+    /// (`GET /Items/{id}/RemoteImages?startIndex=&limit=`). `limit` is
+    /// clamped to `1..=MAX_REMOTE_RESULTS`; the returned page holds at
+    /// most that many images, so paging to image 150 or beyond never
+    /// needs the whole result set in memory at once.
+    pub async fn remote_images_page(
+        &self,
+        session: &Session,
+        item_id: &str,
+        image_type: ImageType,
+        include_all_languages: bool,
+        start_index: usize,
+        limit: usize,
+    ) -> Result<RemoteImagePage, ApiError> {
         home::validate_id(item_id)?;
-        let limit = MAX_REMOTE_RESULTS.to_string();
+        let query = remote_image_page_query(image_type, include_all_languages, start_index, limit);
         let request = self
             .http
             .request(
                 Method::GET,
                 self.endpoint(&["Items", item_id, "RemoteImages"]),
             )
-            .query(&[
-                ("type", image_type.as_str()),
-                ("startIndex", "0"),
-                ("limit", limit.as_str()),
-                (
-                    "includeAllLanguages",
-                    if include_all_languages {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ),
-            ]);
+            .query(&query);
         let request = self.add_metadata(request, Some(&session.access_token));
         let response = request.send().await.map_err(transport_error)?;
         let result: RemoteImageResultDto = decode_response(response).await?;
-        Ok(result.images.into_iter().take(MAX_REMOTE_RESULTS).collect())
+        Ok(remote_image_page_from_result(result, start_index, limit))
     }
 
     /// Ask the server to download `image_url` as the item's `image_type` image
@@ -692,12 +800,16 @@ impl JellyfinClient {
     ///
     /// These addresses point at third-party hosts, so no Jellyfin credentials are sent,
     /// redirects are not followed, only public HTTPS hosts are accepted, and the body is
-    /// capped like card artwork. Refusing loopback and private addresses keeps server-supplied
-    /// URLs from probing local services.
+    /// capped like card artwork. The hostname is resolved once, every resolved address must
+    /// be public, and the request is pinned to those addresses so DNS rebinding cannot reach
+    /// a local service between validation and connection.
     pub async fn get_remote_thumbnail(&self, url: &str) -> Result<Vec<u8>, ApiError> {
         let url = Url::parse(url).map_err(|_| ApiError::InvalidConfiguration)?;
         let host = url.host_str().unwrap_or_default();
-        let public_https = url.scheme() == "https" && !host.is_empty() && !is_local_host(host);
+        let public_https = url.scheme() == "https"
+            && !host.is_empty()
+            && !is_local_host(host)
+            && crate::is_public_thumbnail_literal(host);
         // Loopback/private provider URLs are refused by default; only the mock-server opt-in
         // used by tests allows them.
         let loopback_opt_in = self.config.allow_loopback_provider_images
@@ -707,8 +819,34 @@ impl JellyfinClient {
         if !allowed || !url.username().is_empty() || url.password().is_some() {
             return Err(ApiError::InsecureRemoteTransport);
         }
-        let mut response = self
-            .http
+        let port = url
+            .port_or_known_default()
+            .ok_or(ApiError::InvalidConfiguration)?;
+        let lookup_host = host.trim_start_matches('[').trim_end_matches(']');
+        let addresses: Vec<std::net::SocketAddr> =
+            if let Ok(address) = lookup_host.parse::<std::net::IpAddr>() {
+                vec![std::net::SocketAddr::new(address, port)]
+            } else {
+                tokio::net::lookup_host((lookup_host, port))
+                    .await
+                    .map_err(|_| ApiError::Unreachable)?
+                    .collect()
+            };
+        if addresses.is_empty() || !validate_thumbnail_addresses(&addresses, loopback_opt_in) {
+            return Err(ApiError::InsecureRemoteTransport);
+        }
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60));
+        if lookup_host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(lookup_host, &addresses);
+        }
+        let client = builder
+            .build()
+            .map_err(|_| ApiError::ClientInitialization)?;
+        let mut response = client
             .request(Method::GET, url)
             .header(header::ACCEPT, "image/jpeg, image/png")
             .timeout(Duration::from_secs(15))
@@ -736,6 +874,21 @@ impl JellyfinClient {
             return Err(ApiError::InvalidResponse);
         }
         Ok(body)
+    }
+}
+
+fn validate_thumbnail_addresses(addresses: &[std::net::SocketAddr], allow_local: bool) -> bool {
+    if addresses.is_empty() {
+        return false;
+    }
+    if allow_local {
+        addresses
+            .iter()
+            .all(|address| is_local_host(&address.ip().to_string()))
+    } else {
+        addresses
+            .iter()
+            .all(|address| crate::is_public_thumbnail_ip(address.ip()))
     }
 }
 
@@ -811,6 +964,33 @@ mod tests {
         assert_eq!(ImageType::parse("Chapter"), None);
     }
 
+    #[test]
+    fn thumbnail_address_check_rejects_private_and_unspecified_resolutions() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            IpAddr::V6("fd00::1".parse().expect("valid IPv6")),
+            IpAddr::V6("::ffff:127.0.0.1".parse().expect("valid IPv6")),
+        ] {
+            assert!(!validate_thumbnail_addresses(
+                &[SocketAddr::new(address, 443)],
+                false
+            ));
+        }
+        let public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14)), 443);
+        assert!(validate_thumbnail_addresses(&[public], false));
+        assert!(!validate_thumbnail_addresses(&[public], true));
+        let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80);
+        assert!(validate_thumbnail_addresses(&[localhost], true));
+        assert!(!validate_thumbnail_addresses(&[localhost], false));
+        assert!(!validate_thumbnail_addresses(&[], false));
+    }
+
     #[tokio::test]
     async fn remote_thumbnails_refuse_plain_http_to_public_hosts() {
         let client = JellyfinClient::new(
@@ -833,5 +1013,94 @@ mod tests {
                 "{url} should be refused"
             );
         }
+    }
+
+    fn remote_image_values(range: std::ops::Range<usize>) -> Vec<Value> {
+        range
+            .map(|index| json!({ "Url": format!("https://example.com/{index}.jpg") }))
+            .collect()
+    }
+
+    #[test]
+    fn remote_image_page_query_carries_start_and_limit_and_clamps_the_limit() {
+        let query = remote_image_page_query(ImageType::Backdrop, true, 100, 25);
+        assert_eq!(
+            query,
+            [
+                ("type".to_owned(), "Backdrop".to_owned()),
+                ("startIndex".to_owned(), "100".to_owned()),
+                ("limit".to_owned(), "25".to_owned()),
+                ("includeAllLanguages".to_owned(), "true".to_owned()),
+            ]
+        );
+        let clamped = remote_image_page_query(ImageType::Primary, false, 0, 500);
+        assert_eq!(clamped[2], ("limit".to_owned(), "100".to_owned()));
+        assert_eq!(
+            clamped[3],
+            ("includeAllLanguages".to_owned(), "false".to_owned())
+        );
+        let at_least_one = remote_image_page_query(ImageType::Primary, false, 0, 0);
+        assert_eq!(at_least_one[2], ("limit".to_owned(), "1".to_owned()));
+    }
+
+    #[test]
+    fn remote_image_pages_walk_a_250_image_result_set() {
+        // Middle page of a 250-image result set: images 100..200.
+        let middle: RemoteImageResultDto = serde_json::from_value(json!({
+            "Images": remote_image_values(100..200),
+            "TotalRecordCount": 250,
+            "StartIndex": 100,
+        }))
+        .expect("page dto");
+        let page = remote_image_page_from_result(middle, 100, 100);
+        assert_eq!(page.start_index, 100);
+        assert_eq!(page.limit, 100);
+        assert_eq!(page.total_record_count, Some(250));
+        assert_eq!(page.images.len(), 100);
+        assert_eq!(page.images[0].url, "https://example.com/100.jpg");
+        assert_eq!(page.images[50].url, "https://example.com/150.jpg");
+        assert!(page.has_more());
+        assert_eq!(page.next_start_index(), Some(200));
+
+        // Last page: images 200..250, nothing follows.
+        let last: RemoteImageResultDto = serde_json::from_value(json!({
+            "Images": remote_image_values(200..250),
+            "TotalRecordCount": 250,
+            "StartIndex": 200,
+        }))
+        .expect("page dto");
+        let page = remote_image_page_from_result(last, 200, 100);
+        assert_eq!(page.images.len(), 50);
+        assert!(!page.has_more());
+        assert_eq!(page.next_start_index(), None);
+
+        // An over-long response is cut to the requested page size.
+        let oversized: RemoteImageResultDto = serde_json::from_value(json!({
+            "Images": remote_image_values(0..150),
+            "TotalRecordCount": 250,
+            "StartIndex": 0,
+        }))
+        .expect("page dto");
+        let page = remote_image_page_from_result(oversized, 0, 100);
+        assert_eq!(page.images.len(), 100);
+    }
+
+    #[test]
+    fn remote_image_page_without_a_total_uses_the_requested_start() {
+        let full: RemoteImageResultDto =
+            serde_json::from_value(json!({ "Images": remote_image_values(0..100) }))
+                .expect("page dto");
+        let page = remote_image_page_from_result(full, 0, 100);
+        assert_eq!(page.start_index, 0);
+        assert_eq!(page.total_record_count, None);
+        assert!(page.has_more());
+        assert_eq!(page.next_start_index(), Some(100));
+
+        let empty: RemoteImageResultDto =
+            serde_json::from_value(json!({ "Images": [] })).expect("page dto");
+        let page = remote_image_page_from_result(empty, 100, 100);
+        assert_eq!(page.start_index, 100);
+        assert!(!page.has_more(), "an empty page never claims a successor");
+        assert_eq!(page.next_start_index(), None);
     }
 }

@@ -1,113 +1,360 @@
-//! Own the loopback relay for as long as the desktop player is running.
+//! External desktop player: safe launch, mpv JSON IPC progress, one stop report.
+//!
+//! The relay stays in this process. The player receives only the loopback
+//! capability URL as one argv entry; no Jellyfin token, server URL or header is
+//! ever written to the process arguments, the IPC channel or a log line.
+//! Progress is read from mpv's local IPC socket and reported through the same
+//! Jellyfin session API as embedded playback.
 
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jellyfin_playback_relay::RelayHandle;
+pub(crate) use kattri_client_core::external_player::EndReason as ExternalEndReason;
+use kattri_client_core::external_player::{
+    self, EndReason, ExecutableSearch, ExternalPlayerError, HostPlatform, IpcLine, IpcLineBuffer,
+    IpcSample, IpcSupport, MAX_IPC_LINE_BYTES, MpvIpcEvent, PlayerKind,
+};
+use kattri_client_core::external_player_report::ExternalReport;
+use kattri_client_core::playback_reporting::{PlaybackReportAction, PlaybackReportMetadata};
+use kattri_settings::{ExternalPlayerKind, PlaybackSettings};
 
-#[derive(Clone, Copy)]
-enum Player {
-    Mpv,
-    Vlc,
+/// Same cadence as the embedded player's progress reports.
+const REPORT_CADENCE: Duration = Duration::from_secs(2);
+/// How long the IPC reader waits for the player to create its socket.
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const IPC_RETRY_DELAY: Duration = Duration::from_millis(50);
+const IPC_READ_CHUNK: usize = 4096;
+// Limit both queued samples and the work one UI frame can spend on IPC.
+const IPC_QUEUE_CAPACITY: usize = 256;
+
+static IPC_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Messages from the IPC reader thread. They carry player state only.
+enum IpcMessage {
+    Sample(IpcSample),
+    Closed,
 }
 
-impl Player {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Mpv => "MPV",
-            Self::Vlc => "VLC",
-        }
-    }
+struct IpcProgress {
+    receiver: mpsc::Receiver<IpcMessage>,
+    cancel: Arc<AtomicBool>,
+    /// mpv creates this socket file on Unix; the pipe disappears with the process.
+    #[cfg(unix)]
+    address: PathBuf,
+}
 
-    fn executable(self) -> Option<PathBuf> {
-        let name = match self {
-            Self::Mpv => "mpv",
-            Self::Vlc => "vlc",
-        };
-        let executable = if cfg!(windows) {
-            format!("{name}.exe")
-        } else {
-            name.to_owned()
-        };
-        let from_path = std::env::var_os("PATH").and_then(|path| {
-            std::env::split_paths(&path)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(&executable))
-                .find(|path| path.is_file())
-        });
-        from_path.or_else(|| match self {
-            Self::Vlc if cfg!(windows) => ["ProgramFiles", "ProgramFiles(x86)"]
-                .into_iter()
-                .filter_map(std::env::var_os)
-                .map(|root| PathBuf::from(root).join("VideoLAN/VLC/vlc.exe"))
-                .find(|path| path.is_absolute() && path.is_file()),
-            Self::Vlc if cfg!(target_os = "macos") => {
-                let path = PathBuf::from("/Applications/VLC.app/Contents/MacOS/VLC");
-                path.is_file().then_some(path)
-            }
-            _ => None,
-        })
+impl Drop for IpcProgress {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.address);
     }
+}
 
-    fn command(self, executable: PathBuf, start_ticks: Option<i64>) -> Command {
-        let mut command = Command::new(executable);
-        match self {
-            Self::Mpv => {
-                command.args(["--no-config", "--no-terminal"]);
-            }
-            Self::Vlc => {
-                command.args([
-                    "--ignore-config",
-                    "--no-one-instance",
-                    "--play-and-exit",
-                    "--no-media-library",
-                    "--no-metadata-network-access",
-                ]);
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                command.args(["--intf=qt", "--no-qt-privacy-ask"]);
+struct IpcConnection {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+}
+
+#[cfg(windows)]
+fn connect_ipc(address: &Path) -> std::io::Result<IpcConnection> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(address)?;
+    let reader = file.try_clone()?;
+    Ok(IpcConnection {
+        reader: Box::new(reader),
+        writer: Box::new(file),
+    })
+}
+
+#[cfg(unix)]
+fn connect_ipc(address: &Path) -> std::io::Result<IpcConnection> {
+    let stream = std::os::unix::net::UnixStream::connect(address)?;
+    let reader = stream.try_clone()?;
+    Ok(IpcConnection {
+        reader: Box::new(reader),
+        writer: Box::new(stream),
+    })
+}
+
+fn host_platform() -> HostPlatform {
+    if cfg!(windows) {
+        HostPlatform::Windows
+    } else if cfg!(target_os = "macos") {
+        HostPlatform::MacOs
+    } else {
+        HostPlatform::Linux
+    }
+}
+
+fn player_kind(kind: ExternalPlayerKind) -> PlayerKind {
+    match kind {
+        ExternalPlayerKind::Mpv => PlayerKind::Mpv,
+        ExternalPlayerKind::Vlc => PlayerKind::Vlc,
+        ExternalPlayerKind::Custom => PlayerKind::Custom,
+    }
+}
+
+fn known_install_locations() -> Vec<PathBuf> {
+    let mut locations = Vec::new();
+    if cfg!(windows) {
+        for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(root) = std::env::var_os(variable) {
+                locations.push(PathBuf::from(root).join("VideoLAN/VLC/vlc.exe"));
             }
         }
-        if let Some(ticks) = start_ticks.filter(|ticks| *ticks > 0) {
-            let seconds = ticks as f64 / 10_000_000.0;
-            let flag = match self {
-                Self::Mpv => "--start",
-                Self::Vlc => "--start-time",
+    } else if cfg!(target_os = "macos") {
+        locations.push(PathBuf::from("/Applications/VLC.app/Contents/MacOS/VLC"));
+    }
+    locations
+}
+
+/// A nonce that is unique per launch without a random-number dependency.
+fn next_nonce() -> u128 {
+    let sequence = u128::from(IPC_NONCE.fetch_add(1, Ordering::Relaxed));
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    time ^ (u128::from(std::process::id()) << 64) ^ sequence
+}
+
+/// Map one mpv event to the partial sample it contributes.
+fn sample_from_event(event: MpvIpcEvent) -> Option<IpcSample> {
+    match event {
+        MpvIpcEvent::Position(seconds) => Some(IpcSample {
+            position_ticks: external_player::seconds_to_ticks(seconds),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::Paused(paused) => Some(IpcSample {
+            paused: Some(paused),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::Duration(seconds) => Some(IpcSample {
+            duration_ticks: external_player::seconds_to_ticks(seconds),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::EofReached(true) => Some(IpcSample {
+            ended: Some(EndReason::Completed),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::EndFile(reason) => Some(IpcSample {
+            ended: Some(reason),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::Shutdown => Some(IpcSample {
+            ended: Some(EndReason::Stopped),
+            ..IpcSample::default()
+        }),
+        MpvIpcEvent::EofReached(false) | MpvIpcEvent::FileLoaded | MpvIpcEvent::Ignored => None,
+    }
+}
+
+/// Read mpv's JSON IPC stream on a worker thread.
+///
+/// The thread owns only the socket path. It never sees the relay URL or a
+/// credential, and it stops on EOF, on a broken pipe, or when cancelled.
+fn spawn_ipc_reader(
+    address: PathBuf,
+    sender: mpsc::SyncSender<IpcMessage>,
+    cancel: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let handle = thread::Builder::new()
+        .name("jetfin-external-ipc".into())
+        .spawn(move || {
+            let deadline = Instant::now() + IPC_CONNECT_TIMEOUT;
+            let connection = loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match connect_ipc(&address) {
+                    Ok(connection) => break connection,
+                    Err(_) if Instant::now() < deadline => thread::sleep(IPC_RETRY_DELAY),
+                    Err(_) => {
+                        let _ = sender.send(IpcMessage::Closed);
+                        return;
+                    }
+                }
             };
-            command.arg(format!("{flag}={seconds:.3}"));
-        }
-        command
-    }
+            let IpcConnection {
+                mut reader,
+                mut writer,
+            } = connection;
+            for command in external_player::mpv_observe_commands() {
+                if writeln!(writer, "{command}").is_err() {
+                    let _ = sender.send(IpcMessage::Closed);
+                    return;
+                }
+            }
+            if writer.flush().is_err() {
+                let _ = sender.send(IpcMessage::Closed);
+                return;
+            }
+            let mut lines = IpcLineBuffer::new(MAX_IPC_LINE_BYTES);
+            let mut chunk = [0u8; IPC_READ_CHUNK];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        for line in lines.feed(&chunk[..read]) {
+                            let IpcLine::Text(text) = line else {
+                                continue;
+                            };
+                            let Some(sample) =
+                                sample_from_event(external_player::parse_mpv_event(&text))
+                            else {
+                                continue;
+                            };
+                            if sender.send(IpcMessage::Sample(sample)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = sender.send(IpcMessage::Closed);
+        })?;
+    // The reader is detached: it stops on its own when the session ends.
+    drop(handle);
+    Ok(())
 }
 
+/// Keep the IPC session only when its reader thread started. A failed spawn
+/// drops the sender with the closure, so no sample could ever arrive and the UI
+/// must not advertise progress sync.
+fn ipc_progress_after_spawn(
+    spawned: std::io::Result<()>,
+    receiver: mpsc::Receiver<IpcMessage>,
+    cancel: Arc<AtomicBool>,
+    address: PathBuf,
+) -> Option<IpcProgress> {
+    spawned.ok()?;
+    #[cfg(not(unix))]
+    let _ = address;
+    Some(IpcProgress {
+        receiver,
+        cancel,
+        #[cfg(unix)]
+        address,
+    })
+}
+
+/// One running external player plus its report session.
 pub(crate) struct ExternalPlayback {
     child: Option<Child>,
-    _relay: RelayHandle,
+    relay: Option<RelayHandle>,
+    ipc: Option<IpcProgress>,
+    report: Option<ExternalReport>,
+    label: &'static str,
+    finished: bool,
 }
 
 impl ExternalPlayback {
+    /// Start the configured player. `metadata` is present only when session
+    /// reporting is enabled; without it the player still launches.
     pub(crate) fn launch(
-        relay_url: &str,
-        start_ticks: Option<i64>,
-    ) -> Option<(Child, &'static str)> {
-        [Player::Mpv, Player::Vlc].into_iter().find_map(|player| {
-            let executable = player.executable()?;
-            let child = player
-                .command(executable, start_ticks)
-                .args(["--", relay_url])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            Some((child, player.name()))
+        settings: &PlaybackSettings,
+        url: &str,
+        resume_ticks: Option<i64>,
+        metadata: Option<PlaybackReportMetadata>,
+        session_generation: u64,
+    ) -> Result<Self, ExternalPlayerError> {
+        let kind = player_kind(settings.external_player_kind);
+        let platform = host_platform();
+        let ipc_address = match kind.ipc_support() {
+            IpcSupport::MpvJson => Some(external_player::ipc_address(
+                platform,
+                std::process::id(),
+                next_nonce(),
+                &std::env::temp_dir(),
+            )?),
+            IpcSupport::Unsupported => None,
+        };
+        let path = std::env::var_os("PATH");
+        let locations = known_install_locations();
+        let search = ExecutableSearch {
+            path: path.as_deref(),
+            extra_candidates: &locations,
+            windows: cfg!(windows),
+        };
+        let program = external_player::resolve_executable(
+            kind,
+            settings.external_player_path.as_deref(),
+            &search,
+            |candidate| candidate.exists(),
+            |candidate| candidate.is_file(),
+        )?;
+        let arguments = external_player::launch_arguments(
+            kind,
+            platform,
+            url,
+            resume_ticks,
+            ipc_address.as_deref(),
+        )?;
+        let child = Command::new(&program)
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ExternalPlayerError::SpawnFailed)?;
+        let (ipc, report) = match (ipc_address, metadata) {
+            (Some(address), Some(metadata)) => {
+                let (sender, receiver) = mpsc::sync_channel(IPC_QUEUE_CAPACITY);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let spawned = spawn_ipc_reader(address.clone(), sender, Arc::clone(&cancel));
+                let ipc = ipc_progress_after_spawn(spawned, receiver, cancel, address);
+                // Without the reader thread no sample can arrive: keep the
+                // player running but stop advertising progress support.
+                let report = if ipc.is_some() {
+                    ExternalReport::new(metadata, session_generation, REPORT_CADENCE, resume_ticks)
+                        .ok()
+                } else {
+                    None
+                };
+                (ipc, report)
+            }
+            _ => (None, None),
+        };
+        Ok(Self {
+            child: Some(child),
+            relay: None,
+            ipc,
+            report,
+            label: match kind {
+                PlayerKind::Mpv => "MPV",
+                PlayerKind::Vlc => "VLC",
+                PlayerKind::Custom => "the custom player",
+            },
+            finished: false,
         })
     }
 
-    pub(crate) fn new(child: Child, relay: RelayHandle) -> Self {
-        Self {
-            child: Some(child),
-            _relay: relay,
-        }
+    /// Keep the loopback relay alive exactly as long as the player runs.
+    pub(crate) fn attach_relay(&mut self, relay: RelayHandle) {
+        self.relay = Some(relay);
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// Whether position/completion reports can arrive for this player.
+    pub(crate) fn progress_supported(&self) -> bool {
+        self.report.is_some()
     }
 
     pub(crate) fn running(&mut self) -> bool {
@@ -115,16 +362,59 @@ impl ExternalPlayback {
             .as_mut()
             .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_none()))
     }
-}
 
-impl Drop for ExternalPlayback {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take()
-            && child.try_wait().is_ok_and(|status| status.is_none())
-        {
+    /// Drain IPC samples into report inputs. Never blocks the UI thread.
+    pub(crate) fn poll(&mut self, now: Duration) -> Vec<PlaybackReportAction> {
+        let mut samples = Vec::new();
+        if let Some(ipc) = self.ipc.as_mut() {
+            for _ in 0..IPC_QUEUE_CAPACITY {
+                match ipc.receiver.try_recv() {
+                    Ok(IpcMessage::Sample(sample)) => samples.push(sample),
+                    Ok(IpcMessage::Closed) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        if let Some(report) = self.report.as_mut() {
+            for sample in samples {
+                actions.extend(report.observe(now, sample));
+            }
+        }
+        actions
+    }
+
+    /// Close the session once and return its final report inputs.
+    pub(crate) fn finish(&mut self, now: Duration, reason: EndReason) -> Vec<PlaybackReportAction> {
+        if self.finished {
+            return Vec::new();
+        }
+        let mut actions = self.poll(now);
+        if let Some(report) = self.report.as_mut() {
+            actions.extend(report.finish(now, reason));
+        }
+        self.finished = true;
+        if let Some(ipc) = self.ipc.as_ref() {
+            ipc.cancel.store(true, Ordering::Relaxed);
+        }
+        actions
+    }
+
+    /// User or host cancellation: report a normal stop, then end the process.
+    pub(crate) fn cancel(&mut self, now: Duration) -> Vec<PlaybackReportAction> {
+        let actions = self.finish(now, EndReason::Stopped);
+        self.kill();
+        actions
+    }
+
+    fn kill(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if child.try_wait().ok().flatten().is_none() {
             let _ = child.kill();
             // Reap off the UI thread so a hung external player cannot stall frame rendering.
-            let _ = std::thread::Builder::new()
+            let _ = thread::Builder::new()
                 .name("jetfin-external-reaper".into())
                 .spawn(move || {
                     let _ = child.wait();
@@ -133,18 +423,42 @@ impl Drop for ExternalPlayback {
     }
 }
 
+impl Drop for ExternalPlayback {
+    fn drop(&mut self) {
+        self.kill();
+        self.ipc.take();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_address(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "jetfin-ipc-test-{}-{name}.sock",
+            std::process::id()
+        ))
+    }
+
     #[test]
-    fn external_players_use_their_own_resume_flags() {
-        for (player, flag) in [
-            (Player::Mpv, "--start=42.500"),
-            (Player::Vlc, "--start-time=42.500"),
-        ] {
-            let launch = player.command(PathBuf::from("player"), Some(425_000_000));
-            assert!(launch.get_args().any(|arg| arg == flag));
-        }
+    fn a_failed_ipc_reader_start_keeps_no_progress_session() {
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = ipc_progress_after_spawn(
+            Err(std::io::Error::other("thread limit reached")),
+            receiver,
+            cancel,
+            test_address("failed"),
+        );
+        assert!(progress.is_none());
+    }
+
+    #[test]
+    fn a_started_ipc_reader_keeps_its_session() {
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = ipc_progress_after_spawn(Ok(()), receiver, cancel, test_address("started"));
+        assert!(progress.is_some());
     }
 }

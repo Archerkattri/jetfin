@@ -25,7 +25,7 @@ url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a9
 archive_name = "mpv-dev-lgpl-x86_64-20261201-git-6a98198312.7z"
 sha256 = "959c8eb3335488a296f905defac267e5257b9eb34d1fd64b07019701cdd9df6b"
 library_member = "libmpv-2.dll"
-license = "LGPL build per the upstream compile-lgpl-libmpv.patch (mpv gpl=false, FFmpeg without --enable-gpl but with --enable-version3, so LGPL-3.0); test build pending legal review L1, L2, L7"
+license = "LGPL-3.0 build per the upstream compile-lgpl-libmpv.patch (mpv gpl=false, FFmpeg without --enable-gpl but with --enable-version3); license review closed by owner 2026-11-15"
 status = "pinned"
 todo = ""
 
@@ -36,14 +36,14 @@ url = "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-01-6a9
 archive_name = "mpv-dev-lgpl-aarch64-20261201-git-6a98198312.7z"
 sha256 = "c000dc019ae55dea2e972567abafc18227c46678e4b0432f3796561bba2ac994"
 library_member = "libmpv-2.dll"
-license = "LGPL build per the upstream compile-lgpl-libmpv.patch (mpv gpl=false, FFmpeg without --enable-gpl but with --enable-version3, so LGPL-3.0); test build pending legal review L1, L2, L7"
+license = "LGPL-3.0 build per the upstream compile-lgpl-libmpv.patch (mpv gpl=false, FFmpeg without --enable-gpl but with --enable-version3); license review closed by owner 2026-11-15"
 status = "pinned"
 todo = ""
 
 [platforms.macos-universal]
 libmpv_version = "mpv v0.41.0 (41f6a645068483470267271e1d09966ca3b9f413), FFmpeg n9.0.2; Build libmpv workflow run 49066590182 at 369dab5"
-source_url = "https://github.com/Archerkattri/jellyfin-kattri/releases/tag/libmpv-v0.41.0-20261213"
-url = "https://github.com/Archerkattri/jellyfin-kattri/releases/download/libmpv-v0.41.0-20261213/kattri-libmpv-macos-universal-v0.41.0.tar.gz"
+source_url = "https://github.com/Archerkattri/jetfin/releases/tag/libmpv-v0.41.0-20261213"
+url = "https://github.com/Archerkattri/jetfin/releases/download/libmpv-v0.41.0-20261213/kattri-libmpv-macos-universal-v0.41.0.tar.gz"
 archive_name = "kattri-libmpv-macos-universal-v0.41.0.tar.gz"
 sha256 = "8538e224e9b6a948e7a2a08eb3b974e608f77f4d3a483f128d882d20ce5399dc"
 library_member = "kattri-libmpv-macos-universal-v0.41.0/libmpv.2.dylib"
@@ -53,8 +53,8 @@ todo = ""
 
 [platforms.linux-x64]
 libmpv_version = "mpv v0.41.0 (41f6a645068483470267271e1d09966ca3b9f413), FFmpeg n9.0.2 with NVDEC + HTTP; Build libmpv workflow run 49066590182 at 369dab5"
-source_url = "https://github.com/Archerkattri/jellyfin-kattri/releases/tag/libmpv-v0.41.0-20261213"
-url = "https://github.com/Archerkattri/jellyfin-kattri/releases/download/libmpv-v0.41.0-20261213/kattri-libmpv-linux-x64-v0.41.0.tar.gz"
+source_url = "https://github.com/Archerkattri/jetfin/releases/tag/libmpv-v0.41.0-20261213"
+url = "https://github.com/Archerkattri/jetfin/releases/download/libmpv-v0.41.0-20261213/kattri-libmpv-linux-x64-v0.41.0.tar.gz"
 archive_name = "kattri-libmpv-linux-x64-v0.41.0.tar.gz"
 sha256 = "aa02506be08e23222d157067fe1cf4b59bc3658adbd2e0610d53ff680957740e"
 library_member = "kattri-libmpv-linux-x64-v0.41.0/libmpv.so.2"

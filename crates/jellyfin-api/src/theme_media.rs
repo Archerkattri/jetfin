@@ -85,10 +85,8 @@ impl JellyfinClient {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::{MAX_THEME_MEDIA_ITEMS, ThemeMediaResult};
+    use crate::test_support::{params, request_url, serve_once};
     use crate::{ApiError, ClientConfig, JellyfinClient, Session, StatusCode, UserDto};
 
     fn client(base_url: &str) -> JellyfinClient {
@@ -113,64 +111,20 @@ mod tests {
         }
     }
 
-    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 2048];
-        loop {
-            let count = socket.read(&mut chunk).await.expect("read request");
-            assert_ne!(count, 0, "client closed before sending headers");
-            request.extend_from_slice(&chunk[..count]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                return String::from_utf8_lossy(&request).into_owned();
-            }
-        }
-    }
-
-    async fn serve_once(body: String) -> (JellyfinClient, tokio::task::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("write response");
-            request
-        });
-        (client(&format!("http://{address}/jellyfin")), task)
-    }
-
-    fn request_uri(request: &str) -> url::Url {
-        let target = request
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .expect("request target");
-        url::Url::parse(&format!("http://localhost{target}")).expect("request URL")
-    }
-
-    fn params(url: &url::Url) -> std::collections::HashMap<String, String> {
-        url.query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect()
-    }
-
     #[tokio::test]
     async fn requests_theme_media_for_the_authenticated_user_with_inheritance() {
-        let (client, task) = serve_once(r#"{"ThemeVideosResult":{"Items":[]}}"#.into()).await;
-        client
+        let body = r#"{"ThemeVideosResult":{"Items":[]}}"#;
+        let (address, task) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        client(&format!("http://{address}/jellyfin"))
             .theme_media(&session(), "item/id")
             .await
             .expect("theme media");
         let request = task.await.expect("server task");
-        let url = request_uri(&request);
+        let url = request_url(&request);
         assert_eq!(url.path(), "/jellyfin/Items/item%2Fid/ThemeMedia");
         assert_eq!(
             params(&url),
@@ -229,8 +183,12 @@ mod tests {
             videos.join(","),
             songs.join(",")
         );
-        let (client, task) = serve_once(body).await;
-        let result = client
+        let (address, task) = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let result = client(&format!("http://{address}/jellyfin"))
             .theme_media(&session(), "item-id")
             .await
             .expect("theme media");
@@ -243,21 +201,10 @@ mod tests {
     #[tokio::test]
     async fn preserves_not_found_and_server_errors() {
         for status in [StatusCode::NOT_FOUND, StatusCode::INTERNAL_SERVER_ERROR] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock server");
-            let address = listener.local_addr().expect("mock server address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept client");
-                let _ = read_request(&mut socket).await;
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write error response");
-            });
+            let (address, server) = serve_once(format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
 
             let result = client(&format!("http://{address}/jellyfin"))
                 .theme_media(&session(), "item-id")

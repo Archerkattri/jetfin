@@ -257,6 +257,35 @@ fn rollback_retry_after_journal_failure_keeps_the_restored_build_installed() {
 }
 
 #[test]
+fn rollback_journal_failure_is_recovered_on_next_launch_without_forgetting_target() {
+    let v = verified(NEW_VERSION, 7, NEW_BYTES);
+    let mut store = store_at_old();
+    apply_verified(&mut store, &v, "windows", "x64", NEW_BYTES).unwrap();
+    store.fail_on(Op::SetJournal);
+    assert!(matches!(
+        rollback(&mut store).unwrap_err(),
+        ApplyError::Store(_)
+    ));
+    assert_eq!(installed_version(&store), OLD_VERSION);
+    // Next launch is a fresh process; the transient journal fault is gone.
+    store.clear_failure(Op::SetJournal);
+    assert_eq!(
+        on_launch(&mut store, OLD_VERSION).unwrap(),
+        LaunchOutcome::RollbackRecovered {
+            target: NEW_VERSION.to_owned(),
+            restore_to: OLD_VERSION.to_owned(),
+        }
+    );
+    let journal = store.journal().unwrap();
+    assert!(journal.pending.is_none());
+    assert_eq!(journal.failed_targets, vec![NEW_VERSION.to_owned()]);
+    assert_eq!(
+        on_launch(&mut store, OLD_VERSION).unwrap(),
+        LaunchOutcome::Settled
+    );
+}
+
+#[test]
 fn committed_slot_does_not_prove_activation_or_health() {
     let v = verified(NEW_VERSION, 7, NEW_BYTES);
     let mut store = store_at_old();

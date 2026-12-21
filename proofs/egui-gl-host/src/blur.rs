@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use egui::Color32;
 use glow::HasContext;
+use jellyfin_egui_client::{Palette, active_palette};
 
 use crate::gl_adapter::{GlStateSnapshot, version_at_least};
 
@@ -12,18 +13,26 @@ pub(crate) struct BackdropBlur {
     pub(crate) stage_rect: egui::Rect,
 }
 
-const FROSTED_CORNER_RADIUS: u8 = 12;
+/// Shared overlay geometry so popovers, media info and cards use the same shape language.
+pub(crate) const OVERLAY_CORNER_RADIUS: u8 = 12;
+pub(crate) const OVERLAY_PADDING: i8 = 14;
 
-fn frosted_glass_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(16, 18, 22, 175)
+pub(crate) const fn overlay_margin() -> egui::Margin {
+    egui::Margin::same(OVERLAY_PADDING)
 }
 
-fn frosted_glass_fallback_fill() -> Color32 {
-    Color32::from_rgba_unmultiplied(16, 18, 22, 220)
+fn frosted_glass_fill(palette: Palette, backdrop: bool) -> Color32 {
+    let alpha = if backdrop { 232 } else { 248 };
+    Color32::from_rgba_unmultiplied(
+        palette.panel.r(),
+        palette.panel.g(),
+        palette.panel.b(),
+        alpha,
+    )
 }
 
-fn frosted_glass_border() -> Color32 {
-    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+fn frosted_glass_border(palette: Palette) -> Color32 {
+    Color32::from_rgba_unmultiplied(palette.text.r(), palette.text.g(), palette.text.b(), 34)
 }
 
 /// Paint `add_contents` inside a rounded frosted-glass frame with optional blurred video backdrop.
@@ -35,14 +44,10 @@ pub(crate) fn show_frosted_glass_frame<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let opacity = opacity.clamp(0.0, 1.0);
-    let fill = if backdrop.is_some() {
-        frosted_glass_fill()
-    } else {
-        frosted_glass_fallback_fill()
-    }
-    .gamma_multiply(opacity);
-    let border = frosted_glass_border().gamma_multiply(opacity);
-    let rounding = egui::CornerRadius::same(FROSTED_CORNER_RADIUS);
+    let palette = active_palette();
+    let fill = frosted_glass_fill(palette, backdrop.is_some()).gamma_multiply(opacity);
+    let border = frosted_glass_border(palette).gamma_multiply(opacity);
+    let rounding = egui::CornerRadius::same(OVERLAY_CORNER_RADIUS);
 
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let response = egui::Frame::new()
@@ -594,4 +599,50 @@ fn compile_shader(
         return Err(format!("blur shader compile failed: {log}"));
     }
     Ok(shader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn palette(panel: Color32, text: Color32) -> Palette {
+        let mut palette = active_palette();
+        palette.background = panel;
+        palette.panel = panel;
+        palette.raised = panel;
+        palette.hover = panel;
+        palette.active = panel;
+        palette.text = text;
+        palette.muted = text;
+        palette.accent = text;
+        palette.focus = text;
+        palette.divider = text;
+        palette.warning = text;
+        palette.danger = text;
+        palette
+    }
+
+    #[test]
+    fn frosted_glass_colors_come_from_the_active_palette() {
+        let dark = palette(
+            Color32::from_rgb(21, 21, 23),
+            Color32::from_rgb(245, 245, 247),
+        );
+        let light = palette(
+            Color32::from_rgb(245, 247, 250),
+            Color32::from_rgb(19, 22, 30),
+        );
+        let dark_fill = frosted_glass_fill(dark, true);
+        let light_fill = frosted_glass_fill(light, true);
+        assert_eq!(dark_fill, Color32::from_rgba_unmultiplied(21, 21, 23, 232));
+        assert_eq!(
+            light_fill,
+            Color32::from_rgba_unmultiplied(245, 247, 250, 232)
+        );
+        assert_ne!(frosted_glass_border(dark), frosted_glass_border(light));
+        assert_ne!(
+            frosted_glass_fill(dark, true).a(),
+            frosted_glass_fill(dark, false).a()
+        );
+    }
 }

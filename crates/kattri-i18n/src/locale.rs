@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::I18nError;
+use crate::direction::Direction;
 
 /// A locale tag: `language` or `language-REGION`. Language is lowercased, region uppercased.
 /// Accepts `-` or `_` as the separator; anything with a further subtag is rejected.
@@ -44,6 +45,19 @@ impl LocaleId {
             language: "en".to_owned(),
             region: Some("US".to_owned()),
         }
+    }
+
+    /// The CLDR right-to-left pseudo-locale, `ar-XB`, used by layout and bidi tests.
+    pub fn pseudo_rtl() -> Self {
+        Self {
+            language: "ar".to_owned(),
+            region: Some("XB".to_owned()),
+        }
+    }
+
+    /// Writing direction of this locale's likely script.
+    pub fn direction(&self) -> Direction {
+        Direction::of(self)
     }
 
     pub fn language(&self) -> &str {

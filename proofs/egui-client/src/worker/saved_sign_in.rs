@@ -85,8 +85,8 @@ pub(crate) struct SavedSignInStore {
 enum Backend {
     /// The OS credential store, opened on first use inside the worker.
     Os,
-    /// Nothing is saved or read. Used by test sinks, so tests never touch the real store.
-    #[cfg(test)]
+    /// Isolated launches and test sinks do not open the OS credential store.
+    #[cfg(any(test, debug_assertions))]
     Off,
     /// An injected store, for tests.
     #[cfg(test)]
@@ -95,6 +95,12 @@ enum Backend {
 
 impl SavedSignInStore {
     pub(crate) fn os() -> Self {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("KATTRI_DEBUG_APP_DIR").is_some() {
+            return Self {
+                backend: Backend::Off,
+            };
+        }
         Self {
             backend: Backend::Os,
         }
@@ -122,7 +128,7 @@ impl SavedSignInStore {
         operation: impl FnOnce(&mut dyn CredentialStore) -> Result<T, PlatformError>,
     ) -> Option<T> {
         let result = match &self.backend {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Backend::Off => return None,
             Backend::Os => {
                 let mut store = match OsCredentialStore::open() {
@@ -153,7 +159,7 @@ impl SavedSignInStore {
     /// Opening the OS store can take a moment (a Secret Service may prompt), so the worker asks.
     pub(crate) fn is_available(&self) -> bool {
         match &self.backend {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             Backend::Off => false,
             Backend::Os => OsCredentialStore::open().is_ok(),
             #[cfg(test)]

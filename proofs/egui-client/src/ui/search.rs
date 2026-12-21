@@ -104,6 +104,7 @@ pub(super) fn draw_with_focus_targets(
     mut result_focus: impl FnMut(usize, &BaseItemDto, egui::Response),
     mut show_all_focus: impl FnMut(usize, SearchGroup, egui::Response),
 ) -> Option<SearchAction> {
+    let colors = crate::theme::active_palette();
     let groups = group_results(results);
     let mut selected_id = None;
     let mut focus_row = 0;
@@ -120,7 +121,7 @@ pub(super) fn draw_with_focus_targets(
             ui.label(
                 egui::RichText::new(format!("{}", items.len()))
                     .size(13.0)
-                    .color(egui::Color32::from_gray(164)),
+                    .color(colors.muted),
             );
         });
         ui.add_space(6.0);
@@ -203,7 +204,7 @@ pub(super) fn draw_cards_with_focus_targets(
             ui.label(
                 egui::RichText::new(format!("{}", items.len()))
                     .size(13.0)
-                    .color(egui::Color32::from_gray(164)),
+                    .color(colors.muted),
             );
         });
         ui.add_space(8.0);

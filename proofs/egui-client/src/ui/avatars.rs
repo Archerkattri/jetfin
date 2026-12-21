@@ -41,9 +41,9 @@ pub(crate) fn local_avatar_pack_dir(pack: &str) -> Option<std::path::PathBuf> {
     if safe_pack.is_empty() {
         return None;
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", windows)))]
     let dirs = directories::ProjectDirs::from("", "Jellyfin", "Kattri")?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows))]
     let dirs = kattri_platform::app_dirs::AppDirs::get()?;
     Some(dirs.data_local_dir().join("avatars").join(safe_pack))
 }
@@ -213,6 +213,7 @@ pub(crate) fn paint_avatar(
     custom_texture: Option<&TextureHandle>,
     rounding: f32,
 ) {
+    let colors = crate::theme::active_palette();
     let radius = CornerRadius::same(rounding.round().clamp(0.0, 255.0) as u8);
     if let Some(tex) = custom_texture {
         painter.image(
@@ -224,7 +225,7 @@ pub(crate) fn paint_avatar(
         painter.rect_stroke(
             rect,
             radius,
-            Stroke::new(1.0, Color32::from_white_alpha(40)),
+            Stroke::new(1.0, colors.divider),
             egui::StrokeKind::Inside,
         );
         return;
@@ -459,7 +460,7 @@ pub(crate) fn paint_avatar(
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, Color32::from_white_alpha(38)),
+        Stroke::new(1.0, colors.divider),
         egui::StrokeKind::Inside,
     );
 }
@@ -483,18 +484,26 @@ pub(crate) fn avatar_card(
         custom_texture,
         14.0,
     );
-    if response.hovered() || response.has_focus() {
+    let colors = crate::theme::active_palette();
+    if response.has_focus() {
         ui.painter().rect_stroke(
             tile_rect.expand(2.0),
-            CornerRadius::same(16),
-            Stroke::new(2.5, Color32::WHITE),
+            crate::theme::corner_radius(crate::theme::RADIUS_CARD + 2.0),
+            Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
+            egui::StrokeKind::Outside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_stroke(
+            tile_rect.expand(2.0),
+            crate::theme::corner_radius(crate::theme::RADIUS_CARD + 2.0),
+            Stroke::new(1.5, colors.accent),
             egui::StrokeKind::Outside,
         );
     }
     let label_color = if response.hovered() || response.has_focus() {
-        Color32::WHITE
+        colors.text
     } else {
-        Color32::from_gray(190)
+        colors.muted
     };
     ui.painter().text(
         Pos2::new(rect.center().x, tile_rect.bottom() + 14.0),

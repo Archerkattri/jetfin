@@ -64,6 +64,35 @@ impl ReportHandoff {
         true
     }
 
+    /// Queue actions the caller already produced (for example from an
+    /// external player's report adapter) under the same bounded policy.
+    /// A full buffer keeps the terminal Stop by evicting the oldest queued
+    /// Progress instead of dropping the Stop.
+    pub(crate) fn push_actions(&mut self, actions: impl IntoIterator<Item = PlaybackReportAction>) {
+        for action in actions {
+            if self.pending.len() >= self.capacity {
+                let evicted = matches!(action, PlaybackReportAction::Stopped(_))
+                    .then(|| {
+                        self.pending
+                            .iter()
+                            .position(|queued| matches!(queued, PlaybackReportAction::Progress(_)))
+                    })
+                    .flatten();
+                match evicted {
+                    Some(index) => {
+                        self.pending.remove(index);
+                        self.refused_updates = self.refused_updates.saturating_add(1);
+                    }
+                    None => {
+                        self.refused_updates = self.refused_updates.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+            self.pending.push_back(action);
+        }
+    }
+
     pub(crate) fn flush(
         &mut self,
         now: Duration,

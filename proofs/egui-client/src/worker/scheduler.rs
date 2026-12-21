@@ -12,6 +12,8 @@ use super::{
 
 pub(super) const CONTROL_CAPACITY: usize = 32;
 const DISCONNECT_CAPACITY: usize = 32;
+const REPORT_CAPACITY: usize = 32;
+const UPDATE_CAPACITY: usize = 2;
 pub(super) const READ_CAPACITY: usize = 24;
 pub(super) const ARTWORK_CAPACITY: usize = 24;
 pub(super) const EVENT_CAPACITY: usize = 32;
@@ -51,8 +53,10 @@ pub struct WorkerShutdownReport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lane {
     Control,
+    Report,
     Read,
     Artwork,
+    Update,
 }
 
 #[derive(Clone, Copy)]
@@ -77,12 +81,16 @@ impl Ticket {
 struct Queued {
     command: WorkerCommand,
     ticket: Ticket,
+    sequence: u64,
 }
 
 struct QueueState {
     controls: VecDeque<Queued>,
+    reports: VecDeque<Queued>,
     reads: VecDeque<Queued>,
     artwork: VecDeque<Queued>,
+    updates: VecDeque<Queued>,
+    next_sequence: u64,
     active_photo_requests: HashSet<u64>,
     cancelled_photo_requests: HashSet<u64>,
     versions: [u64; READ_KEYS],
@@ -95,8 +103,11 @@ impl Default for QueueState {
     fn default() -> Self {
         Self {
             controls: VecDeque::new(),
+            reports: VecDeque::new(),
             reads: VecDeque::new(),
             artwork: VecDeque::new(),
+            updates: VecDeque::new(),
+            next_sequence: 0,
             active_photo_requests: HashSet::new(),
             cancelled_photo_requests: HashSet::new(),
             versions: [0; READ_KEYS],
@@ -166,6 +177,17 @@ impl WorkerCommand {
                 result: Err(message),
             }),
             Self::DownloadsOpen { .. } => Some(WorkerEvent::DownloadsOpenFailed { message }),
+            // Local playback is cancelled like any ordered command, but the page still
+            // needs an answer so it does not wait forever for a ready event.
+            Self::DownloadPlay {
+                request_id,
+                item_id,
+                ..
+            } => Some(WorkerEvent::DownloadPlayFailed {
+                request_id: *request_id,
+                item_id: item_id.clone(),
+                message,
+            }),
             Self::SetPlayed {
                 request_id,
                 item_id,
@@ -175,6 +197,22 @@ impl WorkerCommand {
                 item_id: item_id.clone(),
                 message,
             }),
+            Self::PlayedOfflineRecord {
+                request_id,
+                item_id,
+                ..
+            } => Some(WorkerEvent::PlayedOfflineFailed {
+                request_id: *request_id,
+                item_id: Some(item_id.clone()),
+                message,
+            }),
+            Self::PlayedOfflineReconcile { request_id, .. } => {
+                Some(WorkerEvent::PlayedOfflineFailed {
+                    request_id: *request_id,
+                    item_id: None,
+                    message,
+                })
+            }
             Self::SetFavorite {
                 request_id,
                 item_id,
@@ -323,6 +361,16 @@ impl WorkerCommand {
             | Self::MetadataThumbnail { .. }
             | Self::GetTrickplayTile { .. } => Lane::Artwork,
 
+            // A linked read holds no shared session state and is cancellable
+            // like any other read, but it has no single read key: several
+            // servers can be in flight for one catalog page.
+            Self::LinkedRead { .. } => Lane::Read,
+            Self::ReportPlayback { .. } | Self::PlayedOfflineReconcile { .. } => Lane::Report,
+            Self::ApplyUpdate { .. }
+            | Self::RollbackUpdate { .. }
+            | Self::InstallRelease { .. }
+            | Self::ReconcileUpdate { .. }
+            | Self::MarkUpdateHealthy { .. } => Lane::Update,
             command if command.read_key().is_some() => Lane::Read,
             _ => Lane::Control,
         }
@@ -383,6 +431,11 @@ impl CommandQueue {
                     return Err(WorkerSubmitError::Busy);
                 }
             }
+            Lane::Report => {
+                if state.reports.len() >= REPORT_CAPACITY {
+                    return Err(WorkerSubmitError::Busy);
+                }
+            }
             Lane::Read => {
                 if state.reads.len() >= READ_CAPACITY
                     && !state.reads.iter().any(|entry| entry.ticket.key == key)
@@ -394,6 +447,10 @@ impl CommandQueue {
                 return Err(WorkerSubmitError::Busy);
             }
             Lane::Artwork => {}
+            Lane::Update if state.updates.len() >= UPDATE_CAPACITY => {
+                return Err(WorkerSubmitError::Busy);
+            }
+            Lane::Update => {}
         }
         if command.is_boundary() {
             state.session_epoch = state.session_epoch.next();
@@ -406,6 +463,8 @@ impl CommandQueue {
         } else {
             0
         };
+        let sequence = state.next_sequence;
+        state.next_sequence = state.next_sequence.wrapping_add(1);
         let queued = Queued {
             command,
             ticket: Ticket {
@@ -415,11 +474,14 @@ impl CommandQueue {
                 epoch: state.epoch,
                 session_epoch: state.session_epoch,
             },
+            sequence,
         };
         match lane {
             Lane::Control => state.controls.push_back(queued),
+            Lane::Report => state.reports.push_back(queued),
             Lane::Read => state.reads.push_back(queued),
             Lane::Artwork => state.artwork.push_back(queued),
+            Lane::Update => state.updates.push_back(queued),
         }
         drop(state);
         self.wake.notify_one();
@@ -435,8 +497,10 @@ impl CommandQueue {
         };
         let mut commands = Vec::new();
         commands.extend(state.controls.drain(..).map(|queued| queued.command));
+        commands.extend(state.reports.drain(..).map(|queued| queued.command));
         commands.extend(state.reads.drain(..).map(|queued| queued.command));
         commands.extend(state.artwork.drain(..).map(|queued| queued.command));
+        commands.extend(state.updates.drain(..).map(|queued| queued.command));
         commands
     }
 
@@ -456,12 +520,15 @@ impl CommandQueue {
 
     pub(super) fn cancel_navigation_reads(&self) {
         if let Ok(mut state) = self.state.lock() {
-            for key in [1, 2, 8, 9, 10, 11] {
+            for key in [1, 2, 8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26] {
                 state.versions[key] = state.versions[key].wrapping_add(1);
             }
-            state
-                .reads
-                .retain(|entry| !matches!(entry.ticket.key, Some(1 | 2 | 8 | 9 | 10 | 11)));
+            state.reads.retain(|entry| {
+                !matches!(
+                    entry.ticket.key,
+                    Some(1 | 2 | 8 | 9 | 10 | 11 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26)
+                )
+            });
         }
         self.wake.notify_one();
     }
@@ -556,8 +623,10 @@ impl CommandQueue {
         let mut state = self.state.lock().ok()?;
         let queued = match lane {
             Lane::Control => state.controls.pop_front(),
+            Lane::Report => state.reports.pop_front(),
             Lane::Read => state.reads.pop_front(),
             Lane::Artwork => state.artwork.pop_front(),
+            Lane::Update => state.updates.pop_front(),
         };
         if let Some(request_id) = queued
             .as_ref()
@@ -605,13 +674,63 @@ impl CommandQueue {
         self.state.lock().map_or(0, |state| state.controls.len())
     }
 
+    fn report_len(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.reports.len())
+    }
+
+    fn update_len(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.updates.len())
+    }
+
+    fn control_ready(&self, active_report_sequence: Option<u64>) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| match state.controls.front() {
+                Some(front) if front.command.is_boundary() => {
+                    !state
+                        .reports
+                        .iter()
+                        .any(|entry| entry.sequence < front.sequence)
+                        && active_report_sequence.is_none_or(|sequence| sequence > front.sequence)
+                }
+                _ => true,
+            })
+    }
+
+    fn pop_report(&self, active_boundary: bool) -> Option<Queued> {
+        if active_boundary {
+            return None;
+        }
+        let mut state = self.state.lock().ok()?;
+        let front_sequence = state.reports.front()?.sequence;
+        let boundary_sequence = state
+            .controls
+            .iter()
+            .find(|entry| entry.command.is_boundary())
+            .map(|entry| entry.sequence);
+        if boundary_sequence.is_some_and(|boundary| front_sequence > boundary) {
+            return None;
+        }
+        state.reports.pop_front()
+    }
+
     fn take_disconnect(&self) -> Option<(bool, Vec<Queued>)> {
         let mut state = self.state.lock().ok()?;
         let position = state
             .controls
             .iter()
             .position(|entry| matches!(entry.command, WorkerCommand::Disconnect { .. }))?;
-        let cancelled = state.controls.drain(..position).collect();
+        let disconnect_sequence = state.controls.get(position)?.sequence;
+        let mut cancelled: Vec<Queued> = state.controls.drain(..position).collect();
+        let mut remaining_reports = VecDeque::new();
+        while let Some(entry) = state.reports.pop_front() {
+            if entry.sequence < disconnect_sequence {
+                cancelled.push(entry);
+            } else {
+                remaining_reports.push_back(entry);
+            }
+        }
+        state.reports = remaining_reports;
         let WorkerCommand::Disconnect { forget_saved } = state.controls.pop_front()?.command else {
             return None;
         };
@@ -621,8 +740,10 @@ impl CommandQueue {
     #[cfg(test)]
     pub(super) fn recv(&self) -> Result<WorkerCommand, ()> {
         self.pop(Lane::Control)
+            .or_else(|| self.pop(Lane::Report))
             .or_else(|| self.pop(Lane::Read))
             .or_else(|| self.pop(Lane::Artwork))
+            .or_else(|| self.pop(Lane::Update))
             .map(|entry| entry.command)
             .ok_or(())
     }
@@ -639,6 +760,7 @@ fn home_row_read_key(row: HomeRowKind) -> usize {
 
 struct Active {
     ticket: Ticket,
+    sequence: u64,
     abort: AbortHandle,
     boundary: bool,
     invalidation: u64,
@@ -679,17 +801,20 @@ async fn run_with_grace(
         notified.as_mut().enable();
         if queue.closing() && closing_at.is_none() {
             closing_at = Some(tokio::time::Instant::now() + grace);
+            events.cancel_subtitle_tasks();
         }
         if let Some((forget_saved, cancelled)) = queue.take_disconnect() {
             // A local sign-out is an explicit cancellation boundary, not queue
             // pressure. Acknowledge every affected ordered HTTP operation.
             invalidation = invalidation.wrapping_add(1);
+            events.cancel_subtitle_tasks();
             state.clear_authentication(forget_saved);
             read_state.clear_authentication(forget_saved);
-            for job in active
-                .values_mut()
-                .filter(|job| !job.ticket.is_process_read())
-            {
+            for job in active.values_mut().filter(|job| {
+                !job.ticket.is_process_read()
+                    && job.ticket.lane != Lane::Update
+                    && !job.abort.is_finished()
+            }) {
                 job.abort.abort();
                 job.disconnected = true;
                 if let Some(event) = job.cancellation.take() {
@@ -711,11 +836,76 @@ async fn run_with_grace(
             }
         }
         for job in active.values() {
-            if job.ticket.lane != Lane::Control && !queue.current(job.ticket) {
+            if matches!(job.ticket.lane, Lane::Read | Lane::Artwork) && !queue.current(job.ticket) {
                 job.abort.abort();
             }
         }
+        let active_boundary = active.values().any(|job| job.boundary);
+        if !active.values().any(|job| job.ticket.lane == Lane::Report)
+            && let Some(queued) = queue.pop_report(active_boundary)
+        {
+            let cancellation = queued.command.cancellation_event(true);
+            let mut command_state = read_state.read_snapshot();
+            let sink = events.for_request(queued.ticket.session_epoch);
+            let device = device_id.clone();
+            let abort = jobs.spawn(async move {
+                let authenticated = command_state.session.is_some();
+                execute_command(queued.command, &mut command_state, &sink, &device).await;
+                let reauthentication = authenticated
+                    && (command_state.session.is_none() || sink.authentication_expired());
+                Completed {
+                    state: command_state,
+                    reauthentication,
+                }
+            });
+            active.insert(
+                abort.id(),
+                Active {
+                    ticket: queued.ticket,
+                    sequence: queued.sequence,
+                    abort,
+                    boundary: false,
+                    invalidation,
+                    cancellation,
+                    disconnected: false,
+                    photo_request_id: None,
+                },
+            );
+        }
+        if !active.values().any(|job| job.ticket.lane == Lane::Update)
+            && let Some(queued) = queue.pop(Lane::Update)
+        {
+            let cancellation = queued.command.cancellation_event(true);
+            let mut command_state = read_state.read_snapshot();
+            let sink = events.for_request(queued.ticket.session_epoch);
+            let device = device_id.clone();
+            let abort = jobs.spawn(async move {
+                execute_command(queued.command, &mut command_state, &sink, &device).await;
+                Completed {
+                    state: command_state,
+                    reauthentication: false,
+                }
+            });
+            active.insert(
+                abort.id(),
+                Active {
+                    ticket: queued.ticket,
+                    sequence: queued.sequence,
+                    abort,
+                    boundary: false,
+                    invalidation,
+                    cancellation,
+                    disconnected: false,
+                    photo_request_id: None,
+                },
+            );
+        }
+        let active_report_sequence = active
+            .values()
+            .find(|job| job.ticket.lane == Lane::Report)
+            .map(|job| job.sequence);
         if !active.values().any(|job| job.ticket.lane == Lane::Control)
+            && queue.control_ready(active_report_sequence)
             && let Some(queued) = queue.pop(Lane::Control)
         {
             let boundary = queued.command.is_boundary();
@@ -742,6 +932,7 @@ async fn run_with_grace(
                 abort.id(),
                 Active {
                     ticket: queued.ticket,
+                    sequence: queued.sequence,
                     abort,
                     boundary,
                     invalidation,
@@ -798,6 +989,7 @@ async fn run_with_grace(
                         abort.id(),
                         Active {
                             ticket: queued.ticket,
+                            sequence: queued.sequence,
                             abort,
                             boundary: false,
                             invalidation,
@@ -809,7 +1001,12 @@ async fn run_with_grace(
                 }
             }
         }
-        if closing_at.is_some() && active.is_empty() && queue.control_len() == 0 {
+        if closing_at.is_some()
+            && active.is_empty()
+            && queue.control_len() == 0
+            && queue.report_len() == 0
+            && queue.update_len() == 0
+        {
             return WorkerShutdownReport::default();
         }
         let deadline =
@@ -820,7 +1017,9 @@ async fn run_with_grace(
                 match result {
                     Some(Ok((id, completed))) => if let Some(job) = active.remove(&id) {
                         queue.finish_photo_request(job.photo_request_id);
-                        let current = !job.disconnected && (job.ticket.lane == Lane::Control || queue.current(job.ticket));
+                        let current = !job.disconnected
+                            && (matches!(job.ticket.lane, Lane::Control | Lane::Update)
+                                || queue.current(job.ticket));
                         if completed.reauthentication && current && queue.current_session(job.ticket.session_epoch) {
                             invalidation = invalidation.wrapping_add(1);
                             queue.cancel_reads();
@@ -838,7 +1037,21 @@ async fn run_with_grace(
                         queue.finish_photo_request(job.as_ref().and_then(|job| job.photo_request_id));
                         if !error.is_cancelled() {
                             queue.shutdown();
-                            let abandoned = queue.control_len() + usize::from(job.is_some_and(|job| job.ticket.lane == Lane::Control));
+                            let abandoned = queue.control_len()
+                                + queue.report_len()
+                                + queue.update_len()
+                                + active
+                                    .values()
+                                    .filter(|job| {
+                                        matches!(
+                                            job.ticket.lane,
+                                            Lane::Control | Lane::Report | Lane::Update
+                                        )
+                                    })
+                                    .count()
+                                + usize::from(job.is_some_and(|job| {
+                                    matches!(job.ticket.lane, Lane::Control | Lane::Report | Lane::Update)
+                                }));
                             jobs.abort_all();
                             return WorkerShutdownReport { abandoned_commands: abandoned, worker_panicked: true };
                         }
@@ -847,7 +1060,13 @@ async fn run_with_grace(
                 }
             },
             _ = tokio::time::sleep_until(deadline), if closing_at.is_some() => {
-                let abandoned_commands = queue.control_len() + active.values().filter(|job| job.ticket.lane == Lane::Control).count();
+                let abandoned_commands = queue.control_len()
+                    + queue.report_len()
+                    + queue.update_len()
+                    + active
+                        .values()
+                        .filter(|job| matches!(job.ticket.lane, Lane::Control | Lane::Report | Lane::Update))
+                        .count();
                 jobs.abort_all();
                 while jobs.join_next().await.is_some() {}
                 return WorkerShutdownReport { abandoned_commands, worker_panicked: false };
@@ -1259,6 +1478,8 @@ mod photo_cancellation_tests {
             )
         } else if path.contains("/PlaybackInfo") {
             ("200 OK", r#"{"MediaSources":[]}"#)
+        } else if path.contains("/Sessions/Playing") {
+            ("204 No Content", "")
         } else if path.contains("/Items") && !path.contains("/Images/") {
             (
                 "200 OK",
@@ -1591,6 +1812,7 @@ mod photo_cancellation_tests {
             play_method: jellyfin_api::PlayMethod::DirectPlay,
             start_time_ticks: None,
             burn_in_subtitles: false,
+            subtitle_stream_index_override: None,
             live_device_profile: None,
             live_tune_started_at: None,
         };
@@ -1665,6 +1887,99 @@ mod photo_cancellation_tests {
         .await;
 
         read_gate.release();
+        queue.shutdown();
+        let report = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("scheduler shut down")
+            .expect("scheduler task joined");
+        assert_eq!(report, WorkerShutdownReport::default());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_playback_report_does_not_block_playback_info_or_prepare() {
+        let mut fixture = PhotoFixture::start();
+        let report_gate = fixture.gate("Sessions/Playing");
+        let queue = Arc::new(CommandQueue::default());
+        let (event_sender, mut events) = tokio_mpsc::channel(EVENT_CAPACITY);
+        let sink = WorkerSink::for_test(event_sender);
+        let worker = tokio::spawn(run_with_grace(
+            queue.clone(),
+            sink,
+            "report-lane-playback-test".into(),
+            Duration::from_secs(2),
+        ));
+
+        queue
+            .send(WorkerCommand::Connect {
+                request_id: 1,
+                server_url: fixture.url.clone(),
+                username: "fixture".into(),
+                password: zeroize::Zeroizing::new("fixture".into()),
+                allow_insecure_remote_http: false,
+                saved: crate::worker::SavedSignInRequest::not_remembered(),
+            })
+            .expect("enqueue fixture connection");
+        next_matching_event(&mut events, "fixture catalog", |event| {
+            matches!(event, WorkerEvent::ItemsLoaded { request_id: 1, .. })
+        })
+        .await;
+
+        queue
+            .send(WorkerCommand::ReportPlayback {
+                request_id: 40,
+                action: kattri_client_core::playback_reporting::PlaybackReportAction::Started(
+                    jellyfin_api::PlaybackProgressInfo::new("report-item"),
+                ),
+            })
+            .expect("enqueue slow playback report");
+        next_path(
+            &mut fixture.requests,
+            "Sessions/Playing",
+            &queue,
+            &fixture.state,
+        )
+        .await;
+
+        queue
+            .send(WorkerCommand::PlaybackInfo {
+                request_id: 41,
+                epoch: Epoch::NONE,
+                item_id: "play-item".into(),
+                is_audio: false,
+                request: Box::new(jellyfin_api::PlaybackInfoRequest::default()),
+            })
+            .expect("enqueue PlaybackInfo while report is held");
+        next_matching_event(&mut events, "PlaybackInfo while report held", |event| {
+            matches!(
+                event,
+                WorkerEvent::PlaybackInfoLoaded { request_id: 41, .. }
+            )
+        })
+        .await;
+
+        queue
+            .send(WorkerCommand::PreparePlayback {
+                request_id: 42,
+                negotiation_id: 41,
+                item_id: "play-item".into(),
+                source_index: 0,
+                play_method: jellyfin_api::PlayMethod::DirectPlay,
+                start_time_ticks: None,
+                burn_in_subtitles: false,
+                subtitle_stream_index_override: None,
+                live_device_profile: None,
+                live_tune_started_at: None,
+            })
+            .expect("enqueue PreparePlayback while report is held");
+        next_matching_event(&mut events, "PreparePlayback while report held", |event| {
+            matches!(
+                event,
+                WorkerEvent::PlaybackPrepareFailed { request_id: 42, .. }
+            )
+        })
+        .await;
+
+        report_gate.release();
         queue.shutdown();
         let report = tokio::time::timeout(Duration::from_secs(5), worker)
             .await

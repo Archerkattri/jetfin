@@ -9,8 +9,12 @@
 //! Placeholders are `{name}`; `{{` and `}}` render as literal braces. Substituted values are
 //! inserted literally and never re-scanned.
 //!
+//! Direction is data here, rendering is not: [`Direction`] is derived from the locale, and the
+//! bidi isolate and mirror helpers keep mixed runs displayable. Mirroring actual layouts and
+//! shaping right-to-left text stays the UI toolkit's job.
+//!
 //! Not in this crate: Fluent (`.ftl`) and plural rules, locale detection from the OS, locale
-//! formatting of dates and numbers (English-only for now), and right-to-left layout.
+//! formatting of dates and numbers (English-only for now), and text shaping.
 
 #![cfg_attr(
     not(test),
@@ -24,8 +28,10 @@
 
 pub mod access;
 mod catalog;
+pub mod direction;
 pub mod ids;
 mod locale;
+mod pseudo;
 mod template;
 mod translator;
 
@@ -33,7 +39,12 @@ use std::fmt;
 
 pub use access::{AccessibleName, CONTROLS, ControlName, accessible_names};
 pub use catalog::Catalog;
+pub use direction::{
+    Direction, FSI, LRI, LRM, PDI, RLI, RLM, RTL_LANGUAGES, is_rtl_language, isolate,
+    isolate_embedded, mirror_char, mirror_text, strip_isolates,
+};
 pub use locale::LocaleId;
+pub use pseudo::{PSEUDO_RTL_TAG, pseudo_rtl, pseudo_rtl_catalog, pseudo_rtl_text};
 pub use template::{Rendered, TemplateError, render, validate};
 pub use translator::{MISSING_TEXT, Translator};
 

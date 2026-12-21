@@ -3,7 +3,7 @@
 
 use kattri_client_core::downloads::{DownloadSnapshot, DownloadState, Validators};
 use kattri_downloads::manifest::{Manifest, ManifestInput, read, write_atomic};
-use kattri_downloads::verify::Verification;
+use kattri_downloads::verify::{ContentDigest, Verification};
 use kattri_settings::guard::{is_secret_like_key, is_secret_like_value};
 
 const SENTINEL_TOKEN: &str = "SENTINEL-TOKEN-7f3a";
@@ -25,6 +25,12 @@ fn sentinel_manifest(title: Option<&str>) -> Manifest {
         expected_total_length: Some(1024),
         durable_offset: 1024,
     };
+    let content_digest = ContentDigest::parse(
+        "sha256",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        1024,
+    )
+    .expect("digest");
     Manifest::build(&ManifestInput {
         server_id: "server-uuid-1",
         item_id: "item-42",
@@ -33,6 +39,7 @@ fn sentinel_manifest(title: Option<&str>) -> Manifest {
         temp_name: Some("0123456789abcdef.part"),
         final_name: Some("item-42.mkv"),
         verification: Some(Verification::Unverified),
+        content_digest: Some(&content_digest),
         failed: false,
         added_at: 1_700_000_000,
     })

@@ -5,13 +5,19 @@
 //! method waits for network I/O.
 //!
 //! The job list is one JSON file in the downloads folder that the caller passes to
-//! [`DownloadManager::open`] (see [`JOB_LIST_FILE`]). An entry holds the item ID, the server ID
-//! and the job's [`PersistedDownload`] record. It never holds the token, the `Authorization`
-//! header or the upstream URL. The URL is rebuilt from the base URL the caller passes to
-//! `start` and `resume`. Both validate the base URL with the driver's default transport
-//! policy: a plain-HTTP base is accepted only for loopback, private-network and link-local
-//! hosts. The explicit [`crate::driver::InsecureHttpPolicy::AllowRemote`] opt-in is not
-//! wired through this manager.
+//! [`DownloadManager::open`] (see [`JOB_LIST_FILE`]). An entry holds the item ID, the server
+//! and user IDs and the job's [`PersistedDownload`] record. It never holds the token, the
+//! `Authorization` header or the upstream URL. The URL is rebuilt from the base URL the caller
+//! passes to `start` and `resume`. Both validate the base URL with the driver's default
+//! transport policy: a plain-HTTP base is accepted only for loopback, private-network and
+//! link-local hosts. The explicit [`crate::driver::InsecureHttpPolicy::AllowRemote`] opt-in is
+//! not wired through this manager.
+//!
+//! Item IDs are unique only inside one server, and one server can have several users with
+//! different library access. A job therefore records its [`DownloadOwner`] (server and user),
+//! and playback admission takes the owner the caller is acting for. A job with no saved user
+//! is refused, never assigned to whoever asks. The downloads folder is the profile boundary:
+//! two profiles have separate folders and separate job lists.
 //!
 //! A transfer owns its job while it runs, so [`JobView::running`] is true and the other fields
 //! show what the transfer last returned. Live byte progress is not reported here.
@@ -19,9 +25,10 @@
 //! Recovery: a process crash keeps the OS page cache and the last atomic snapshot is visible;
 //! a power loss can lose a Windows directory rename. The next `open` keeps the newer record and
 //! ignores an older one. A terminal snapshot is never cleared before the job list proves the
-//! result; a list-save error is retrievable from [`Self::take_background_error`].
+//! result; a list-save error is retrievable from [`Self::take_background_error`]. Corrupt
+//! partial files are kept in the bounded `quarantine` folder instead of being deleted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -39,10 +46,10 @@ use crate::driver::{
     DriverConfig, DriverError, FailureReason, OriginalFileRequest, Outcome, RequestAuth, Transfer,
     TransferProgress,
 };
-use crate::fs::{FsError, TempStore};
+use crate::fs::{FsError, QUARANTINE_SUBDIR, QuarantineStore, TempStore};
 use crate::messages::Notice;
 use crate::persist::{PersistError, PersistedDownload};
-use crate::verify::Verification;
+use crate::verify::{ContentDigest, DigestCheck, Verification};
 
 /// Name of the job list file inside the downloads folder.
 pub const JOB_LIST_FILE: &str = "download-jobs.json";
@@ -73,6 +80,8 @@ pub enum ManagerError {
     ListTooLarge,
     #[error("server ID must be 1 to 64 ASCII letters, digits or '-'")]
     InvalidServerId,
+    #[error("user ID must be 1 to 64 ASCII letters, digits or '-'")]
+    InvalidUserId,
     #[error("this item already has an active or completed download")]
     AlreadyTracked,
     #[error("no download exists for this item")]
@@ -85,14 +94,63 @@ pub enum ManagerError {
     NotResumable,
     #[error("this download belongs to a different server")]
     ServerMismatch,
+    #[error("this download belongs to a different user")]
+    UserMismatch,
+    #[error("this download has no saved user, so its owner cannot be proven")]
+    OwnerUnknown,
     #[error("the transfer thread could not be started")]
     ThreadStart,
+    #[error("this downloads folder is already open in another instance")]
+    AlreadyOpen,
+}
+
+/// The server and user that own a saved download.
+///
+/// A Jellyfin item ID is unique only inside one server, and one server can have several
+/// users with different library access. Both parts are therefore required, and both are
+/// validated like the IDs in the job list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadOwner {
+    server_id: String,
+    user_id: String,
+}
+
+impl DownloadOwner {
+    /// Builds a validated owner. The caller takes both IDs from the live session, or from
+    /// the saved row when there is no session.
+    pub fn new(
+        server_id: impl Into<String>,
+        user_id: impl Into<String>,
+    ) -> Result<Self, ManagerError> {
+        let server_id = server_id.into();
+        let user_id = user_id.into();
+        if !is_valid_id(&server_id) {
+            return Err(ManagerError::InvalidServerId);
+        }
+        if !is_valid_id(&user_id) {
+            return Err(ManagerError::InvalidUserId);
+        }
+        Ok(Self { server_id, user_id })
+    }
+
+    pub fn server_id(&self) -> &str {
+        &self.server_id
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.user_id
+    }
 }
 
 /// What the UI shows for one job. Copied out of the manager, so it holds no handles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobView {
     pub item_id: String,
+    /// The server that started this job. Saved across restarts.
+    pub server_id: String,
+    /// The user that started this job, or `None` for a job saved before user
+    /// ownership was recorded.
+    pub user_id: Option<String>,
     /// The state the transfer last returned. While `running`, the live state is not visible.
     pub state: DownloadState,
     pub running: bool,
@@ -111,15 +169,69 @@ pub struct JobView {
 pub struct CommittedArtifact {
     pub path: PathBuf,
     pub verification: Verification,
+    /// Local digest saved by the committing transfer or restored from the job list.
+    /// `None` for an older job that has none: no local integrity evidence, which never
+    /// means the server verified it.
+    pub content_digest: Option<ContentDigest>,
+}
+
+/// A committed download that passed the offline playback checks.
+///
+/// The path is the manager's managed temp file (still with its `.part` suffix), so the caller
+/// treats it as an artifact and never chooses a final filename. Resolving it reads only this
+/// profile's downloads folder: no server address, session or credential is involved, which is
+/// what lets it work while disconnected.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlayableDownload {
+    pub item_id: String,
+    /// The saved server owner of these bytes.
+    pub server_id: String,
+    /// The saved user owner of these bytes.
+    pub user_id: String,
+    pub path: PathBuf,
+    pub verification: Verification,
+    /// Local digest that was checked, when one was available. `None` means the file played
+    /// with no local integrity evidence; it never means the server verified it.
+    pub content_digest: Option<ContentDigest>,
+    pub length: u64,
+}
+
+/// Why a saved download cannot be played offline.
+///
+/// The variants are distinct so the caller can give an explicit reason instead of treating
+/// every refusal as "not ready". They carry no path, URL, token or server name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PlaybackRefusal {
+    #[error("no download exists for this item")]
+    UnknownItem,
+    #[error("the download is still running")]
+    Running,
+    #[error("the download is not complete (state {state:?})")]
+    Incomplete { state: DownloadState },
+    #[error("the downloaded file is missing")]
+    MissingFile,
+    #[error("the downloaded file is damaged")]
+    CorruptFile,
+    #[error("the downloaded file is outside this profile")]
+    OutsideProfile,
+    #[error("this download belongs to a different server")]
+    ServerMismatch,
+    #[error("this download belongs to a different user")]
+    UserMismatch,
+    #[error("this download has no saved user, so its owner cannot be proven")]
+    OwnerUnknown,
 }
 
 /// One job as the manager keeps it in memory.
 struct Entry {
     server_id: String,
+    /// `None` only for a job saved before user ownership was recorded.
+    user_id: Option<String>,
     job: DownloadJob,
     temp_name: Option<String>,
     notice: Option<Notice>,
     verification: Option<Verification>,
+    content_digest: Option<ContentDigest>,
     failure: Option<FailureReason>,
     /// Set while a transfer thread owns the job. Requesting a pause sets this flag.
     pause: Option<Arc<AtomicBool>>,
@@ -140,6 +252,7 @@ pub struct DownloadManager {
     driver: DriverConfig,
     recovered: Option<PathBuf>,
     dir: PathBuf,
+    _instance_lock: File,
 }
 
 impl DownloadManager {
@@ -150,23 +263,43 @@ impl DownloadManager {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, ManagerError> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("downloads.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(ManagerError::AlreadyOpen),
+            Err(std::fs::TryLockError::Error(error)) => return Err(ManagerError::Io(error)),
+        }
         let store = TempStore::new(dir.join(TEMP_SUBDIR));
         store.ensure_dir()?;
-        let driver = with_volume_check(DriverConfig::new(store)?);
+        let quarantine = QuarantineStore::new(dir.join(QUARANTINE_SUBDIR));
         let list_path = dir.join(JOB_LIST_FILE);
         let (mut jobs, recovered) = load_list(&list_path)?;
         // A crash between job-list writes leaves a newer per-job snapshot on disk. Apply it
         // so a restart resumes from the last durable offset instead of re-downloading.
         restore_snapshots(&dir, &mut jobs);
+        let sweep_error = sweep_orphans(&dir, &store, &jobs)
+            .err()
+            .map(ManagerError::Io);
+        // Retention is enforced on every open, so a crash between quarantines cannot leave
+        // the folder over its count or byte bounds.
+        let quarantine_error = quarantine.prune().err().map(ManagerError::Fs);
+        let mut driver = with_volume_check(DriverConfig::new(store)?);
+        driver.quarantine = Some(quarantine);
         Ok(Self {
             shared: Arc::new(Mutex::new(Shared {
                 list_path,
                 jobs,
-                background_error: None,
+                background_error: sweep_error.or(quarantine_error),
             })),
             driver,
             recovered,
             dir,
+            _instance_lock: lock,
         })
     }
 
@@ -175,20 +308,18 @@ impl DownloadManager {
         self.recovered.as_deref()
     }
 
-    /// Starts a new download of `item_id` from `base` (the server root URL). Returns once the
-    /// job is saved as `Queued` and its thread is started, without waiting for network I/O.
+    /// Starts a new download of `item_id` from `base` (the server root URL), owned by
+    /// `owner`. Returns once the job is saved as `Queued` and its thread is started,
+    /// without waiting for network I/O.
     ///
     /// An item with a running, paused or completed job is refused. A failed job is replaced.
     pub fn start(
         &self,
-        server_id: &str,
+        owner: &DownloadOwner,
         base: &str,
         item_id: &str,
         auth: &SessionAuthorization,
     ) -> Result<(), ManagerError> {
-        if !is_valid_id(server_id) {
-            return Err(ManagerError::InvalidServerId);
-        }
         let OriginalFileRequest {
             source,
             auth: request_auth,
@@ -210,11 +341,13 @@ impl DownloadManager {
             crate::persist::clear(&snapshot_path(&self.dir, item_id))?;
         }
         let entry = Entry {
-            server_id: server_id.to_owned(),
+            server_id: owner.server_id.clone(),
+            user_id: Some(owner.user_id.clone()),
             job: DownloadJob::new(),
             temp_name: None,
             notice: None,
             verification: None,
+            content_digest: None,
             failure: None,
             pause: Some(transfer.pause_handle()),
             progress: Some(transfer.progress_handle()),
@@ -238,13 +371,15 @@ impl DownloadManager {
         Err(ManagerError::NotPausable)
     }
 
-    /// Resumes a paused, sign-in-blocked or restored-queued download from its durable offset.
+    /// Resumes a paused, sign-in-blocked, restored-queued or completed-body (`Verifying`)
+    /// download from its durable offset.
     ///
-    /// `base` and `auth` come from the caller because neither is saved. `server_id` must match
-    /// the one the job was started with, so a download is never resumed against another server.
+    /// `base` and `auth` come from the caller because neither is saved. `owner` must match
+    /// the server and user the job was started with, so a download is never resumed against
+    /// another server or for another user.
     pub fn resume(
         &self,
-        server_id: &str,
+        owner: &DownloadOwner,
         base: &str,
         item_id: &str,
         auth: &SessionAuthorization,
@@ -255,15 +390,23 @@ impl DownloadManager {
         } = OriginalFileRequest::new(base, item_id, auth)?;
         let shared = lock(&self.shared);
         let entry = shared.jobs.get(item_id).ok_or(ManagerError::UnknownItem)?;
+        if entry.server_id != owner.server_id {
+            return Err(ManagerError::ServerMismatch);
+        }
+        match entry.user_id.as_deref() {
+            Some(saved) if saved == owner.user_id => {}
+            Some(_) => return Err(ManagerError::UserMismatch),
+            None => return Err(ManagerError::OwnerUnknown),
+        }
         if entry.pause.is_some() {
             return Err(ManagerError::AlreadyRunning);
         }
-        if entry.server_id != server_id {
-            return Err(ManagerError::ServerMismatch);
-        }
         if !matches!(
             entry.job.snapshot().state,
-            DownloadState::Queued | DownloadState::Paused | DownloadState::NeedsAuth
+            DownloadState::Queued
+                | DownloadState::Paused
+                | DownloadState::NeedsAuth
+                | DownloadState::Verifying
         ) {
             return Err(ManagerError::NotResumable);
         }
@@ -274,10 +417,12 @@ impl DownloadManager {
         );
         let resumed = Entry {
             server_id: entry.server_id.clone(),
+            user_id: entry.user_id.clone(),
             job: entry.job.clone(),
             temp_name: entry.temp_name.clone(),
             notice: None,
             verification: None,
+            content_digest: None,
             failure: None,
             pause: Some(transfer.pause_handle()),
             progress: Some(transfer.progress_handle()),
@@ -299,6 +444,8 @@ impl DownloadManager {
                     .unwrap_or_else(|| entry.job.snapshot().clone());
                 JobView {
                     item_id: item_id.clone(),
+                    server_id: entry.server_id.clone(),
+                    user_id: entry.user_id.clone(),
                     state: snapshot.state,
                     running: entry.pause.is_some(),
                     durable_offset: snapshot.durable_offset,
@@ -330,7 +477,115 @@ impl DownloadManager {
             return Ok(None);
         };
         let path = TempStore::new(self.dir.join(TEMP_SUBDIR)).existing_path(temp_name)?;
-        Ok(Some(CommittedArtifact { path, verification }))
+        Ok(Some(CommittedArtifact {
+            path,
+            verification,
+            content_digest: entry.content_digest.clone(),
+        }))
+    }
+
+    /// Resolves a committed, verified download for offline playback.
+    ///
+    /// This is the strict counterpart of [`Self::committed_artifact`]: every refusal has an
+    /// explicit reason instead of `Ok(None)`. A job is playable only when it is not running,
+    /// its saved owner is exactly `owner`, its state is `Committed`, a verification result was
+    /// saved, its recorded total equals its durable offset, its temp file is a regular
+    /// non-link file of exactly that length, and the resolved file is still beneath this
+    /// manager's downloads folder.
+    ///
+    /// No server request and no credential access happen here; the method takes no server
+    /// address and no authorization. That is the offline guarantee, and it is also why the
+    /// returned path is scoped to the profile that opened this manager. `owner` is the live
+    /// session's owner when signed in, or the saved row's owner when signed out. A job without
+    /// a saved user is refused with [`PlaybackRefusal::OwnerUnknown`]; it is never assigned to
+    /// the caller.
+    pub fn playable_download(
+        &self,
+        item_id: &str,
+        owner: &DownloadOwner,
+    ) -> Result<PlayableDownload, PlaybackRefusal> {
+        // Copy what the checks need, then release the manager lock before touching disk.
+        let (verification, content_digest, temp_name, expected, server_id, user_id) = {
+            let shared = lock(&self.shared);
+            let entry = shared
+                .jobs
+                .get(item_id)
+                .ok_or(PlaybackRefusal::UnknownItem)?;
+            if entry.server_id != owner.server_id {
+                return Err(PlaybackRefusal::ServerMismatch);
+            }
+            let user_id = match entry.user_id.as_deref() {
+                Some(saved) if saved == owner.user_id => saved.to_owned(),
+                Some(_) => return Err(PlaybackRefusal::UserMismatch),
+                None => return Err(PlaybackRefusal::OwnerUnknown),
+            };
+            if entry.pause.is_some() {
+                return Err(PlaybackRefusal::Running);
+            }
+            let snapshot = entry.job.snapshot();
+            if snapshot.state != DownloadState::Committed {
+                return Err(PlaybackRefusal::Incomplete {
+                    state: snapshot.state,
+                });
+            }
+            // A legacy completed job without a saved verification result cannot prove it
+            // was checked, and a committed job always has total == offset.
+            let (Some(verification), Some(temp_name), Some(expected)) = (
+                entry.verification,
+                entry.temp_name.clone(),
+                snapshot.expected_total_length,
+            ) else {
+                return Err(PlaybackRefusal::Incomplete {
+                    state: snapshot.state,
+                });
+            };
+            if expected != snapshot.durable_offset {
+                return Err(PlaybackRefusal::Incomplete {
+                    state: snapshot.state,
+                });
+            }
+            let content_digest = entry.content_digest.clone();
+            (
+                verification,
+                content_digest,
+                temp_name,
+                expected,
+                entry.server_id.clone(),
+                user_id,
+            )
+        };
+        let store = TempStore::new(self.dir.join(TEMP_SUBDIR));
+        let path = match store.existing_path(temp_name.as_str()) {
+            Ok(path) => path,
+            Err(FsError::Missing) => return Err(PlaybackRefusal::MissingFile),
+            // A leaf link, a directory or a malformed name is damage, not a missing file.
+            Err(_) => return Err(PlaybackRefusal::CorruptFile),
+        };
+        ensure_beneath(&self.dir, &path)?;
+        let length = fs::metadata(&path)
+            .map_err(|_| PlaybackRefusal::MissingFile)?
+            .len();
+        if length == 0 || length != expected {
+            return Err(PlaybackRefusal::CorruptFile);
+        }
+        if let Some(digest) = &content_digest {
+            // A stored digest is evidence only while it still describes these bytes. A
+            // mismatch or an unreadable file is local corruption; it never changes
+            // `verification`, which is the server's status.
+            match digest.check(&path) {
+                Ok(DigestCheck::Match) => {}
+                Ok(DigestCheck::Mismatch) | Err(_) => return Err(PlaybackRefusal::CorruptFile),
+            }
+        }
+        Ok(PlayableDownload {
+            item_id: item_id.to_owned(),
+            server_id,
+            user_id,
+            path,
+            verification,
+            content_digest,
+            length,
+        })
     }
 
     /// Returns and clears the error from a transfer thread that could not be reported when it
@@ -358,8 +613,8 @@ impl DownloadManager {
         }
         let owner = Arc::clone(&self.shared);
         let mut cfg = self.driver.clone();
-        // The driver writes the durable offset here after every synced chunk, which is what
-        // survives a crash between job-list saves.
+        // The driver writes the durable offset here after each coalesced durability batch,
+        // which is what survives a crash between job-list saves.
         cfg.snapshot_path = Some(snapshot_path(&self.dir, item_id));
         let thread_item = item_id.to_owned();
         let spawned = thread::Builder::new()
@@ -406,6 +661,7 @@ fn run_transfer(
         entry.temp_name = transfer.temp_name().map(str::to_owned);
         entry.notice = transfer.notice();
         entry.verification = transfer.verification();
+        entry.content_digest = transfer.content_digest().cloned();
         entry.failure = match outcome {
             Outcome::Failed(reason) => Some(reason),
             Outcome::Committed | Outcome::Paused | Outcome::NeedsAuth => None,
@@ -434,9 +690,31 @@ fn with_volume_check(driver: DriverConfig) -> DriverConfig {
     driver
 }
 
-/// Per-job crash snapshot beside the job list. The driver writes it after every synced chunk.
+/// Per-job crash snapshot beside the job list. The driver writes it after each coarse
+/// durability batch and on every pause, completion or time-based flush.
 fn snapshot_path(dir: &Path, item_id: &str) -> PathBuf {
     dir.join(format!("{item_id}.download.json"))
+}
+
+/// Refuses an artifact whose real parent is not inside this profile's downloads folder.
+///
+/// The leaf is already opened without following a link. This resolves the parent so a
+/// junction or directory symlink cannot redirect playback to another profile's bytes.
+/// It is a pathname check, not a sandbox against a local attacker who races replacements.
+fn ensure_beneath(root: &Path, path: &Path) -> Result<(), PlaybackRefusal> {
+    let root = root
+        .canonicalize()
+        .map_err(|_| PlaybackRefusal::CorruptFile)?;
+    let parent = path
+        .parent()
+        .ok_or(PlaybackRefusal::CorruptFile)?
+        .canonicalize()
+        .map_err(|_| PlaybackRefusal::CorruptFile)?;
+    if parent.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(PlaybackRefusal::OutsideProfile)
+    }
 }
 
 /// Overlay a newer per-job snapshot onto the loaded job list so an interrupted transfer resumes
@@ -487,6 +765,97 @@ fn restore_snapshots(dir: &Path, jobs: &mut BTreeMap<String, Entry>) {
     }
 }
 
+/// Remove temp files and snapshots not referenced by any loaded job. Orphan `.part` files are
+/// discarded through the temp store, so an unexpected symlink or directory is never followed.
+fn sweep_orphans(dir: &Path, store: &TempStore, jobs: &BTreeMap<String, Entry>) -> io::Result<()> {
+    let referenced: HashSet<&str> = jobs
+        .values()
+        .filter_map(|entry| entry.temp_name.as_deref())
+        .collect();
+    let temp_dir = dir.join(TEMP_SUBDIR);
+    let mut first_error = None;
+    for item in fs::read_dir(&temp_dir)? {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        if name.ends_with(".part") {
+            if !referenced.contains(name)
+                && let Err(error) = store.discard_named(name)
+            {
+                match error {
+                    FsError::Io(io_error) if io_error.kind() == io::ErrorKind::NotFound => {}
+                    FsError::Io(io_error) => {
+                        first_error.get_or_insert(io_error);
+                    }
+                    _ => {}
+                }
+            }
+        } else if name.ends_with(".part.discarded")
+            && let Err(error) = fs::remove_file(entry.path())
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            first_error.get_or_insert(error);
+        }
+    }
+    for item in fs::read_dir(dir)? {
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let file_type = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        let stale_temp = name == format!("{JOB_LIST_FILE}.tmp")
+            || name.starts_with(&format!("{JOB_LIST_FILE}.tmp."))
+            || name.contains(".download.json.tmp");
+        let orphan_snapshot = name.ends_with(".download.json")
+            && !name.contains(".download.json.tmp")
+            && !jobs.contains_key(name.trim_end_matches(".download.json"));
+        if (stale_temp || orphan_snapshot)
+            && let Err(error) = fs::remove_file(entry.path())
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            first_error.get_or_insert(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     // Every update leaves the map consistent, so a lock poisoned by a panic is still usable.
     shared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -523,9 +892,16 @@ struct JobListFile {
 struct JobListEntry {
     item_id: String,
     server_id: String,
+    /// Missing in a list written before user ownership was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
     record: PersistedDownload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verification: Option<Verification>,
+    /// Local SHA-256 of the complete file, kept so a restart can still check the bytes.
+    /// Absent in older lists: that means no local evidence, never a server verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_digest: Option<ContentDigest>,
     /// Exact failure reason, stored as a code so a restart can show it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure_code: Option<String>,
@@ -585,14 +961,36 @@ fn parse_list(bytes: &[u8]) -> Option<BTreeMap<String, Entry>> {
         if !is_valid_id(&entry.item_id) || !is_valid_id(&entry.server_id) {
             return None;
         }
+        if entry.user_id.as_deref().is_some_and(|id| !is_valid_id(id)) {
+            return None;
+        }
         let failure = entry.failure();
         let (job, temp_name) = entry.record.into_job().ok()?;
+        // A digest is evidence only for the complete file it was computed from. A value
+        // that is malformed or does not cover this record refuses the whole list: treating
+        // it as absent would silently downgrade a damaged list to "no local evidence" and
+        // still play the bytes.
+        let content_digest = match entry.content_digest {
+            Some(digest) => {
+                digest.validate().ok()?;
+                let snapshot = job.snapshot();
+                if digest.size() != snapshot.durable_offset
+                    || snapshot.expected_total_length != Some(digest.size())
+                {
+                    return None;
+                }
+                Some(digest)
+            }
+            None => None,
+        };
         let restored = Entry {
             server_id: entry.server_id,
+            user_id: entry.user_id,
             job,
             temp_name,
             notice: None,
             verification: entry.verification,
+            content_digest,
             failure,
             pause: None,
             progress: None,
@@ -615,11 +1013,13 @@ fn save_list(shared: &Shared) -> Result<(), ManagerError> {
             .map(|(item_id, entry)| JobListEntry {
                 item_id: item_id.clone(),
                 server_id: entry.server_id.clone(),
+                user_id: entry.user_id.clone(),
                 record: PersistedDownload::capture(
                     entry.job.snapshot(),
                     entry.temp_name.as_deref(),
                 ),
                 verification: entry.verification,
+                content_digest: entry.content_digest.clone(),
                 failure_code: entry.failure.as_ref().map(crate::messages::failure_code),
             })
             .collect(),
@@ -666,10 +1066,12 @@ mod tests {
     fn entry() -> Entry {
         Entry {
             server_id: "server-1".to_owned(),
+            user_id: Some("user-1".to_owned()),
             job: DownloadJob::new(),
             temp_name: None,
             notice: None,
             verification: None,
+            content_digest: None,
             failure: None,
             pause: None,
             progress: None,
@@ -826,6 +1228,62 @@ mod tests {
         assert_eq!(reopened.list()[0].failure, Some(FailureReason::Http(503)));
     }
 
+    /// A refused checkpoint on a complete body leaves a `Paused` job with a storage failure.
+    /// On the next open the durable `Verifying` snapshot is the recovery state, and the exact
+    /// failure still reaches the UI instead of being lost or blocking the resume.
+    #[test]
+    fn storage_failure_on_a_paused_job_survives_the_verifying_snapshot_overlay() {
+        use kattri_client_core::downloads::{DownloadSnapshot, Validators};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = "0123456789abcdef.part";
+        fs::create_dir_all(dir.path().join(TEMP_SUBDIR)).expect("temp dir");
+        fs::write(dir.path().join(TEMP_SUBDIR).join(name), b"abc").expect("bytes");
+        let paused = DownloadSnapshot {
+            state: DownloadState::Paused,
+            validators: Validators::default(),
+            expected_total_length: Some(3),
+            durable_offset: 3,
+        };
+        let mut paused_entry = entry();
+        paused_entry.job = DownloadJob::from_snapshot(paused).expect("paused job");
+        paused_entry.temp_name = Some(name.to_owned());
+        paused_entry.failure = Some(FailureReason::Storage);
+        let mut jobs = BTreeMap::new();
+        jobs.insert("item-1".to_owned(), paused_entry);
+        save_list(&Shared {
+            list_path: dir.path().join(JOB_LIST_FILE),
+            jobs,
+            background_error: None,
+        })
+        .expect("list with the refused checkpoint");
+        let verifying = DownloadSnapshot {
+            state: DownloadState::Verifying,
+            validators: Validators::default(),
+            expected_total_length: Some(3),
+            durable_offset: 3,
+        };
+        persist::save(
+            &snapshot_path(dir.path(), "item-1"),
+            &PersistedDownload::capture(&verifying, Some(name)),
+        )
+        .expect("recovery snapshot");
+
+        let reopened = DownloadManager::open(dir.path()).expect("reopen");
+        let view = &reopened.list()[0];
+
+        assert_eq!(
+            view.state,
+            DownloadState::Verifying,
+            "the durable snapshot is the recovery state"
+        );
+        assert_eq!(
+            view.failure,
+            Some(FailureReason::Storage),
+            "the exact failure survives the reload for the UI"
+        );
+    }
+
     async fn start_auth_server() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -911,7 +1369,7 @@ mod tests {
         let auth = authorization_for(&base).await;
         let manager = DownloadManager::open(dir.path()).expect("open");
         manager
-            .start("server-1", &base, "item-1", &auth)
+            .start(&default_owner(), &base, "item-1", &auth)
             .expect("retry failed item");
 
         // The new attempt's list is saved only after the stale terminal snapshot is gone.
@@ -1020,5 +1478,709 @@ mod tests {
         persist::save(&snapshot_path(dir.path(), "item-1"), &record).expect("snapshot");
         restore_snapshots(dir.path(), &mut jobs);
         assert_eq!(jobs["item-1"].job.snapshot().durable_offset, 40);
+    }
+
+    #[test]
+    fn open_prunes_the_quarantine_folder_to_its_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantine = dir.path().join(crate::fs::QUARANTINE_SUBDIR);
+        fs::create_dir_all(&quarantine).expect("quarantine dir");
+        for index in 1..=crate::fs::QUARANTINE_MAX_FILES + 1 {
+            let name = format!("{index:020}-000000-{index:016x}.corrupt");
+            fs::write(quarantine.join(name), [index as u8]).expect("seed");
+        }
+        let foreign = quarantine.join("notes.txt");
+        fs::write(&foreign, b"keep me").expect("foreign file");
+
+        let _manager = DownloadManager::open(dir.path()).expect("open");
+
+        let mut names: Vec<_> = fs::read_dir(&quarantine)
+            .expect("quarantine")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names.len(),
+            crate::fs::QUARANTINE_MAX_FILES + 1,
+            "the seeded files are pruned to the bound, plus the foreign file"
+        );
+        let oldest = format!("{:020}-000000-{:016x}.corrupt", 1, 1);
+        assert!(
+            !quarantine.join(oldest).exists(),
+            "the oldest quarantined file is pruned"
+        );
+        assert!(foreign.exists(), "a foreign file is never removed");
+    }
+
+    const TEMP_NAME: &str = "0123456789abcdef.part";
+
+    fn entry_in(
+        state: DownloadState,
+        total: Option<u64>,
+        offset: u64,
+        verification: Option<Verification>,
+        temp_name: Option<&str>,
+        running: bool,
+    ) -> Entry {
+        use kattri_client_core::downloads::{DownloadSnapshot, Validators};
+
+        let job = DownloadJob::from_snapshot(DownloadSnapshot {
+            state,
+            validators: Validators::default(),
+            expected_total_length: total,
+            durable_offset: offset,
+        })
+        .expect("valid snapshot");
+        Entry {
+            server_id: "server-1".to_owned(),
+            user_id: Some("user-1".to_owned()),
+            job,
+            temp_name: temp_name.map(str::to_owned),
+            notice: None,
+            verification,
+            content_digest: None,
+            failure: None,
+            pause: running.then(|| Arc::new(AtomicBool::new(false))),
+            progress: None,
+        }
+    }
+
+    fn owner(server_id: &str, user_id: &str) -> DownloadOwner {
+        DownloadOwner::new(server_id, user_id).expect("valid owner")
+    }
+
+    fn default_owner() -> DownloadOwner {
+        owner("server-1", "user-1")
+    }
+
+    fn seed(manager: &DownloadManager, item_id: &str, entry: Entry) {
+        lock(&manager.shared).jobs.insert(item_id.to_owned(), entry);
+    }
+
+    fn write_temp(downloads: &Path, bytes: &[u8]) {
+        fs::create_dir_all(downloads.join(TEMP_SUBDIR)).expect("temp dir");
+        fs::write(downloads.join(TEMP_SUBDIR).join(TEMP_NAME), bytes).expect("temp bytes");
+    }
+
+    #[test]
+    fn committed_verified_download_is_playable_without_a_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        seed(
+            &manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+
+        let playable = manager
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(playable.item_id, "item-1");
+        assert_eq!(playable.path, downloads.join(TEMP_SUBDIR).join(TEMP_NAME));
+        assert_eq!(playable.length, 3);
+        assert_eq!(playable.verification, Verification::Verified);
+        assert_eq!(fs::read(&playable.path).expect("bytes"), b"abc");
+    }
+
+    #[test]
+    fn unfinished_downloads_are_refused_with_their_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        for (state, total, offset) in [
+            (DownloadState::Queued, Some(3), 0),
+            (DownloadState::Paused, Some(3), 1),
+            (DownloadState::Verifying, Some(3), 3),
+            (DownloadState::NeedsAuth, Some(3), 1),
+        ] {
+            seed(
+                &manager,
+                "item-1",
+                entry_in(
+                    state,
+                    total,
+                    offset,
+                    Some(Verification::Verified),
+                    Some(TEMP_NAME),
+                    false,
+                ),
+            );
+            assert_eq!(
+                manager.playable_download("item-1", &default_owner()),
+                Err(PlaybackRefusal::Incomplete { state }),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn running_and_unverified_jobs_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+
+        seed(
+            &manager,
+            "running",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                true,
+            ),
+        );
+        assert_eq!(
+            manager.playable_download("running", &default_owner()),
+            Err(PlaybackRefusal::Running)
+        );
+
+        seed(
+            &manager,
+            "legacy",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                None,
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+        assert_eq!(
+            manager.playable_download("legacy", &default_owner()),
+            Err(PlaybackRefusal::Incomplete {
+                state: DownloadState::Committed
+            })
+        );
+
+        assert_eq!(
+            manager.playable_download("absent", &default_owner()),
+            Err(PlaybackRefusal::UnknownItem)
+        );
+    }
+
+    #[test]
+    fn missing_and_damaged_files_are_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        let committed = |total| {
+            entry_in(
+                DownloadState::Committed,
+                Some(total),
+                total,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            )
+        };
+
+        seed(&manager, "item-1", committed(3));
+        assert_eq!(
+            manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::MissingFile)
+        );
+
+        for bytes in [&b"ab"[..], &b"abcd"[..]] {
+            write_temp(&downloads, bytes);
+            assert_eq!(
+                manager.playable_download("item-1", &default_owner()),
+                Err(PlaybackRefusal::CorruptFile),
+                "{} bytes against a recorded 3",
+                bytes.len()
+            );
+        }
+
+        seed(&manager, "empty", committed(0));
+        write_temp(&downloads, b"");
+        assert_eq!(
+            manager.playable_download("empty", &default_owner()),
+            Err(PlaybackRefusal::CorruptFile),
+            "a zero-length media file cannot play"
+        );
+    }
+
+    #[test]
+    fn one_profile_cannot_play_another_profiles_download() {
+        let first = tempfile::tempdir().expect("first profile");
+        let second = tempfile::tempdir().expect("second profile");
+        let first_downloads = first.path().join("downloads");
+        let second_downloads = second.path().join("downloads");
+        let first_manager = DownloadManager::open(&first_downloads).expect("first manager");
+        write_temp(&first_downloads, b"first-profile-bytes");
+        seed(
+            &first_manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(19),
+                19,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+
+        let second_manager = DownloadManager::open(&second_downloads).expect("second manager");
+        assert_eq!(
+            second_manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::UnknownItem),
+            "another profile's job list is not visible"
+        );
+
+        write_temp(&second_downloads, b"second-profile");
+        seed(
+            &second_manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(14),
+                14,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+        let playable = second_manager
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(
+            fs::read(&playable.path).expect("bytes"),
+            b"second-profile",
+            "the same item ID resolves inside the second profile only"
+        );
+        assert!(playable.path.starts_with(&second_downloads));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redirected_temp_directory_outside_the_profile_is_refused() {
+        let outside = tempfile::tempdir().expect("outside");
+        let outside_tmp = outside.path().join("tmp");
+        fs::create_dir_all(&outside_tmp).expect("outside tmp");
+        fs::write(outside_tmp.join(TEMP_NAME), b"abc").expect("outside bytes");
+
+        let dir = tempfile::tempdir().expect("profile");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        let tmp = downloads.join(TEMP_SUBDIR);
+        fs::remove_dir(&tmp).expect("empty tmp");
+        let mklink = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&tmp)
+            .arg(&outside_tmp)
+            .output()
+            .expect("run mklink");
+        if !mklink.status.success() {
+            eprintln!(
+                "junction fixture unavailable on this host; skipping: {}",
+                String::from_utf8_lossy(&mklink.stderr)
+            );
+            return;
+        }
+
+        seed(
+            &manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+        let result = manager.playable_download("item-1", &default_owner());
+        // Remove the junction itself before the temp directories are dropped.
+        fs::remove_dir(&tmp).expect("remove junction");
+        assert_eq!(result, Err(PlaybackRefusal::OutsideProfile));
+    }
+
+    fn local_digest(bytes: &[u8]) -> ContentDigest {
+        use sha2::{Digest, Sha256};
+
+        let value = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join("");
+        ContentDigest::parse("sha256", &value, bytes.len() as u64).expect("valid digest")
+    }
+
+    #[test]
+    fn matching_local_digest_plays_and_keeps_unverified() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        let mut entry = entry_in(
+            DownloadState::Committed,
+            Some(3),
+            3,
+            Some(Verification::Unverified),
+            Some(TEMP_NAME),
+            false,
+        );
+        entry.content_digest = Some(local_digest(b"abc"));
+        seed(&manager, "item-1", entry);
+
+        let playable = manager
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(
+            playable.verification,
+            Verification::Unverified,
+            "a local digest never upgrades the server status"
+        );
+        assert_eq!(playable.content_digest, Some(local_digest(b"abc")));
+        assert_eq!(playable.length, 3);
+    }
+
+    #[test]
+    fn restored_job_without_a_digest_plays_without_an_integrity_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        seed(
+            &manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Unverified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+
+        let playable = manager
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(playable.content_digest, None);
+        assert_eq!(playable.verification, Verification::Unverified);
+    }
+
+    #[test]
+    fn local_digest_mismatch_or_malformed_value_is_refused_without_side_effects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        let committed = |digest: Option<ContentDigest>| {
+            let mut entry = entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            );
+            entry.content_digest = digest;
+            entry
+        };
+
+        // Same size, different bytes.
+        seed(&manager, "item-1", committed(Some(local_digest(b"abd"))));
+        assert_eq!(
+            manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::CorruptFile)
+        );
+        let temp = downloads.join(TEMP_SUBDIR).join(TEMP_NAME);
+        assert!(temp.exists(), "a refusal never removes the bytes");
+        assert!(
+            !downloads.join(crate::fs::QUARANTINE_SUBDIR).exists(),
+            "playback never quarantines; the download path owns that"
+        );
+
+        // A digest that covers a different size is a mismatch even when the job is committed.
+        seed(
+            &manager,
+            "item-1",
+            committed(Some(
+                ContentDigest::parse("sha256", &"0".repeat(64), 4).expect("digest"),
+            )),
+        );
+        assert_eq!(
+            manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::CorruptFile)
+        );
+
+        // A malformed stored value is refused, never treated as "no digest".
+        seed(
+            &manager,
+            "item-1",
+            committed(Some(
+                serde_json::from_str(r#"{"algorithm":"sha256","value":"zz","size":3}"#)
+                    .expect("malformed digest deserializes"),
+            )),
+        );
+        assert_eq!(
+            manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::CorruptFile)
+        );
+    }
+
+    /// Writes one committed job list entry with `digest` and the temp file it covers.
+    fn seed_committed_digest(downloads: &Path, bytes: &[u8], digest: Option<ContentDigest>) {
+        let length = bytes.len() as u64;
+        fs::create_dir_all(downloads.join(TEMP_SUBDIR)).expect("temp dir");
+        fs::write(downloads.join(TEMP_SUBDIR).join(TEMP_NAME), bytes).expect("temp bytes");
+        let mut committed = entry_in(
+            DownloadState::Committed,
+            Some(length),
+            length,
+            Some(Verification::Unverified),
+            Some(TEMP_NAME),
+            false,
+        );
+        committed.content_digest = digest;
+        let mut jobs = BTreeMap::new();
+        jobs.insert("item-1".to_owned(), committed);
+        save_list(&Shared {
+            list_path: downloads.join(JOB_LIST_FILE),
+            jobs,
+            background_error: None,
+        })
+        .expect("job list");
+    }
+
+    #[test]
+    fn content_digest_round_trips_through_the_job_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        seed_committed_digest(&downloads, b"abc", Some(local_digest(b"abc")));
+
+        let reopened = DownloadManager::open(&downloads).expect("reopen");
+        let playable = reopened
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(playable.content_digest, Some(local_digest(b"abc")));
+        assert_eq!(
+            playable.verification,
+            Verification::Unverified,
+            "a local digest never upgrades the server status"
+        );
+    }
+
+    #[test]
+    fn cold_reopen_refuses_same_size_tampering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        seed_committed_digest(&downloads, b"abc", Some(local_digest(b"abc")));
+        // No manager is open: this is a cold read of the list, as after a restart.
+        fs::write(downloads.join(TEMP_SUBDIR).join(TEMP_NAME), b"abd").expect("tamper");
+
+        let reopened = DownloadManager::open(&downloads).expect("reopen");
+        assert_eq!(
+            reopened.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::CorruptFile),
+            "the restored digest still describes the original bytes"
+        );
+    }
+
+    #[test]
+    fn older_job_list_without_a_digest_loads_without_an_integrity_claim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        // `None` is omitted, which is exactly the older list shape.
+        seed_committed_digest(&downloads, b"abc", None);
+        assert!(
+            !fs::read_to_string(downloads.join(JOB_LIST_FILE))
+                .expect("list")
+                .contains("contentDigest"),
+            "the legacy shape has no digest key"
+        );
+
+        let reopened = DownloadManager::open(&downloads).expect("reopen");
+        let playable = reopened
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(playable.content_digest, None);
+        assert_eq!(playable.verification, Verification::Unverified);
+    }
+
+    #[test]
+    fn malformed_or_miscounted_stored_digest_moves_the_list_aside() {
+        for digest in [
+            // Bad hex: deserializes, but is not a valid stored digest.
+            r#"{"algorithm":"sha256","value":"zz","size":3}"#.to_owned(),
+            // Valid digest, but it does not cover the recorded three bytes.
+            r#"{"algorithm":"sha256","value":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":4}"#.to_owned(),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let downloads = dir.path().join("downloads");
+            fs::create_dir_all(downloads.join(TEMP_SUBDIR)).expect("temp dir");
+            fs::write(downloads.join(TEMP_SUBDIR).join(TEMP_NAME), b"abc").expect("bytes");
+            let list = format!(
+                r#"{{"schemaVersion":1,"jobs":[{{"itemId":"item-1","serverId":"server-1","record":{{"version":1,"state":"committed","etag":null,"last_modified":null,"expected_total_length":3,"durable_offset":3,"temp_name":"{TEMP_NAME}"}},"verification":"unverified","contentDigest":{digest}}}]}}"#
+            );
+            fs::write(downloads.join(JOB_LIST_FILE), list).expect("list");
+
+            let reopened = DownloadManager::open(&downloads).expect("reopen");
+            assert!(reopened.list().is_empty(), "{digest}");
+            assert!(
+                reopened.recovered_list().is_some(),
+                "a damaged digest is kept for inspection, not dropped: {digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_list_write_keeps_the_previous_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        seed_committed_digest(&downloads, b"abc", Some(local_digest(b"abc")));
+        let list_path = downloads.join(JOB_LIST_FILE);
+
+        let mut committed = entry_in(
+            DownloadState::Committed,
+            Some(3),
+            3,
+            Some(Verification::Unverified),
+            Some(TEMP_NAME),
+            false,
+        );
+        committed.content_digest = Some(local_digest(b"abd"));
+        let mut jobs = BTreeMap::new();
+        jobs.insert("item-1".to_owned(), committed);
+        // A path whose parent is the existing list file cannot receive the atomic temp.
+        let failed = save_list(&Shared {
+            list_path: list_path.join("nested").join(JOB_LIST_FILE),
+            jobs,
+            background_error: None,
+        });
+        assert!(matches!(&failed, Err(ManagerError::Io(_))), "{failed:?}");
+
+        let reopened = DownloadManager::open(&downloads).expect("reopen");
+        let playable = reopened
+            .playable_download("item-1", &default_owner())
+            .expect("playable");
+        assert_eq!(
+            playable.content_digest,
+            Some(local_digest(b"abc")),
+            "a failed write never replaces the previous list"
+        );
+    }
+
+    #[test]
+    fn playback_is_admitted_only_for_the_saved_server_and_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        seed(
+            &manager,
+            "item-1",
+            entry_in(
+                DownloadState::Committed,
+                Some(3),
+                3,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+
+        let playable = manager
+            .playable_download("item-1", &default_owner())
+            .expect("the saved owner plays offline");
+        assert_eq!(playable.server_id, "server-1");
+        assert_eq!(playable.user_id, "user-1");
+
+        assert_eq!(
+            manager.playable_download("item-1", &owner("server-2", "user-1")),
+            Err(PlaybackRefusal::ServerMismatch),
+            "the same item ID on another server is not these bytes"
+        );
+        assert_eq!(
+            manager.playable_download("item-1", &owner("server-1", "user-2")),
+            Err(PlaybackRefusal::UserMismatch),
+            "another user on the same server is not these bytes"
+        );
+    }
+
+    #[test]
+    fn a_job_without_a_saved_user_is_refused_not_guessed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abc");
+        let mut legacy = entry_in(
+            DownloadState::Committed,
+            Some(3),
+            3,
+            Some(Verification::Verified),
+            Some(TEMP_NAME),
+            false,
+        );
+        legacy.user_id = None;
+        seed(&manager, "item-1", legacy);
+
+        assert_eq!(
+            manager.playable_download("item-1", &default_owner()),
+            Err(PlaybackRefusal::OwnerUnknown),
+            "an unowned legacy job is never assigned to the caller"
+        );
+    }
+
+    #[test]
+    fn saved_owner_is_persisted_and_still_gates_playback_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        {
+            let manager = DownloadManager::open(&downloads).expect("open");
+            write_temp(&downloads, b"abc");
+            seed(
+                &manager,
+                "item-1",
+                entry_in(
+                    DownloadState::Committed,
+                    Some(3),
+                    3,
+                    Some(Verification::Verified),
+                    Some(TEMP_NAME),
+                    false,
+                ),
+            );
+            save_list(&lock(&manager.shared)).expect("save owner");
+        }
+
+        let text = fs::read_to_string(downloads.join(JOB_LIST_FILE)).expect("job list");
+        assert!(
+            text.contains(r#""userId":"user-1""#),
+            "the owner is saved: {text}"
+        );
+        assert!(!text.contains("token"), "no credential text is saved");
+
+        let reopened = DownloadManager::open(&downloads).expect("reopen");
+        let view = &reopened.list()[0];
+        assert_eq!(view.server_id, "server-1");
+        assert_eq!(view.user_id.as_deref(), Some("user-1"));
+        assert!(
+            reopened
+                .playable_download("item-1", &default_owner())
+                .is_ok()
+        );
+        assert_eq!(
+            reopened.playable_download("item-1", &owner("server-1", "user-2")),
+            Err(PlaybackRefusal::UserMismatch),
+            "the saved user survives a restart and still gates admission"
+        );
     }
 }

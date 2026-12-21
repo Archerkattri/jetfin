@@ -20,7 +20,7 @@ from typing import Any
 
 
 API_ROOT = "https://api.github.com"
-WORKFLOWS = ("release-windows.yml", "release-macos.yml", "release-linux.yml")
+WORKFLOWS = ("release-windows.yml", "release-macos.yml", "release-linux.yml", "universal-installers.yml")
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024
 MAX_TOTAL_BYTES = 6 * 1024 * 1024 * 1024
 MAX_ARCHIVE_FILES = 5000
@@ -414,7 +414,7 @@ def main() -> int:
         }
         collection_path = args.output_dir / "collection.json"
         collection_path.write_text(json.dumps(collection, indent=2) + "\n", encoding="utf-8")
-        print("Downloaded %d workflow artifacts from three successful release runs." % len(artifact_records))
+        print("Downloaded %d workflow artifacts from %d successful release runs." % (len(artifact_records), len(WORKFLOWS)))
         return 0
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         print("release artifact collection failed: %s" % str(exc), file=sys.stderr)

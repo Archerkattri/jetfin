@@ -6,11 +6,12 @@
 use super::ui_text;
 use egui::{RichText, Ui};
 use kattri_client_core::equalizer::{BAND_FREQUENCIES_HZ, Preset};
+use kattri_client_core::external_player::validate_custom_executable;
 use kattri_i18n::ids;
 use kattri_settings::schema::{MAX_VOLUME_PERCENT_CHOICES, OUTRO_DELAY_MS_MAX};
 use kattri_settings::{
     AspectMode, AudioOutput, BACKBUFFER_MB_MAX, CACHE_MB_MAX, CACHE_MB_MIN, ChannelLayout,
-    DecodeMode, READAHEAD_SECS_MAX, SyncMode, ToneMapping,
+    DecodeMode, ExternalPlayerKind, READAHEAD_SECS_MAX, SyncMode, ToneMapping,
 };
 use kattri_settings::{
     AudioSettings, EQUALIZER_BANDS, EQUALIZER_GAIN_LIMIT_DB, LOUDNESS_TARGET_LUFS_RANGE,
@@ -154,6 +155,20 @@ fn aspect_modes() -> [(AspectMode, &'static str); 8] {
     ]
 }
 
+fn external_player_help(kind: ExternalPlayerKind) -> &'static str {
+    match kind {
+        ExternalPlayerKind::Mpv => {
+            "MPV gets the resume position and a local IPC channel; progress and completion are reported to Jellyfin."
+        }
+        ExternalPlayerKind::Vlc => {
+            "VLC gets the resume position, but progress sync is not available for it."
+        }
+        ExternalPlayerKind::Custom => {
+            "The custom player gets the stream address only; resume and progress sync are not available for it."
+        }
+    }
+}
+
 pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
@@ -238,12 +253,53 @@ pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 &mut playback.external_player,
                 ui_text(ids::SETTINGS_MEDIA_EXTERNAL_PLAYER),
             );
-            muted(
-                ui,
-                colors,
-                "Uses MPV or VLC for standalone videos. External playback does not report progress to Jellyfin.",
-                12.0,
-            );
+            if playback.external_player {
+                choice(
+                    ui,
+                    "External player",
+                    "settings_external_player_kind",
+                    &mut playback.external_player_kind,
+                    &[
+                        (ExternalPlayerKind::Mpv, "MPV"),
+                        (ExternalPlayerKind::Vlc, "VLC"),
+                        (ExternalPlayerKind::Custom, "Custom executable"),
+                    ],
+                );
+                if playback.external_player_kind == ExternalPlayerKind::Custom {
+                    ui.label("Player executable");
+                    let mut path = playback
+                        .external_player_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default();
+                    if ui.text_edit_singleline(&mut path).changed() {
+                        playback.external_player_path = (!path.trim().is_empty())
+                            .then(|| std::path::PathBuf::from(path.trim()));
+                    }
+                    match playback.external_player_path.as_deref() {
+                        Some(path) => {
+                            if let Err(error) = validate_custom_executable(
+                                path,
+                                |candidate| candidate.exists(),
+                                |candidate| candidate.is_file(),
+                            ) {
+                                ui.label(RichText::new(error.to_string()).color(colors.danger));
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Choose the player executable.").color(colors.danger),
+                            );
+                        }
+                    }
+                }
+                muted(
+                    ui,
+                    colors,
+                    external_player_help(playback.external_player_kind),
+                    12.0,
+                );
+            }
         }
 
         let mut megabits = playback.max_streaming_bitrate / 1_000_000;
@@ -746,7 +802,7 @@ mod sound_tests {
     fn audio_device_fallback_and_subtitle_font_text_fields_have_accesskit_labels() {
         let context = egui::Context::default();
         context.enable_accesskit();
-        let mut app = KattriApp::new(context.clone());
+        let mut app = KattriApp::new_for_test(context.clone());
         app.audio_devices.clear();
         let colors = crate::theme::palette();
         let mut outputs = Vec::new();

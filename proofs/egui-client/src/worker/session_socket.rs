@@ -15,12 +15,12 @@ use jellyfin_api::{JellyfinClient, Session};
 
 use super::{WorkerEvent, WorkerSink};
 
-/// Wait before the one retry after a failed connection or a dropped socket.
+/// First reconnect delay after a failed connection or a dropped socket.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Largest reconnect delay while the server stays unreachable.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// The retry wait checks the stop flag this often, so a sign-out does not wait out the delay.
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-/// Consecutive failures before the loop gives up: the first failure is retried once.
-const MAX_CONSECUTIVE_FAILURES: u32 = 2;
 
 /// The worker event for one inbound message the app acts on. Other messages have no event.
 fn worker_event(inbound: Inbound) -> Option<WorkerEvent> {
@@ -146,14 +146,14 @@ fn run_loop<S, C, K, D>(
     K: FnMut(),
     D: FnMut(Inbound) -> bool,
 {
-    let mut failures = 0_u32;
+    let mut delay = retry_delay;
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         let ended = match connect() {
             Ok(mut socket) => {
-                failures = 0;
+                delay = retry_delay;
                 on_connected();
                 let ended = receive_until_end(&mut socket, stop, &mut deliver);
                 socket.close();
@@ -171,15 +171,11 @@ fn run_loop<S, C, K, D>(
         if ended == End::Stopped {
             return;
         }
-        failures += 1;
-        if failures >= MAX_CONSECUTIVE_FAILURES {
-            tracing::warn!("session socket stopped after its retry failed");
-            return;
-        }
         tracing::info!("session socket retrying after a delay");
-        if !wait(retry_delay, stop) {
+        if !wait(delay, stop) {
             return;
         }
+        delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -303,7 +299,10 @@ mod tests {
                         stop: Arc::clone(&stop),
                     }),
                     Some(Attempt::Fail(error)) => Err(error),
-                    None => Err(WebSocketError::Handshake),
+                    None => {
+                        stop.store(true, Ordering::Release);
+                        Err(WebSocketError::Handshake)
+                    }
                 }
             },
             &stop,
@@ -335,7 +334,10 @@ mod tests {
                         stop: Arc::clone(&stop),
                     }),
                     Some(Attempt::Fail(error)) => Err(error),
-                    None => Err(WebSocketError::Handshake),
+                    None => {
+                        stop.store(true, Ordering::Release);
+                        Err(WebSocketError::Handshake)
+                    }
                 }
             },
             &stop,
@@ -454,14 +456,14 @@ mod tests {
     }
 
     #[test]
-    fn a_second_failed_connection_stops_the_loop() {
+    fn repeated_failed_connections_keep_retrying_until_the_socket_opens() {
         let (delivered, connects) = run(vec![
             Attempt::Fail(WebSocketError::Handshake),
             Attempt::Fail(WebSocketError::Handshake),
             Attempt::Open(vec![Ok(Inbound::Command(RemoteCommand::Play))]),
         ]);
-        assert!(delivered.is_empty());
-        assert_eq!(connects, 2, "no third attempt after the retry failed");
+        assert_eq!(delivered, vec![Inbound::Command(RemoteCommand::Play)]);
+        assert_eq!(connects, 3, "the loop keeps retrying after two failures");
     }
 
     #[test]

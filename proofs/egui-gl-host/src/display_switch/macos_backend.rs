@@ -8,7 +8,9 @@
 use std::{ffi::c_void, ptr};
 
 use super::{ModeProperties, display_mode_from_values, is_safe_target_mode};
-use kattri_client_core::display_match::{DisplayBackend, DisplayMode};
+use kattri_client_core::display_match::{
+    DisplayBackend, DisplayMode, DisplayModeCapability, DisplayServerKind,
+};
 
 type DisplayId = u32;
 type DisplayModeRef = *const c_void;
@@ -186,6 +188,12 @@ fn find_matching_mode(
 
 impl DisplayBackend for PrimaryDisplay {
     type Error = String;
+
+    fn capability(&mut self) -> DisplayModeCapability {
+        // Core Graphics can set the refresh rate at the current pixel dimensions. Mirroring
+        // and ambiguous mode lists are still refused in `set_mode`.
+        DisplayServerKind::MacOs.capability()
+    }
 
     fn current_mode(&mut self) -> Result<DisplayMode, String> {
         let display = primary_display_id()?;

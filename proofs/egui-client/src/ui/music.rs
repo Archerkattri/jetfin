@@ -3,7 +3,7 @@
 //! The caller owns the queue and applies returned intents. This module does not
 //! mutate queue state, perform network requests, or issue player commands.
 
-use super::{ui_text, ui_text_args};
+use super::{direction, ui_text, ui_text_args};
 use kattri_i18n::ids;
 use std::collections::HashMap;
 
@@ -326,7 +326,8 @@ fn apply_focus_navigation(
     let focused = targets
         .iter()
         .position(|target| target.response.has_focus());
-    match navigation {
+    // The list runs in reading order, so in RTL the physical Left key means next.
+    match navigation.map(direction::logical) {
         Some(NavAction::Up | NavAction::Left) => {
             let next = focused.map_or(targets.len() - 1, |index| index.saturating_sub(1));
             targets[next].response.request_focus();

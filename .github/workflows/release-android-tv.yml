@@ -1,0 +1,190 @@
+# Android TV release packaging. This is intentionally separate from the desktop
+# GitHub checksum updater and from any production signed update manifest decision.
+#
+# A published, non-prerelease GitHub Release builds the ARM64 APK with an owner-supplied
+# release key and attaches the APK plus its .sha256 sidecar to that same release.
+# workflow_dispatch builds and uploads a workflow artifact only; it never publishes.
+#
+# Required repository secrets:
+#   JETFIN_ANDROID_KEYSTORE_BASE64   base64 of the PKCS12/JKS release keystore
+#   JETFIN_ANDROID_KEYSTORE_PASSWORD keystore password
+#   JETFIN_ANDROID_KEY_ALIAS         private-key alias
+# Optional repository secrets:
+#   JETFIN_ANDROID_KEY_PASSWORD      private-key password when it differs from the store password
+# Optional repository variable:
+#   JETFIN_ANDROID_CERT_SHA256       expected signer certificate SHA-256 (colons optional)
+#
+# The decoded keystore exists only in $RUNNER_TEMP for the build step and is removed
+# even when the job fails. No password is placed in a command-line argument.
+
+name: Release Android TV (APK + checksum)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-android-tv-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build owner-signed ARM64 APK
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+
+      - name: Install Android packaging Python dependency
+        run: python -m pip install --disable-pip-version-check pillow==12.3.0
+
+      - name: Test Android TV packaging inputs
+        run: python -m unittest discover -s packaging/android-tv -p "test_*.py" -v
+
+      - name: Derive and verify version
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          CODE="$(python -c 'import sys; sys.path.insert(0, "packaging/android-tv"); import build; print(build.version_code(sys.argv[1]))' "$VERSION")"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$VERSION" ]]; then
+            echo "::error::Release tag '$RELEASE_TAG' does not match workspace version 'v$VERSION'"
+            exit 1
+          fi
+          echo "ANDROID_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+
+      - name: Install pinned Android SDK packages
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_HOME:-}" ]]; then
+            export ANDROID_HOME=/usr/local/lib/android/sdk
+          fi
+          test -d "$ANDROID_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f -print -quit)"
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;36.1.0" "ndk;27.0.12077973"
+
+      - name: Install pinned Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+
+      - name: Add Android ARM64 Rust target
+        run: rustup target add aarch64-linux-android
+
+      - name: Require owner signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.JETFIN_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.JETFIN_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.JETFIN_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing repository secret JETFIN_ANDROID_${name}. Production APKs are never debug-signed."
+              exit 1
+            fi
+          done
+
+      - name: Decode owner signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.JETFIN_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYSTORE="$RUNNER_TEMP/jetfin-android-release.p12"
+          (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE")
+          test -s "$KEYSTORE"
+
+      - name: Build owner-signed APK and checksum
+        env:
+          JETFIN_ANDROID_KEYSTORE: ${{ runner.temp }}/jetfin-android-release.p12
+          JETFIN_ANDROID_KEY_ALIAS: ${{ secrets.JETFIN_ANDROID_KEY_ALIAS }}
+          JETFIN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.JETFIN_ANDROID_KEYSTORE_PASSWORD }}
+          JETFIN_ANDROID_KEY_PASSWORD: ${{ secrets.JETFIN_ANDROID_KEY_PASSWORD }}
+          JETFIN_ANDROID_CERT_SHA256: ${{ vars.JETFIN_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          python packaging/android-tv/build.py \
+            --sdk "$ANDROID_HOME" --java-home "$JAVA_HOME" \
+            --signing release --profile release --abi arm64-v8a \
+            | tee "$RUNNER_TEMP/android-tv-build.log"
+          APK="$(tail -n 1 "$RUNNER_TEMP/android-tv-build.log")"
+          test -f "$APK"
+          test "$(basename "$APK")" = "Jetfin-TV-${ANDROID_VERSION}-arm64-v8a.apk"
+          (
+            cd "$(dirname "$APK")"
+            sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256"
+            sha256sum -c "$(basename "$APK").sha256"
+          )
+          AAPT2="$ANDROID_HOME/build-tools/36.1.0/aapt2"
+          "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/android-tv-badging.txt"
+          grep -q "^package: name='org.jetfin.tv' versionCode='${ANDROID_VERSION_CODE}' versionName='${ANDROID_VERSION}'" "$RUNNER_TEMP/android-tv-badging.txt"
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+
+      - name: Remove decoded signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/jetfin-android-release.p12"
+
+      - name: Upload Android TV release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-tv-release
+          path: |
+            target/android-tv/Jetfin-TV-*-arm64-v8a.apk
+            target/android-tv/Jetfin-TV-*-arm64-v8a.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attach APK and checksum to GitHub Release
+    needs: build
+    if: github.event_name == 'release' && github.event.release.prerelease == false
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android TV release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: android-tv-release
+          path: dist/android-tv
+
+      - name: Verify APK checksum before publication
+        run: |
+          set -euo pipefail
+          cd dist/android-tv
+          sha256sum -c ./*.apk.sha256
+
+      - name: Upload APK and checksum to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            dist/android-tv/Jetfin-TV-*.apk \
+            dist/android-tv/Jetfin-TV-*.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber

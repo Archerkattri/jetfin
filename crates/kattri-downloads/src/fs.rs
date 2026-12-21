@@ -9,6 +9,9 @@
 //! - A resume opens the existing temp file and checks its length against the durable
 //!   offset. A shorter file is refused with [`FsError::LengthMismatch`] so the caller
 //!   restarts from zero. A longer file is truncated to the durable offset.
+//! - A corrupt partial file is copied into [`QuarantineStore`] before it is removed.
+//!   Quarantine names are generated, destinations are created exclusively (an existing
+//!   file is never replaced) and retention is bounded by count and bytes.
 //! - Paths longer than [`MAX_PATH_CHARS`] are refused.
 //! - Opens that hit a lock (permission or sharing violation) are retried a bounded
 //!   number of times.
@@ -27,7 +30,7 @@
 use kattri_client_core::downloads::{DownloadJob, DownloadTransitionError};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -43,6 +46,17 @@ pub const OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 const NAME_ATTEMPTS: u32 = 8;
 /// Suffix used when a discarded temp file is renamed before deletion.
 const DISCARD_SUFFIX: &str = ".discarded";
+/// Subdirectory of the downloads folder that keeps corrupt partial files.
+pub const QUARANTINE_SUBDIR: &str = "quarantine";
+/// Default quarantine bounds: most files kept, most bytes kept, and the largest single
+/// file worth keeping. A corrupt movie is not retained whole.
+pub const QUARANTINE_MAX_FILES: usize = 8;
+pub const QUARANTINE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub const QUARANTINE_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Suffix of a quarantined file. The name also carries a sortable timestamp and sequence.
+const QUARANTINE_SUFFIX: &str = ".corrupt";
+const QUARANTINE_TIMESTAMP_DIGITS: usize = 20;
+const QUARANTINE_SEQUENCE_DIGITS: usize = 6;
 const TEMP_NAME_HEX_LEN: usize = 16;
 const TEMP_NAME_SUFFIX: &str = ".part";
 const ATOMIC_WRITE_ATTEMPTS: u32 = 32;
@@ -58,6 +72,8 @@ pub enum FsError {
     InvalidName,
     #[error("temporary path does not refer to a regular file")]
     UnsafeFile,
+    #[error("quarantine path is a link, a reparse point, or not a directory")]
+    UnsafeDirectory,
     #[error("temporary path would be longer than {MAX_PATH_CHARS} characters")]
     PathTooLong,
     #[error("could not find an unused temporary file name")]
@@ -248,6 +264,329 @@ impl TempStore {
         }
         Ok(path)
     }
+}
+
+/// Bounds for retained corrupt partial files.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QuarantineLimits {
+    /// Most files kept in the quarantine folder.
+    pub max_files: usize,
+    /// Most bytes kept across all quarantined files.
+    pub max_bytes: u64,
+    /// Largest single file that is quarantined. A larger file is left for the caller to
+    /// discard, so one corrupt movie cannot fill the profile.
+    pub max_file_bytes: u64,
+}
+
+impl Default for QuarantineLimits {
+    fn default() -> Self {
+        Self {
+            max_files: QUARANTINE_MAX_FILES,
+            max_bytes: QUARANTINE_MAX_BYTES,
+            max_file_bytes: QUARANTINE_MAX_FILE_BYTES,
+        }
+    }
+}
+
+/// What happened to a corrupt partial file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuarantineOutcome {
+    /// Copied to this path and removed from the temp folder.
+    Kept(PathBuf),
+    /// Larger than the per-file bound; nothing was copied or removed.
+    TooLarge { bytes: u64 },
+    /// The temp file was already gone.
+    Missing,
+}
+
+/// Result of pruning the quarantine folder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct QuarantinePrune {
+    pub removed: usize,
+    pub retained: usize,
+    pub retained_bytes: u64,
+}
+
+/// Owns the quarantine folder beside the temp folder.
+///
+/// A quarantined file is a private copy of a corrupt partial file, kept for short-term
+/// diagnosis. The source is opened without following a leaf link, the destination is
+/// created exclusively so an existing file is never replaced, and only names this type
+/// generated are ever pruned.
+#[derive(Clone, Debug)]
+pub struct QuarantineStore {
+    dir: PathBuf,
+    limits: QuarantineLimits,
+}
+
+impl QuarantineStore {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::with_limits(dir, QuarantineLimits::default())
+    }
+
+    pub fn with_limits(dir: impl Into<PathBuf>, limits: QuarantineLimits) -> Self {
+        Self {
+            dir: dir.into(),
+            limits,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn limits(&self) -> QuarantineLimits {
+        self.limits
+    }
+
+    /// Creates the quarantine folder when it is missing and verifies it is a plain
+    /// directory. An existing link, Windows reparse point, or non-directory is refused
+    /// rather than followed: a copy or a prune must never act outside the profile.
+    pub fn ensure_dir(&self) -> Result<(), FsError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if is_plain_directory(&metadata) => return Ok(()),
+            Ok(_) => return Err(FsError::UnsafeDirectory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(FsError::Io(error)),
+        }
+        if let Some(parent) = self
+            .dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            // The parent is the downloads folder, which the caller already owns. Only
+            // the quarantine leaf itself is refused when it is a link.
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&self.dir) {
+            Ok(()) => {}
+            // Another writer won the race; the metadata check below decides.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(FsError::Io(error)),
+        }
+        let metadata = fs::symlink_metadata(&self.dir)?;
+        if !is_plain_directory(&metadata) {
+            return Err(FsError::UnsafeDirectory);
+        }
+        Ok(())
+    }
+
+    /// Copies the temp file `name` into quarantine and then removes it.
+    ///
+    /// The copy is bounded by [`QuarantineLimits::max_file_bytes`]; a larger file is
+    /// reported as [`QuarantineOutcome::TooLarge`] and left in place for the caller to
+    /// discard. Retention is pruned after every kept file.
+    pub fn quarantine(&self, store: &TempStore, name: &str) -> Result<QuarantineOutcome, FsError> {
+        self.quarantine_with(store, name, quarantine_name)
+    }
+
+    fn quarantine_with(
+        &self,
+        store: &TempStore,
+        name: &str,
+        mut next_name: impl FnMut(&str) -> String,
+    ) -> Result<QuarantineOutcome, FsError> {
+        let source = store.path_for(name)?;
+        let mut input = match open_readonly_regular_file_nofollow(&source) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(QuarantineOutcome::Missing);
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                return Err(FsError::UnsafeFile);
+            }
+            Err(error) => return Err(FsError::Io(error)),
+        };
+        let len = input.metadata()?.len();
+        if len > self.limits.max_file_bytes {
+            return Ok(QuarantineOutcome::TooLarge { bytes: len });
+        }
+        self.ensure_dir()?;
+        for _ in 0..NAME_ATTEMPTS {
+            let candidate = next_name(name);
+            if !is_quarantine_name(&candidate) {
+                return Err(FsError::InvalidName);
+            }
+            let destination = self.dir.join(&candidate);
+            if destination.as_os_str().len() > MAX_PATH_CHARS {
+                return Err(FsError::PathTooLong);
+            }
+            let mut output = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(FsError::Io(error)),
+            };
+            let limit = self.limits.max_file_bytes.saturating_add(1);
+            let copied = io::copy(&mut (&mut input).take(limit), &mut output).and_then(|copied| {
+                output.flush()?;
+                output.sync_all()?;
+                Ok(copied)
+            });
+            drop(output);
+            match copied {
+                Ok(copied) if copied <= self.limits.max_file_bytes => {
+                    match fs::remove_file(&source) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            // The bounded copy stays for a later prune; the caller still
+                            // owns the source and decides what to do with it.
+                            let _ = self.prune();
+                            return Err(FsError::Io(error));
+                        }
+                    }
+                    let _ = self.prune();
+                    return Ok(QuarantineOutcome::Kept(destination));
+                }
+                Ok(_) => {
+                    let _ = fs::remove_file(&destination);
+                    return Ok(QuarantineOutcome::TooLarge { bytes: len });
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&destination);
+                    return Err(FsError::Io(error));
+                }
+            }
+        }
+        Err(FsError::NameCollision)
+    }
+
+    /// Deletes the oldest quarantined files until the count and byte bounds hold.
+    ///
+    /// Only regular files with a generated quarantine name are considered. Foreign
+    /// files, directories and links are never removed or followed. A missing folder is
+    /// fine; a linked or reparse-point folder is refused, so a prune never acts on its
+    /// target.
+    pub fn prune(&self) -> Result<QuarantinePrune, FsError> {
+        match fs::symlink_metadata(&self.dir) {
+            Ok(metadata) if is_plain_directory(&metadata) => {}
+            Ok(_) => return Err(FsError::UnsafeDirectory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(QuarantinePrune::default());
+            }
+            Err(error) => return Err(FsError::Io(error)),
+        }
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(QuarantinePrune::default());
+            }
+            Err(error) => return Err(FsError::Io(error)),
+        };
+        let mut kept: Vec<(String, u64)> = Vec::new();
+        let mut first_error = None;
+        for item in entries {
+            let entry = match item {
+                Ok(entry) => entry,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_quarantine_name(&name) {
+                continue;
+            }
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if !metadata.file_type().is_file() || is_link_or_reparse_point(&metadata) {
+                continue;
+            }
+            kept.push((name, metadata.len()));
+        }
+        // Names start with a fixed-width timestamp, so the oldest sorts first.
+        kept.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut total = kept
+            .iter()
+            .fold(0u64, |sum, (_, len)| sum.saturating_add(*len));
+        let mut removed = 0usize;
+        while kept.len() > self.limits.max_files
+            || (total > self.limits.max_bytes && !kept.is_empty())
+        {
+            let (name, len) = kept.remove(0);
+            match fs::remove_file(self.dir.join(&name)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    // Keep the entry so the accounting stays truthful, and stop: a
+                    // retry can make progress on the next open.
+                    first_error.get_or_insert(error);
+                    kept.insert(0, (name, len));
+                    break;
+                }
+            }
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+        if let Some(error) = first_error {
+            return Err(FsError::Io(error));
+        }
+        Ok(QuarantinePrune {
+            removed,
+            retained: kept.len(),
+            retained_bytes: total,
+        })
+    }
+}
+
+static QUARANTINE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `metadata` describes a plain directory: a directory that is not a link or a
+/// Windows reparse point. Callers pass `symlink_metadata` so a link is never resolved.
+fn is_plain_directory(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_dir() && !is_link_or_reparse_point(metadata)
+}
+
+/// A sortable quarantine name: fixed-width timestamp, sequence and the source temp stem.
+/// The timestamp prefix makes the oldest file sort first, so pruning needs no clock.
+fn quarantine_name(temp_name: &str) -> String {
+    let stem = temp_name
+        .strip_suffix(TEMP_NAME_SUFFIX)
+        .unwrap_or(temp_name);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let sequence = QUARANTINE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{millis:020}-{sequence:06}-{stem}{QUARANTINE_SUFFIX}")
+}
+
+/// Whether `name` has exactly the shape [`quarantine_name`] generates. Pruning uses this
+/// to leave every other file alone.
+fn is_quarantine_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let expected_len = QUARANTINE_TIMESTAMP_DIGITS
+        + 1
+        + QUARANTINE_SEQUENCE_DIGITS
+        + 1
+        + TEMP_NAME_HEX_LEN
+        + QUARANTINE_SUFFIX.len();
+    bytes.len() == expected_len
+        && name.ends_with(QUARANTINE_SUFFIX)
+        && bytes[..QUARANTINE_TIMESTAMP_DIGITS]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[QUARANTINE_TIMESTAMP_DIGITS] == b'-'
+        && bytes[QUARANTINE_TIMESTAMP_DIGITS + 1
+            ..QUARANTINE_TIMESTAMP_DIGITS + 1 + QUARANTINE_SEQUENCE_DIGITS]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[QUARANTINE_TIMESTAMP_DIGITS + 1 + QUARANTINE_SEQUENCE_DIGITS] == b'-'
+        && bytes[QUARANTINE_TIMESTAMP_DIGITS + 2 + QUARANTINE_SEQUENCE_DIGITS
+            ..QUARANTINE_TIMESTAMP_DIGITS + 2 + QUARANTINE_SEQUENCE_DIGITS + TEMP_NAME_HEX_LEN]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
 }
 
 fn is_valid_temp_name(name: &str) -> bool {
@@ -1056,6 +1395,356 @@ mod tests {
             store.path_for("0000000000000000.part"),
             Err(FsError::PathTooLong)
         ));
+    }
+
+    fn quarantine_store() -> (tempfile::TempDir, TempStore, QuarantineStore) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = TempStore::new(dir.path().join("tmp"));
+        let quarantine = QuarantineStore::new(dir.path().join("quarantine"));
+        (dir, store, quarantine)
+    }
+
+    fn temp_name(path: &Path) -> String {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .expect("temp name")
+            .to_owned()
+    }
+
+    #[test]
+    fn quarantine_copies_the_bytes_and_removes_the_temp_file() {
+        let (_dir, store, quarantine) = quarantine_store();
+        let temp = committed_temp(&store, b"corrupt bytes");
+
+        let outcome = quarantine
+            .quarantine(&store, &temp_name(&temp))
+            .expect("quarantine");
+
+        let QuarantineOutcome::Kept(kept) = outcome else {
+            panic!("a small file is kept: {outcome:?}");
+        };
+        assert_eq!(fs::read(&kept).expect("read kept"), b"corrupt bytes");
+        assert!(!temp.exists(), "the temp file is removed after the copy");
+        assert!(is_quarantine_name(&temp_name(&kept)));
+    }
+
+    #[test]
+    fn quarantine_never_replaces_an_existing_file() {
+        let (_dir, store, quarantine) = quarantine_store();
+        quarantine.ensure_dir().expect("quarantine dir");
+        let first = "00000000000000000001-000000-0123456789abcdef.corrupt";
+        let second = "00000000000000000002-000000-0123456789abcdef.corrupt";
+        fs::write(quarantine.dir().join(first), b"keep me").expect("seed");
+        let temp = committed_temp(&store, b"new bytes");
+        let mut candidates = [first, second].into_iter();
+
+        let outcome = quarantine
+            .quarantine_with(&store, &temp_name(&temp), |_| {
+                candidates.next().expect("candidate").to_owned()
+            })
+            .expect("quarantine");
+
+        assert_eq!(
+            outcome,
+            QuarantineOutcome::Kept(quarantine.dir().join(second))
+        );
+        assert_eq!(
+            fs::read(quarantine.dir().join(first)).expect("seed"),
+            b"keep me"
+        );
+        assert_eq!(
+            fs::read(quarantine.dir().join(second)).expect("copy"),
+            b"new bytes"
+        );
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn quarantine_leaves_an_oversized_file_for_the_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = TempStore::new(dir.path().join("tmp"));
+        let quarantine = QuarantineStore::with_limits(
+            dir.path().join("quarantine"),
+            QuarantineLimits {
+                max_files: 4,
+                max_bytes: 100,
+                max_file_bytes: 4,
+            },
+        );
+        let temp = committed_temp(&store, b"12345");
+
+        let outcome = quarantine
+            .quarantine(&store, &temp_name(&temp))
+            .expect("quarantine");
+
+        assert_eq!(outcome, QuarantineOutcome::TooLarge { bytes: 5 });
+        assert!(temp.exists(), "the caller still owns the file");
+        assert!(
+            !quarantine.dir().exists(),
+            "nothing is created for a refused file"
+        );
+    }
+
+    #[test]
+    fn quarantine_of_a_missing_temp_file_is_not_an_error() {
+        let (_dir, store, quarantine) = quarantine_store();
+        assert_eq!(
+            quarantine
+                .quarantine(&store, "0123456789abcdef.part")
+                .expect("missing is fine"),
+            QuarantineOutcome::Missing
+        );
+    }
+
+    #[test]
+    fn quarantine_refuses_names_that_are_not_temp_files() {
+        let (_dir, store, quarantine) = quarantine_store();
+        for name in [
+            "",
+            "../../outside.part",
+            "0123456789abcdef",
+            "0123456789abcdeZ.part",
+        ] {
+            assert!(
+                matches!(
+                    quarantine.quarantine(&store, name),
+                    Err(FsError::InvalidName)
+                ),
+                "{name:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_files_within_count_and_byte_bounds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantine = QuarantineStore::with_limits(
+            dir.path().join("quarantine"),
+            QuarantineLimits {
+                max_files: 2,
+                max_bytes: 45,
+                max_file_bytes: 100,
+            },
+        );
+        quarantine.ensure_dir().expect("dir");
+        let names = [
+            "00000000000000000001-000000-0000000000000001.corrupt",
+            "00000000000000000002-000000-0000000000000002.corrupt",
+            "00000000000000000003-000000-0000000000000003.corrupt",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            fs::write(quarantine.dir().join(name), vec![0u8; (index + 1) * 10]).expect("seed");
+        }
+        let foreign = quarantine.dir().join("notes.txt");
+        fs::write(&foreign, vec![0u8; 1000]).expect("foreign");
+        fs::create_dir(
+            quarantine
+                .dir()
+                .join("00000000000000000004-000000-0000000000000004.corrupt"),
+        )
+        .expect("directory with a quarantine-shaped name");
+
+        let pruned = quarantine.prune().expect("prune");
+
+        // 10 + 20 + 30 = 60 bytes: the oldest file goes for the count bound, then the
+        // next one for the byte bound.
+        assert_eq!(
+            pruned,
+            QuarantinePrune {
+                removed: 2,
+                retained: 1,
+                retained_bytes: 30
+            }
+        );
+        assert!(!quarantine.dir().join(names[0]).exists());
+        assert!(!quarantine.dir().join(names[1]).exists());
+        assert!(quarantine.dir().join(names[2]).exists());
+        assert!(foreign.exists(), "a foreign file is never removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_refuses_a_symlink_source_without_touching_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store, quarantine) = quarantine_store();
+        store.ensure_dir().expect("tmp");
+        let target = dir.path().join("outside.bin");
+        fs::write(&target, b"keep outside").expect("target");
+        symlink(&target, store.dir().join("0123456789abcdef.part")).expect("link");
+
+        let result = quarantine.quarantine(&store, "0123456789abcdef.part");
+
+        assert!(result.is_err(), "a leaf link is not a temp file");
+        assert_eq!(fs::read(&target).expect("target"), b"keep outside");
+        assert!(
+            !quarantine.dir().exists()
+                || fs::read_dir(quarantine.dir())
+                    .expect("dir")
+                    .next()
+                    .is_none(),
+            "nothing is quarantined"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_never_follows_a_link_with_a_quarantine_name() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let quarantine = QuarantineStore::with_limits(
+            dir.path().join("quarantine"),
+            QuarantineLimits {
+                max_files: 0,
+                max_bytes: 0,
+                max_file_bytes: 100,
+            },
+        );
+        quarantine.ensure_dir().expect("dir");
+        let target = dir.path().join("outside.bin");
+        fs::write(&target, b"keep outside").expect("target");
+        symlink(
+            &target,
+            quarantine
+                .dir()
+                .join("00000000000000000001-000000-0000000000000001.corrupt"),
+        )
+        .expect("link");
+
+        let pruned = quarantine.prune().expect("prune");
+
+        assert_eq!(pruned, QuarantinePrune::default());
+        assert_eq!(fs::read(&target).expect("target"), b"keep outside");
+    }
+
+    #[test]
+    fn missing_quarantine_directory_is_fine_and_is_created_on_demand() {
+        let (_dir, _store, quarantine) = quarantine_store();
+
+        assert_eq!(
+            quarantine
+                .prune()
+                .expect("a missing folder is not an error"),
+            QuarantinePrune::default()
+        );
+        assert!(!quarantine.dir().exists());
+
+        quarantine.ensure_dir().expect("create");
+        assert!(quarantine.dir().is_dir());
+    }
+
+    #[test]
+    fn quarantine_directory_that_is_a_file_is_refused() {
+        let (_dir, store, quarantine) = quarantine_store();
+        fs::write(quarantine.dir(), b"not a directory").expect("file");
+        let temp = committed_temp(&store, b"corrupt bytes");
+
+        assert!(matches!(
+            quarantine.ensure_dir(),
+            Err(FsError::UnsafeDirectory)
+        ));
+        assert!(matches!(quarantine.prune(), Err(FsError::UnsafeDirectory)));
+        assert!(matches!(
+            quarantine.quarantine(&store, &temp_name(&temp)),
+            Err(FsError::UnsafeDirectory)
+        ));
+        assert!(temp.exists(), "the caller still owns the source");
+        assert_eq!(
+            fs::read(quarantine.dir()).expect("file"),
+            b"not a directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_refuses_a_linked_directory_and_leaves_its_target_alone() {
+        use std::os::unix::fs::symlink;
+
+        let (dir, store, _) = quarantine_store();
+        let quarantine = QuarantineStore::with_limits(
+            dir.path().join("quarantine"),
+            QuarantineLimits {
+                max_files: 0,
+                max_bytes: 0,
+                max_file_bytes: 100,
+            },
+        );
+        let target = dir.path().join("outside");
+        fs::create_dir(&target).expect("target");
+        let seeded = "00000000000000000001-000000-0000000000000001.corrupt";
+        fs::write(target.join(seeded), b"keep outside").expect("seed");
+        fs::write(target.join("notes.txt"), b"foreign").expect("foreign");
+        symlink(&target, quarantine.dir()).expect("link");
+        let temp = committed_temp(&store, b"corrupt bytes");
+
+        assert!(matches!(
+            quarantine.ensure_dir(),
+            Err(FsError::UnsafeDirectory)
+        ));
+        // A zero bound would delete the seeded file if the prune followed the link.
+        assert!(matches!(quarantine.prune(), Err(FsError::UnsafeDirectory)));
+        assert!(matches!(
+            quarantine.quarantine(&store, &temp_name(&temp)),
+            Err(FsError::UnsafeDirectory)
+        ));
+
+        assert!(temp.exists(), "the caller still owns the source");
+        assert_eq!(
+            fs::read(target.join(seeded)).expect("seed"),
+            b"keep outside"
+        );
+        assert_eq!(
+            fs::read(target.join("notes.txt")).expect("foreign"),
+            b"foreign"
+        );
+        assert_eq!(
+            fs::read_dir(&target).expect("target").count(),
+            2,
+            "nothing is written through the link"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_refuses_a_linked_directory_when_a_link_can_be_created() {
+        use std::os::windows::fs::symlink_dir;
+
+        let (dir, store, _) = quarantine_store();
+        let quarantine = QuarantineStore::with_limits(
+            dir.path().join("quarantine"),
+            QuarantineLimits {
+                max_files: 0,
+                max_bytes: 0,
+                max_file_bytes: 100,
+            },
+        );
+        let target = dir.path().join("outside");
+        fs::create_dir(&target).expect("target");
+        let seeded = "00000000000000000001-000000-0000000000000001.corrupt";
+        fs::write(target.join(seeded), b"keep outside").expect("seed");
+        if symlink_dir(&target, quarantine.dir()).is_err() {
+            // Creating a link needs Developer Mode or SeCreateSymbolicLinkPrivilege.
+            // The review harness covers a junction; this test claims nothing here.
+            return;
+        }
+        let temp = committed_temp(&store, b"corrupt bytes");
+
+        assert!(matches!(
+            quarantine.ensure_dir(),
+            Err(FsError::UnsafeDirectory)
+        ));
+        assert!(matches!(quarantine.prune(), Err(FsError::UnsafeDirectory)));
+        assert!(matches!(
+            quarantine.quarantine(&store, &temp_name(&temp)),
+            Err(FsError::UnsafeDirectory)
+        ));
+
+        assert!(temp.exists(), "the caller still owns the source");
+        assert_eq!(
+            fs::read(target.join(seeded)).expect("seed"),
+            b"keep outside"
+        );
     }
 }
 

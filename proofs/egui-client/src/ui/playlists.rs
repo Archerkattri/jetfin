@@ -5,7 +5,8 @@
 //! typed [`PlaylistIntent`] values for its caller to handle.
 
 use super::{ui_text, ui_text_args};
-use egui::{self, Color32, Role};
+use crate::theme::{self, Palette};
+use egui::{self, Role};
 use kattri_i18n::ids;
 use std::collections::BTreeSet;
 
@@ -19,7 +20,6 @@ pub const MAX_ADDABLE_MEDIA: usize = 500;
 /// non-whitespace Unicode characters.
 pub const MAX_PLAYLIST_NAME_CHARS: usize = 100;
 
-const ROW_HEIGHT: f32 = 36.0;
 const MAX_LABEL_CHARS: usize = 512;
 const MAX_IDENTIFIER_CHARS: usize = 256;
 
@@ -175,24 +175,33 @@ pub fn show(
     input: PlaylistInput<'_>,
     state: &mut PlaylistUiState,
 ) -> PlaylistResponse {
+    let colors = crate::theme::active_palette();
     let mut response = PlaylistResponse::default();
-    ui.heading(
+    ui.label(
         egui::RichText::new(ui_text(ids::PLAYLISTS_HEADING_TITLE))
-            .size(28.0)
-            .strong(),
+            .size(26.0)
+            .strong()
+            .color(colors.text),
     );
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     if let Some(error) = input.error {
-        ui.colored_label(Color32::LIGHT_RED, error);
+        ui.colored_label(colors.danger, error);
     }
 
-    create_playlist_controls(ui, state, &mut response);
+    create_playlist_controls(ui, state, &mut response, colors);
     ui.separator();
-    playlist_cards(ui, input.playlists, &mut response);
+    playlist_cards(ui, input.playlists, &mut response, colors);
 
     if let Some(opened) = input.opened_playlist {
         ui.separator();
-        opened_playlist(ui, opened, input.addable_media, state, &mut response);
+        opened_playlist(
+            ui,
+            opened,
+            input.addable_media,
+            state,
+            &mut response,
+            colors,
+        );
     } else {
         ui.label(ui_text(ids::PLAYLISTS_EMPTY_CHOOSE));
     }
@@ -203,6 +212,7 @@ fn create_playlist_controls(
     ui: &mut egui::Ui,
     state: &mut PlaylistUiState,
     response: &mut PlaylistResponse,
+    colors: Palette,
 ) {
     ui.label(ui_text(ids::PLAYLISTS_HEADING_CREATE));
     ui.horizontal_wrapped(|ui| {
@@ -222,7 +232,10 @@ fn create_playlist_controls(
             state.name_error = None;
         }
 
-        let submit = ui.button(ui_text(ids::PLAYLISTS_BUTTON_CREATE));
+        let submit = ui.add(
+            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_CREATE))
+                .corner_radius(theme::corner_radius(theme::RADIUS_CONTROL)),
+        );
         submit.widget_info(|| {
             egui::WidgetInfo::labeled(
                 Role::Button,
@@ -243,23 +256,36 @@ fn create_playlist_controls(
         }
     });
     if let Some(error) = state.name_error {
-        ui.colored_label(Color32::LIGHT_RED, error.message());
+        ui.colored_label(colors.danger, error.message());
     }
 }
 
-fn playlist_cards(ui: &mut egui::Ui, playlists: &[PlaylistCard], response: &mut PlaylistResponse) {
+fn playlist_cards(
+    ui: &mut egui::Ui,
+    playlists: &[PlaylistCard],
+    response: &mut PlaylistResponse,
+    colors: Palette,
+) {
     ui.heading(ui_text(ids::PLAYLISTS_HEADING_YOURS));
     let shown = playlists.len().min(MAX_PLAYLIST_CARDS);
     if shown == 0 {
         ui.label(ui_text(ids::PLAYLISTS_EMPTY_NONE));
         return;
     }
+    show_omitted(
+        ui,
+        playlists.len() - shown,
+        ui_text(ids::PLAYLISTS_NOUN_PLAYLISTS),
+    );
 
+    let card_radius = theme::corner_radius(theme::RADIUS_CARD);
+    let row_height = 42.0;
     egui::ScrollArea::vertical()
         .id_salt("playlist_cards")
-        .max_height(220.0)
-        .show_rows(ui, ROW_HEIGHT, shown, |ui, rows| {
-            for index in rows {
+        .max_height(360.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, shown, |ui, range| {
+            for index in range {
                 let card = &playlists[index];
                 let label = match card.entry_count {
                     Some(count) => ui_text_args(
@@ -272,7 +298,14 @@ fn playlist_cards(ui: &mut egui::Ui, playlists: &[PlaylistCard], response: &mut 
                     None => bounded_label(&card.name),
                 };
                 let enabled = valid_id(&card.playlist_id);
-                let button = ui.add_enabled(enabled, egui::Button::new(label));
+                let button = ui.add_enabled(
+                    enabled,
+                    egui::Button::new(label)
+                        .fill(colors.panel)
+                        .stroke(egui::Stroke::new(1.0, colors.divider))
+                        .corner_radius(card_radius)
+                        .min_size(egui::vec2(ui.available_width(), 36.0)),
+                );
                 button.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         Role::Button,
@@ -290,11 +323,6 @@ fn playlist_cards(ui: &mut egui::Ui, playlists: &[PlaylistCard], response: &mut 
                 }
             }
         });
-    show_omitted(
-        ui,
-        playlists.len() - shown,
-        ui_text(ids::PLAYLISTS_NOUN_PLAYLISTS),
-    );
 }
 
 fn opened_playlist(
@@ -303,18 +331,21 @@ fn opened_playlist(
     addable_media: &[AddableMedia],
     state: &mut PlaylistUiState,
     response: &mut PlaylistResponse,
+    colors: Palette,
 ) {
-    ui.heading(
+    ui.label(
         egui::RichText::new(bounded_label(opened.name))
-            .size(24.0)
-            .strong(),
+            .size(22.0)
+            .strong()
+            .color(colors.text),
     );
-    ui.add_space(4.0);
+    ui.add_space(theme::SPACE_XS);
     let playlist_id_valid = valid_id(opened.playlist_id);
+    let control_radius = theme::corner_radius(theme::RADIUS_CONTROL);
     ui.horizontal_wrapped(|ui| {
         let play = ui.add_enabled(
             playlist_id_valid,
-            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_PLAY)),
+            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_PLAY)).corner_radius(control_radius),
         );
         play.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -336,7 +367,8 @@ fn opened_playlist(
     let can_add = playlist_id_valid && !selected_ids.is_empty();
     let add = ui.add_enabled(
         can_add,
-        egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_ADD_SELECTED)),
+        egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_ADD_SELECTED))
+            .corner_radius(control_radius),
     );
     add.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -353,7 +385,7 @@ fn opened_playlist(
     }
 
     ui.label(ui_text(ids::PLAYLISTS_HEADING_ENTRIES));
-    playlist_entries(ui, opened, response);
+    playlist_entries(ui, opened, response, colors);
 }
 
 fn addable_media_list(ui: &mut egui::Ui, media: &[AddableMedia], state: &mut PlaylistUiState) {
@@ -362,11 +394,18 @@ fn addable_media_list(ui: &mut egui::Ui, media: &[AddableMedia], state: &mut Pla
         ui.label(ui_text(ids::PLAYLISTS_EMPTY_NO_MEDIA));
         return;
     }
+    show_omitted(
+        ui,
+        media.len() - shown,
+        ui_text(ids::PLAYLISTS_NOUN_MEDIA_ITEMS),
+    );
+    let row_height = (ui.spacing().interact_size.y + ui.spacing().item_spacing.y).max(26.0);
     egui::ScrollArea::vertical()
         .id_salt("playlist_addable_media")
-        .max_height(180.0)
-        .show_rows(ui, ROW_HEIGHT, shown, |ui, rows| {
-            for index in rows {
+        .max_height(300.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, shown, |ui, range| {
+            for index in range {
                 let item = &media[index];
                 let enabled = valid_id(&item.media_id);
                 let mut selected = state.selected_media_ids.contains(&item.media_id);
@@ -393,22 +432,31 @@ fn addable_media_list(ui: &mut egui::Ui, media: &[AddableMedia], state: &mut Pla
                 }
             }
         });
-    show_omitted(
-        ui,
-        media.len() - shown,
-        ui_text(ids::PLAYLISTS_NOUN_MEDIA_ITEMS),
-    );
 }
 
-fn playlist_entries(ui: &mut egui::Ui, opened: OpenPlaylist<'_>, response: &mut PlaylistResponse) {
+fn playlist_entries(
+    ui: &mut egui::Ui,
+    opened: OpenPlaylist<'_>,
+    response: &mut PlaylistResponse,
+    colors: Palette,
+) {
     let entries = opened.entries;
     let shown = entries.len().min(MAX_PLAYLIST_ENTRIES);
     if shown == 0 {
         ui.label(ui_text(ids::PLAYLISTS_EMPTY_ENTRIES));
         return;
     }
+    show_omitted(
+        ui,
+        entries.len() - shown,
+        ui_text(ids::PLAYLISTS_NOUN_ENTRIES),
+    );
+    let control_radius = theme::corner_radius(theme::RADIUS_CONTROL);
     if ui
-        .button(ui_text(ids::PLAYLISTS_BUTTON_DOWNLOAD_ALL))
+        .add(
+            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_DOWNLOAD_ALL))
+                .corner_radius(control_radius),
+        )
         .clicked()
     {
         response.intents.push(PlaylistIntent::DownloadAll {
@@ -419,20 +467,30 @@ fn playlist_entries(ui: &mut egui::Ui, opened: OpenPlaylist<'_>, response: &mut 
                 .collect(),
         });
     }
+    let row_height = (ui.spacing().interact_size.y + ui.spacing().item_spacing.y).max(32.0);
     egui::ScrollArea::vertical()
-        .id_salt("playlist_ordered_entries")
-        .max_height(320.0)
-        .show_rows(ui, ROW_HEIGHT, shown, |ui, rows| {
-            for index in rows {
+        .id_salt("playlist_entries")
+        .max_height(360.0)
+        .auto_shrink([false, true])
+        .show_rows(ui, row_height, shown, |ui, range| {
+            for index in range {
                 let entry = &entries[index];
                 let entry_id_valid = valid_id(&entry.playlist_entry_id);
                 ui.push_id(("playlist_entry", index, &entry.playlist_entry_id), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}. {}", index + 1, bounded_label(&entry.title)));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}. {}",
+                                index + 1,
+                                bounded_label(&entry.title)
+                            ))
+                            .color(colors.text),
+                        );
 
                         let move_up = ui.add_enabled(
                             entry_id_valid && index > 0,
-                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_MOVE_UP)),
+                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_MOVE_UP))
+                                .corner_radius(control_radius),
                         );
                         move_up.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -454,7 +512,8 @@ fn playlist_entries(ui: &mut egui::Ui, opened: OpenPlaylist<'_>, response: &mut 
 
                         let move_down = ui.add_enabled(
                             entry_id_valid && index + 1 < shown,
-                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_MOVE_DOWN)),
+                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_MOVE_DOWN))
+                                .corner_radius(control_radius),
                         );
                         move_down.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -476,7 +535,8 @@ fn playlist_entries(ui: &mut egui::Ui, opened: OpenPlaylist<'_>, response: &mut 
 
                         let remove = ui.add_enabled(
                             entry_id_valid,
-                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_REMOVE)),
+                            egui::Button::new(ui_text(ids::PLAYLISTS_BUTTON_REMOVE))
+                                .corner_radius(control_radius),
                         );
                         remove.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -498,11 +558,6 @@ fn playlist_entries(ui: &mut egui::Ui, opened: OpenPlaylist<'_>, response: &mut 
                 });
             }
         });
-    show_omitted(
-        ui,
-        entries.len() - shown,
-        ui_text(ids::PLAYLISTS_NOUN_ENTRIES),
-    );
 }
 
 fn selected_media_in_candidate_order(

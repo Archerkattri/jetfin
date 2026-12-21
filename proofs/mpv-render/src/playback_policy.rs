@@ -204,63 +204,6 @@ pub fn hwdec_for_decode_mode(decode_mode: &str) -> Option<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// HDR output and tone mapping
-// ---------------------------------------------------------------------------
-
-/// What the video output does with an HDR source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HdrOutputPlan {
-    /// The source is SDR. No HDR option is written.
-    SdrSource,
-    /// HDR source, HDR display, and passthrough enabled: the output signals its colorspace.
-    HdrPassthrough,
-    /// HDR source, HDR display, passthrough disabled: tone map to the display's peak.
-    ToneMapToHdrDisplay,
-    /// HDR source on a display that is not HDR: tone map to SDR.
-    ToneMapToSdr,
-}
-
-/// Choose the HDR output plan from the source, the display, and the passthrough setting.
-pub fn hdr_output_plan(
-    source_is_hdr: bool,
-    display_is_hdr: bool,
-    passthrough_enabled: bool,
-) -> HdrOutputPlan {
-    match (source_is_hdr, display_is_hdr, passthrough_enabled) {
-        (false, _, _) => HdrOutputPlan::SdrSource,
-        (true, true, true) => HdrOutputPlan::HdrPassthrough,
-        (true, true, false) => HdrOutputPlan::ToneMapToHdrDisplay,
-        (true, false, _) => HdrOutputPlan::ToneMapToSdr,
-    }
-}
-
-/// The mpv option pairs for an HDR output plan.
-///
-/// `target-colorspace-hint` and `hdr-compute-peak` take `yes` or `no`. `tone-mapping` takes a
-/// named algorithm, and `auto` lets mpv choose. The values follow the mpv manual.
-/// [UNCONFIRMED against the pinned libmpv. None of these names is on the `mpv_options`
-/// allowlist yet.]
-pub fn hdr_output_pairs(plan: HdrOutputPlan) -> Vec<(&'static str, &'static str)> {
-    match plan {
-        HdrOutputPlan::SdrSource => Vec::new(),
-        HdrOutputPlan::HdrPassthrough => vec![
-            ("target-colorspace-hint", "yes"),
-            ("hdr-compute-peak", "yes"),
-        ],
-        HdrOutputPlan::ToneMapToHdrDisplay => vec![
-            ("target-colorspace-hint", "no"),
-            ("tone-mapping", "auto"),
-            ("hdr-compute-peak", "yes"),
-        ],
-        HdrOutputPlan::ToneMapToSdr => vec![
-            ("target-colorspace-hint", "no"),
-            ("tone-mapping", "auto"),
-            ("hdr-compute-peak", "yes"),
-        ],
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Refresh-rate matching
 // ---------------------------------------------------------------------------
 
@@ -335,57 +278,6 @@ pub fn refresh_plan(
 
 fn is_near(rate: f64, target: f64) -> bool {
     (rate - target).abs() < 0.01
-}
-
-// ---------------------------------------------------------------------------
-// Dolby Vision layer choice
-// ---------------------------------------------------------------------------
-
-/// The Dolby Vision preference, in the spelling used by `video.hdr_preference`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DvPreference {
-    Auto,
-    Dovi,
-    Hdr10,
-}
-
-/// The layer of a Dolby Vision file that is played.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DolbyVisionLayer {
-    /// The file carries no Dolby Vision metadata. The normal HDR or SDR path applies.
-    NotDolbyVision,
-    /// The Dolby Vision enhancement is played. Only chosen when the display is Dolby Vision
-    /// capable and the preference asks for it.
-    DolbyVision,
-    /// The HDR10-compatible base layer is played.
-    Hdr10Base,
-    /// The file has no HDR10-compatible base layer, so its SDR base layer is played.
-    SdrBase,
-}
-
-/// Choose the layer to play.
-///
-/// Default policy: when Dolby Vision is present and the display is not Dolby Vision capable,
-/// play the HDR10-compatible base layer if the file has one, and the SDR base layer otherwise.
-/// The Dolby Vision enhancement is chosen only on a capable display with the `dovi` preference.
-/// `display_dv_capable` must be set only when a Dolby Vision output path has been measured.
-pub fn dolby_vision_layer(
-    dv_present: bool,
-    display_dv_capable: bool,
-    hdr10_base_available: bool,
-    preference: DvPreference,
-) -> DolbyVisionLayer {
-    if !dv_present {
-        return DolbyVisionLayer::NotDolbyVision;
-    }
-    if display_dv_capable && preference == DvPreference::Dovi {
-        return DolbyVisionLayer::DolbyVision;
-    }
-    if hdr10_base_available {
-        DolbyVisionLayer::Hdr10Base
-    } else {
-        DolbyVisionLayer::SdrBase
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -775,57 +667,6 @@ mod tests {
         }
     }
 
-    // --- HDR output ----------------------------------------------------------------------
-
-    #[test]
-    fn hdr_plan_table() {
-        let table = [
-            (false, false, false, HdrOutputPlan::SdrSource),
-            (false, true, true, HdrOutputPlan::SdrSource),
-            (true, true, true, HdrOutputPlan::HdrPassthrough),
-            (true, true, false, HdrOutputPlan::ToneMapToHdrDisplay),
-            (true, false, true, HdrOutputPlan::ToneMapToSdr),
-            (true, false, false, HdrOutputPlan::ToneMapToSdr),
-        ];
-        for (source, display, passthrough, expected) in table {
-            assert_eq!(
-                hdr_output_plan(source, display, passthrough),
-                expected,
-                "source={source} display={display} passthrough={passthrough}"
-            );
-        }
-    }
-
-    #[test]
-    fn hdr_pairs_for_each_plan() {
-        assert!(hdr_output_pairs(HdrOutputPlan::SdrSource).is_empty());
-        assert_eq!(
-            hdr_output_pairs(HdrOutputPlan::HdrPassthrough),
-            vec![
-                ("target-colorspace-hint", "yes"),
-                ("hdr-compute-peak", "yes")
-            ]
-        );
-        let sdr = hdr_output_pairs(HdrOutputPlan::ToneMapToSdr);
-        assert!(sdr.contains(&("tone-mapping", "auto")));
-        assert_eq!(sdr, hdr_output_pairs(HdrOutputPlan::ToneMapToHdrDisplay));
-    }
-
-    #[test]
-    fn tone_mapped_plans_never_request_colorspace_passthrough() {
-        for plan in [
-            HdrOutputPlan::ToneMapToSdr,
-            HdrOutputPlan::ToneMapToHdrDisplay,
-        ] {
-            assert!(
-                hdr_output_pairs(plan)
-                    .iter()
-                    .all(|pair| *pair != ("target-colorspace-hint", "yes")),
-                "{plan:?}"
-            );
-        }
-    }
-
     // --- Refresh rate --------------------------------------------------------------------
 
     #[test]
@@ -915,96 +756,6 @@ mod tests {
     #[test]
     fn override_range_is_inside_the_allowlist_range() {
         assert!(validate("display-fps-override", OptionValue::Float(48.0)).is_ok());
-    }
-
-    // --- Dolby Vision --------------------------------------------------------------------
-
-    #[test]
-    fn dolby_vision_table() {
-        let table = [
-            (
-                false,
-                false,
-                false,
-                DvPreference::Auto,
-                DolbyVisionLayer::NotDolbyVision,
-            ),
-            (
-                false,
-                true,
-                true,
-                DvPreference::Dovi,
-                DolbyVisionLayer::NotDolbyVision,
-            ),
-            (
-                true,
-                false,
-                true,
-                DvPreference::Auto,
-                DolbyVisionLayer::Hdr10Base,
-            ),
-            (
-                true,
-                false,
-                false,
-                DvPreference::Auto,
-                DolbyVisionLayer::SdrBase,
-            ),
-            (
-                true,
-                false,
-                true,
-                DvPreference::Dovi,
-                DolbyVisionLayer::Hdr10Base,
-            ),
-            (
-                true,
-                false,
-                false,
-                DvPreference::Hdr10,
-                DolbyVisionLayer::SdrBase,
-            ),
-            (
-                true,
-                true,
-                true,
-                DvPreference::Dovi,
-                DolbyVisionLayer::DolbyVision,
-            ),
-            (
-                true,
-                true,
-                true,
-                DvPreference::Auto,
-                DolbyVisionLayer::Hdr10Base,
-            ),
-            (
-                true,
-                true,
-                false,
-                DvPreference::Dovi,
-                DolbyVisionLayer::DolbyVision,
-            ),
-        ];
-        for (present, capable, base, preference, expected) in table {
-            assert_eq!(
-                dolby_vision_layer(present, capable, base, preference),
-                expected,
-                "present={present} capable={capable} base={base} preference={preference:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dolby_vision_is_never_chosen_on_a_display_that_is_not_capable() {
-        for base in [true, false] {
-            for preference in [DvPreference::Auto, DvPreference::Dovi, DvPreference::Hdr10] {
-                assert_ne!(
-                    dolby_vision_layer(true, false, base, preference),
-                    DolbyVisionLayer::DolbyVision
-                );
-            }
-        }
     }
 
     // --- Frame, chapter, and A-B loop commands -----------------------------------------

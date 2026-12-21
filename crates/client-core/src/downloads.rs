@@ -353,6 +353,14 @@ impl DownloadJob {
         Ok(())
     }
 
+    /// Re-enters verification for a restored job that was interrupted after the body finished.
+    /// The transfer reuses its durable bytes and the normal response checks decide completion.
+    pub fn restart_verification(&mut self) -> Result<(), DownloadTransitionError> {
+        self.transition(DownloadState::Paused)?;
+        self.snapshot.state = DownloadState::Queued;
+        Ok(())
+    }
+
     fn check_total(&self, actual: u64) -> Result<(), DownloadTransitionError> {
         if let Some(expected) = self.snapshot.expected_total_length
             && expected != actual

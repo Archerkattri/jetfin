@@ -15,6 +15,8 @@ struct Metrics {
     first_video_elapsed: Option<Duration>,
     queued_at: Option<Instant>,
     queue_to_first_swap: Option<Duration>,
+    early_video_swaps: u64,
+    rendered_video_swaps: u64,
 }
 
 impl Metrics {
@@ -67,6 +69,8 @@ static METRICS: Mutex<Metrics> = Mutex::new(Metrics {
     first_video_elapsed: None,
     queued_at: None,
     queue_to_first_swap: None,
+    early_video_swaps: 0,
+    rendered_video_swaps: 0,
 });
 
 /// Starts a fresh measurement session at the supplied monotonic time.
@@ -76,9 +80,15 @@ pub fn start(at: Instant) {
 }
 
 /// Records render-entry-through-buffer-swap duration using an injectable clock.
-pub fn frame(started: Instant, finished: Instant) {
+pub fn frame(started: Instant, finished: Instant, early_video: bool, rendered_video: bool) {
     let mut metrics = METRICS.lock().unwrap_or_else(|error| error.into_inner());
     metrics.frame(started, finished);
+    metrics.early_video_swaps = metrics
+        .early_video_swaps
+        .saturating_add(u64::from(early_video));
+    metrics.rendered_video_swaps = metrics
+        .rendered_video_swaps
+        .saturating_add(u64::from(rendered_video));
 }
 
 /// Marks a playback queue operation as the next one-shot presentation measurement.
@@ -148,16 +158,21 @@ pub fn dump() -> std::io::Result<()> {
                 "KATTRI_DEBUG_DIR is not configured",
             )
         })?;
-    let (mut samples, first_ui_swap, first_video_swap, queued) = {
+    let (mut samples, first_ui_swap, first_video_swap, queued, early, rendered) = {
         let metrics = METRICS.lock().unwrap_or_else(|error| error.into_inner());
         (
             metrics.frames.iter().copied().collect::<Vec<_>>(),
             metrics.first_ui_swap_elapsed,
             metrics.first_video_elapsed,
             metrics.queue_to_first_swap,
+            metrics.early_video_swaps,
+            metrics.rendered_video_swaps,
         )
     };
-    let report = format_report(&mut samples, first_ui_swap, first_video_swap, queued);
+    let mut report = format_report(&mut samples, first_ui_swap, first_video_swap, queued);
+    report.push_str(&format!(
+        "early_video_swaps={early}\nrendered_video_swaps={rendered}\n"
+    ));
     std::fs::write(directory.join("qa-metrics.txt"), report)
 }
 

@@ -13,7 +13,9 @@ photo-counters = []
 jellyfin-api = { path = "../jellyfin-api" }
 kattri-guard = { path = "../kattri-guard" }
 kattri-settings = { path = "../kattri-settings" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
 url = "2"
 
 [dev-dependencies]
-serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

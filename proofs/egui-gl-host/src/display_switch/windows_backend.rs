@@ -5,7 +5,9 @@
 //! Windows reports whole hertz here, so 23.976 Hz shows as 24 Hz and 59.94 Hz as 60 Hz (or 59);
 //! the matching tolerance in `display_match` covers that.
 
-use kattri_client_core::display_match::{DisplayBackend, DisplayMode};
+use kattri_client_core::display_match::{
+    DisplayBackend, DisplayMode, DisplayModeCapability, DisplayServerKind,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CDS_FULLSCREEN, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_BADDUALVIEW,
     DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
@@ -50,6 +52,11 @@ fn describe(code: i32) -> &'static str {
 
 impl DisplayBackend for PrimaryDisplay {
     type Error = String;
+
+    fn capability(&mut self) -> DisplayModeCapability {
+        // The same Windows path as before FM-18: change the rate, never the resolution.
+        DisplayServerKind::Windows.capability()
+    }
 
     fn current_mode(&mut self) -> Result<DisplayMode, String> {
         let mut raw = blank();

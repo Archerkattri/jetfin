@@ -27,6 +27,7 @@ mod playlists;
 mod quick_connect;
 pub mod remote;
 pub mod remote_command;
+mod remote_control;
 mod remote_subtitles;
 mod request_headers;
 mod search;
@@ -90,6 +91,7 @@ pub use playlists::{
     PlaylistUserPermissions,
 };
 pub use quick_connect::{QuickConnectRequest, QuickConnectSecret, QuickConnectStatus};
+pub use remote_control::{MAX_REMOTE_SESSIONS, RemoteNowPlaying, RemotePlayState, RemoteSession};
 pub use remote_subtitles::{
     CultureDto, ItemSubtitleStream, MAX_REMOTE_SUBTITLES, MAX_SUBTITLE_FILE_BYTES,
     RemoteSubtitleInfo, subtitle_file_format,
@@ -114,7 +116,7 @@ pub use theme_media::{MAX_THEME_MEDIA_ITEMS, ThemeMediaItems, ThemeMediaResult};
 use std::{
     collections::HashMap,
     fmt,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -716,6 +718,7 @@ impl JellyfinClient {
     ) -> Result<BaseItemDto, ApiError> {
         // `endpoint` appends each value as a URL path segment, so reserved
         // characters in an ID cannot change the route structure.
+        home::validate_id(item_id)?;
         let url = self.endpoint(&["Items", item_id]);
         let request = self
             .http
@@ -999,7 +1002,10 @@ impl JellyfinClient {
             encode_auth_value(&self.config.version),
         ));
         if let Some(token) = token {
-            metadata.push_str(&format!(", Token=\"{}\"", encode_auth_value(token)));
+            let encoded = Zeroizing::new(encode_auth_value(token));
+            metadata.push_str(", Token=\"");
+            metadata.push_str(&encoded);
+            metadata.push('"');
         }
         metadata
     }
@@ -1031,9 +1037,7 @@ fn is_local_host(host: &str) -> bool {
         return true;
     }
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => {
-            address.is_loopback() || address.is_private() || address.is_link_local()
-        }
+        Ok(IpAddr::V4(address)) => is_local_ipv4(address),
         Ok(IpAddr::V6(address)) => {
             if address.is_loopback() || address.is_unicast_link_local() {
                 return true;
@@ -1042,6 +1046,64 @@ fn is_local_host(host: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn is_local_ipv4(address: Ipv4Addr) -> bool {
+    address.is_loopback() || address.is_private() || address.is_link_local()
+}
+
+/// Reject literal non-public addresses for third-party provider thumbnails. DNS names still
+/// need resolver-level checks; this closes the direct-IP gaps alongside [`is_local_host`].
+pub(crate) fn is_public_thumbnail_literal(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    match host.parse::<IpAddr>() {
+        Ok(address) => is_public_thumbnail_ip(address),
+        Err(_) => true,
+    }
+}
+
+/// Whether a resolved address is suitable for a third-party provider thumbnail request.
+pub(crate) fn is_public_thumbnail_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_thumbnail_ipv4(address),
+        IpAddr::V6(address) => {
+            if address.is_loopback()
+                || address.is_unicast_link_local()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || address.segments()[0] & 0xfe00 == 0xfc00
+            {
+                return false;
+            }
+            ipv4_mapped(address).is_none_or(is_public_thumbnail_ipv4)
+        }
+    }
+}
+
+fn is_public_thumbnail_ipv4(address: Ipv4Addr) -> bool {
+    let octets = address.octets();
+    let carrier_grade_nat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    !(is_local_ipv4(address)
+        || address.is_unspecified()
+        || address.is_broadcast()
+        || address.is_multicast()
+        || carrier_grade_nat
+        || octets[0] == 0)
+}
+
+fn ipv4_mapped(address: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segments = address.segments();
+    (segments[..6] == [0, 0, 0, 0, 0, 0xffff]).then(|| {
+        Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        )
+    })
 }
 
 fn encode_auth_value(value: &str) -> String {
@@ -1315,7 +1377,13 @@ impl ApiError {
             Self::ReauthenticationRequired => ErrorClass::AuthExpired,
             Self::Forbidden => ErrorClass::Forbidden,
             Self::HttpStatus(status) if *status == StatusCode::NOT_FOUND => ErrorClass::NotFound,
-            Self::HttpStatus(status) if status.is_server_error() => ErrorClass::ServerUnavailable,
+            Self::HttpStatus(status)
+                if status.is_server_error()
+                    || *status == StatusCode::REQUEST_TIMEOUT
+                    || *status == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                ErrorClass::ServerUnavailable
+            }
             Self::Unavailable { .. } => ErrorClass::ServerUnavailable,
             Self::InvalidConfiguration
             | Self::ClientInitialization
@@ -2487,12 +2555,63 @@ mod base_item_dto_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    pub(crate) async fn read_request(socket: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 2048];
+        loop {
+            let count = socket.read(&mut chunk).await.expect("read request");
+            assert_ne!(count, 0, "client closed before sending headers");
+            request.extend_from_slice(&chunk[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                return String::from_utf8_lossy(&request).into_owned();
+            }
+        }
+    }
+
+    /// Serve one fixed response on a loopback listener and return the request text.
+    pub(crate) async fn serve_once(
+        response: impl AsRef<[u8]>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let response = response.as_ref().to_vec();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept client");
+            let request = read_request(&mut socket).await;
+            socket.write_all(&response).await.expect("write response");
+            request
+        });
+        (address, server)
+    }
+
+    pub(crate) fn request_url(request: &str) -> url::Url {
+        let target = request
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .expect("request target");
+        url::Url::parse(&format!("http://localhost{target}")).expect("request URL")
+    }
+
+    pub(crate) fn params(url: &url::Url) -> std::collections::HashMap<String, String> {
+        url.query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
 mod primary_image_tests {
     use super::{
         ApiError, ClientConfig, ItemFilter, ItemQuery, JellyfinClient, Session, StatusCode, UserDto,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use crate::test_support::serve_once;
 
     #[derive(Clone, Default)]
     struct CapturedEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -2550,19 +2669,6 @@ mod primary_image_tests {
         }
     }
 
-    async fn read_request(socket: &mut TcpStream) -> String {
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 2048];
-        loop {
-            let count = socket.read(&mut chunk).await.expect("read request");
-            assert_ne!(count, 0, "client closed before sending headers");
-            request.extend_from_slice(&chunk[..count]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                return String::from_utf8_lossy(&request).into_owned();
-            }
-        }
-    }
-
     fn client_for(address: std::net::SocketAddr) -> JellyfinClient {
         let config = ClientConfig::new(
             &format!("http://{address}/jellyfin"),
@@ -2576,23 +2682,13 @@ mod primary_image_tests {
     }
 
     async fn items_error_response(body: Vec<u8>) -> Result<(), ApiError> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let _request = read_request(&mut socket).await;
-            let headers = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            socket
-                .write_all(headers.as_bytes())
-                .await
-                .expect("write response headers");
-            socket.write_all(&body).await.expect("write response body");
-        });
+        let mut response = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        let (address, server) = serve_once(response).await;
 
         let query = ItemQuery {
             filters: Some(vec![ItemFilter::IsUnplayed]),
@@ -2606,21 +2702,10 @@ mod primary_image_tests {
     #[tokio::test]
     async fn search_term_is_query_encoded_types_are_preserved_and_term_is_not_logged() {
         let search_term = "A&B #C+100% café 東京";
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
-                )
-                .await
-                .expect("write response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
+        )
+        .await;
 
         let events = CapturedEvents::default();
         let dispatch = tracing::Dispatch::new(events.clone());
@@ -2697,21 +2782,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn requests_tagged_jpeg_with_auth_header_and_preserves_reverse_proxy_path() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
-                )
-                .await
-                .expect("write image response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
+        )
+        .await;
 
         let client = client_for(address);
         let image = client
@@ -2736,21 +2810,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn similar_items_uses_authenticated_route_and_bounded_limit() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
-                )
-                .await
-                .expect("write response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
+        )
+        .await;
 
         let response = client_for(address)
             .list_similar(&session(), "item/id", 1000)
@@ -2770,21 +2833,10 @@ mod primary_image_tests {
     #[tokio::test]
     async fn similar_items_preserves_not_found_and_server_errors() {
         for status in [StatusCode::NOT_FOUND, StatusCode::INTERNAL_SERVER_ERROR] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock server");
-            let address = listener.local_addr().expect("mock server address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept client");
-                let _ = read_request(&mut socket).await;
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write error response");
-            });
+            let (address, server) = serve_once(format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
 
             let result = client_for(address)
                 .list_similar(&session(), "item-id", 10)
@@ -2796,21 +2848,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn person_items_uses_items_route_with_person_ids() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
-                )
-                .await
-                .expect("write response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"Items\":[]}",
+        )
+        .await;
 
         let response = client_for(address)
             .list_person_items(&session(), "person-1", 12)
@@ -2829,21 +2870,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn requests_primary_image_without_tag_when_server_omits_image_tags() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
-                )
-                .await
-                .expect("write image response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
+        )
+        .await;
 
         let image = client_for(address)
             .get_primary_image(&session(), "item-id", None)
@@ -2860,21 +2890,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn requests_authenticated_person_image_with_encoded_name_and_tag() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let request = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
-                )
-                .await
-                .expect("write image response");
-            request
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG",
+        )
+        .await;
 
         let image = client_for(address)
             .get_person_image(&session(), "Ada Lovelace/Byron", Some("cache/tag"))
@@ -2901,21 +2920,10 @@ mod primary_image_tests {
     #[tokio::test]
     async fn person_image_keeps_not_found_and_server_errors_typed() {
         for status in [StatusCode::NOT_FOUND, StatusCode::INTERNAL_SERVER_ERROR] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock server");
-            let address = listener.local_addr().expect("mock server address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept client");
-                let _ = read_request(&mut socket).await;
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write error response");
-            });
+            let (address, server) = serve_once(format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
 
             let result = client_for(address)
                 .get_person_image(&session(), "Ada", None)
@@ -2950,20 +2958,10 @@ mod primary_image_tests {
 
     #[tokio::test]
     async fn rejects_oversized_content_length_before_reading_the_body() {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock server");
-        let address = listener.local_addr().expect("mock server address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept client");
-            let _ = read_request(&mut socket).await;
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 5242881\r\nConnection: close\r\n\r\n",
-                )
-                .await
-                .expect("write oversized response headers");
-        });
+        let (address, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 5242881\r\nConnection: close\r\n\r\n",
+        )
+        .await;
 
         let result = client_for(address)
             .get_primary_image(&session(), "item-id", Some("image-tag"))
@@ -2979,25 +2977,12 @@ mod primary_image_tests {
             (0, "1", Some("Movie")),
             (25, "25", None),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock server");
-            let address = listener.local_addr().expect("mock server address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept client");
-                let request = read_request(&mut socket).await;
-                let body =
-                    r#"{"Items":[{"Id":"suggestion-1","Name":"Suggestion","Type":"Movie"}]}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write response");
-                request
-            });
+            let body = r#"{"Items":[{"Id":"suggestion-1","Name":"Suggestion","Type":"Movie"}]}"#;
+            let (address, server) = serve_once(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+            .await;
 
             let items = client_for(address)
                 .list_suggestions(&session(), item_type, requested)
@@ -3029,21 +3014,10 @@ mod primary_image_tests {
     #[tokio::test]
     async fn suggestions_preserves_not_found_and_server_errors() {
         for status in [StatusCode::NOT_FOUND, StatusCode::INTERNAL_SERVER_ERROR] {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock server");
-            let address = listener.local_addr().expect("mock server address");
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.expect("accept client");
-                let _ = read_request(&mut socket).await;
-                let response = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                socket
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("write error response");
-            });
+            let (address, server) = serve_once(format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
 
             let result = client_for(address)
                 .list_suggestions(&session(), Some("Movie"), 10)

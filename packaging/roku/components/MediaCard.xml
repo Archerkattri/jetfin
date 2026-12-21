@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component name="MediaCard" extends="Group">
+    <interface>
+        <field id="itemContent" type="node" onChange="onContent" />
+        <field id="itemHasFocus" type="boolean" onChange="onFocus" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/MediaCard.brs" />
+    <children>
+        <Rectangle id="border" width="180" height="269" color="0x24242BFF" />
+        <Poster id="art" translation="[4,4]" width="172" height="219" loadWidth="172" loadHeight="219"
+            loadDisplayMode="scaleToZoom" loadingBitmapUri="pkg:/images/placeholder.png"
+            failedBitmapUri="pkg:/images/placeholder.png" />
+        <Rectangle translation="[4,223]" width="172" height="42" color="0x151519FF" />
+        <Label id="name" translation="[12,225]" width="153" height="38" font="font:SmallSystemFont" />
+    </children>
+</component>

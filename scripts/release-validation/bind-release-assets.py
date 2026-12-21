@@ -20,6 +20,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 
 PACKAGE_SUFFIXES = {".msi", ".zip", ".dmg", ".deb", ".rpm", ".appimage", ".flatpak", ".bundle"}
+UNIVERSAL_SUFFIXES = {".msi", ".pkg", ".run", ".appimage"}
+UNIVERSAL_WORKFLOW_PREFIX = "universal-installers__"
 TARGETS = {"windows-x64", "windows-arm64", "macos-universal", "linux-x64"}
 HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 COMMIT_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -1110,10 +1112,26 @@ def _bind(args: argparse.Namespace) -> int:
             issues.append("package executable audit index contains unmatched release executable entries")
 
     discovered_packages: dict[str, Path] = {}
+    universal_installers: list[dict[str, Any]] = []
     for path in asset_root.rglob("*"):
-        if path.is_symlink() or not path.is_file() or package_suffix(path) is None:
+        if path.is_symlink() or not path.is_file():
             continue
         relative_path = path.relative_to(asset_root).as_posix()
+        suffix = path.suffix.lower()
+        if relative_path.startswith(UNIVERSAL_WORKFLOW_PREFIX) and suffix in UNIVERSAL_SUFFIXES:
+            universal_installers.append(
+                {
+                    "path": relative_path,
+                    "file": path.name,
+                    "format": suffix.lstrip("."),
+                    "sha256": sha256_file(path),
+                    "size_bytes": path.stat().st_size,
+                    "binding": "hash_only_universal_workflow_artifact",
+                }
+            )
+            continue
+        if package_suffix(path) is None:
+            continue
         if relative_path in discovered_packages:
             issues.append("duplicate package path in collected artifacts")
             continue
@@ -1455,6 +1473,7 @@ def _bind(args: argparse.Namespace) -> int:
             "scope": "the separate cargo-auditable build named above; this is not represented as a scan of every packaged executable",
         },
         "release_assets": sorted(package_assets.values(), key=lambda item: item["path"]),
+        "universal_installer_assets": sorted(universal_installers, key=lambda item: item["path"]),
         "supporting_assets": sorted(supporting_assets, key=lambda item: item["path"]),
         "workflow_artifact_collection": {
             "file": args.collection.name,

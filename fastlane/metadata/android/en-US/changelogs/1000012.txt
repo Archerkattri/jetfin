@@ -1,0 +1,1 @@
+Jetfin 1.0.12 for Android TV and Fire TV: owner-supplied signing, monotonic version codes, stable org.jetfin.tv app ID, D-pad navigation, remote keyboard, and 16 KB page-size-compatible native libraries.

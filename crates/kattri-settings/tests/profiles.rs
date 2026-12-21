@@ -21,6 +21,55 @@ fn names_on_disk(profiles: &Path) -> Vec<String> {
     names
 }
 
+const SHIPPED_JOURNAL_FILE: &str = "rename.pending.toml";
+
+fn write_shipped_journal(profiles: &Path, old: &str, new: &str) -> std::path::PathBuf {
+    let path = profiles.join(SHIPPED_JOURNAL_FILE);
+    fs::write(&path, format!("old = \"{old}\"\nnew = \"{new}\"\n")).unwrap();
+    path
+}
+
+fn write_index(profiles: &Path, listed: &[&str]) {
+    let index = ProfileIndex {
+        schema_version: PROFILE_INDEX_VERSION,
+        default: DEFAULT_PROFILE_NAME.to_owned(),
+        active: DEFAULT_PROFILE_NAME.to_owned(),
+        profiles: listed.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    fs::write(
+        profiles.join(kattri_settings::profile::PROFILE_INDEX_FILE),
+        to_index_string(&index).unwrap(),
+    )
+    .unwrap();
+}
+
+fn snapshot_tree(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.push((relative, None));
+                walk(base, &path, out);
+            } else {
+                out.push((relative, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
 #[test]
 fn first_run_creates_default_profile_index_and_settings() {
     let root = tempfile::tempdir().unwrap();
@@ -85,6 +134,240 @@ fn reopen_recovers_a_rename_interrupted_before_index_commit() {
     assert!(reopened.settings_path("kids").unwrap().is_file());
     assert!(!folder.join("work").exists());
     assert!(!journal.exists());
+}
+
+#[test]
+fn journal_only_rename_is_discarded_without_touching_folder_or_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let profiles = root.path().join("profiles");
+    let settings_path = profiles.join("kids/settings.toml");
+    let original = "schema_version = 3\nfuture_top = { keep = \"value\" }\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n[[home_hidden_items]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nitem_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\n";
+    fs::write(&settings_path, original).unwrap();
+    let journal = write_shipped_journal(&profiles, "kids", "work");
+
+    let reopened = open_in(root.path());
+    assert_eq!(reopened.names(), ["default", "kids"]);
+    assert!(profiles.join("kids").is_dir());
+    assert!(!profiles.join("work").exists());
+    assert_eq!(fs::read(&settings_path).unwrap(), original.as_bytes());
+    assert!(!journal.exists());
+}
+
+#[test]
+fn directory_renamed_before_index_commit_restores_folder_and_suppression_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let profiles = root.path().join("profiles");
+    let original = "schema_version = 3\nfuture_top = { nested = { keep = \"value\" } }\n\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nfuture_record = { keep = [1, 2, 3] }\n\n[[home_hidden_items]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nitem_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\n";
+    let rebound = original.replace("profile = \"kids\"", "profile = \"work\"");
+    fs::write(profiles.join("kids/settings.toml"), original).unwrap();
+    let journal = write_shipped_journal(&profiles, "kids", "work");
+    fs::rename(profiles.join("kids"), profiles.join("work")).unwrap();
+    fs::write(profiles.join("work/settings.toml"), rebound).unwrap();
+
+    let reopened = open_in(root.path());
+    assert_eq!(reopened.names(), ["default", "kids"]);
+    assert!(profiles.join("kids").is_dir());
+    assert!(!profiles.join("work").exists());
+    assert!(!journal.exists());
+    let recovered = fs::read_to_string(profiles.join("kids/settings.toml")).unwrap();
+    let table: toml::Table = recovered.parse().unwrap();
+    assert_eq!(
+        table["future_top"]["nested"]["keep"].as_str(),
+        Some("value")
+    );
+    let records = table["home_hidden_series"].as_array().unwrap();
+    assert_eq!(records[0]["profile"].as_str(), Some("kids"));
+    assert_eq!(records[0]["future_record"]["keep"][2].as_integer(), Some(3));
+    let item_records = table["home_hidden_items"].as_array().unwrap();
+    assert_eq!(item_records[0]["profile"].as_str(), Some("kids"));
+    assert_eq!(
+        item_records[0]["item_id"].as_str(),
+        Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    );
+}
+
+#[test]
+fn committed_index_with_journal_keeps_committed_profile_and_removes_journal() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    store.rename("kids", "family").unwrap();
+    let profiles = root.path().join("profiles");
+    let journal = write_shipped_journal(&profiles, "kids", "family");
+    let index_before = fs::read(profiles.join("index.toml")).unwrap();
+    let settings_before = fs::read(profiles.join("family/settings.toml")).unwrap();
+
+    let reopened = open_in(root.path());
+    assert_eq!(reopened.names(), ["default", "family"]);
+    assert_eq!(reopened.active_profile(), "default");
+    assert!(profiles.join("family").is_dir());
+    assert!(!profiles.join("kids").exists());
+    assert_eq!(fs::read(profiles.join("index.toml")).unwrap(), index_before);
+    assert_eq!(
+        fs::read(profiles.join("family/settings.toml")).unwrap(),
+        settings_before
+    );
+    assert!(!journal.exists());
+}
+
+#[test]
+fn stale_handle_mutation_recovers_directory_rename_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let profiles = root.path().join("profiles");
+    let journal = write_shipped_journal(&profiles, "kids", "work");
+    fs::rename(profiles.join("kids"), profiles.join("work")).unwrap();
+
+    store.create("third").unwrap();
+
+    assert_eq!(store.names(), ["default", "kids", "third"]);
+    assert!(profiles.join("kids").is_dir());
+    assert!(!profiles.join("work").exists());
+    assert!(profiles.join("third").is_dir());
+    assert!(!journal.exists());
+}
+
+#[test]
+fn malformed_journal_is_refused_without_changes() {
+    let cases: &[(&str, &[u8])] = &[
+        ("unterminated toml", b"old = \"kids\"\nnew = [\n"),
+        ("missing new", b"old = \"kids\"\n"),
+        ("wrong field type", b"old = 1\nnew = \"work\"\n"),
+        ("non utf8", &[0xff, 0xfe, 0x00]),
+    ];
+    for (label, bytes) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open_in(root.path());
+        store.create("kids").unwrap();
+        let profiles = root.path().join("profiles");
+        fs::write(profiles.join(SHIPPED_JOURNAL_FILE), bytes).unwrap();
+        let before = snapshot_tree(&profiles);
+
+        let err = ProfileStore::open(&profiles).unwrap_err();
+        assert!(matches!(err, ProfileError::Io(_)), "{label}: {err:?}");
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{label}: open changed disk state"
+        );
+
+        let err = store.create("work").unwrap_err();
+        assert!(matches!(err, ProfileError::Io(_)), "{label}: {err:?}");
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{label}: mutation changed disk state"
+        );
+    }
+}
+
+#[test]
+fn journal_with_invalid_profile_names_is_refused_without_changes() {
+    let cases = [
+        ("invalid old", "old = \"../escape\"\nnew = \"work\"\n"),
+        ("invalid new", "old = \"kids\"\nnew = \"NUL\"\n"),
+    ];
+    for (label, text) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open_in(root.path());
+        store.create("kids").unwrap();
+        let profiles = root.path().join("profiles");
+        fs::write(profiles.join(SHIPPED_JOURNAL_FILE), text).unwrap();
+        let before = snapshot_tree(&profiles);
+
+        let err = ProfileStore::open(&profiles).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::InvalidName { .. }),
+            "{label}: {err:?}"
+        );
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{label}: open changed disk state"
+        );
+
+        let err = store.create("work").unwrap_err();
+        assert!(
+            matches!(err, ProfileError::InvalidName { .. }),
+            "{label}: {err:?}"
+        );
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{label}: mutation changed disk state"
+        );
+    }
+}
+
+#[test]
+fn conflicting_journal_is_refused_without_changes() {
+    for case in [
+        "index-old-both-folders",
+        "index-old-no-folders",
+        "index-committed-folder-still-old",
+        "index-committed-both-folders",
+        "index-committed-no-folders",
+        "index-lists-neither",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = open_in(root.path());
+        store.create("kids").unwrap();
+        let profiles = root.path().join("profiles");
+        match case {
+            "index-old-both-folders" => {
+                store.create("work").unwrap();
+            }
+            "index-old-no-folders" => {
+                fs::remove_dir_all(profiles.join("kids")).unwrap();
+            }
+            "index-committed-folder-still-old" => {
+                write_index(&profiles, &["default", "work"]);
+            }
+            "index-committed-both-folders" => {
+                fs::create_dir(profiles.join("work")).unwrap();
+                write_index(&profiles, &["default", "work"]);
+            }
+            "index-committed-no-folders" => {
+                fs::remove_dir_all(profiles.join("kids")).unwrap();
+                write_index(&profiles, &["default", "work"]);
+            }
+            "index-lists-neither" => {
+                write_index(&profiles, &["default"]);
+            }
+            _ => unreachable!(),
+        }
+        let journal = write_shipped_journal(&profiles, "kids", "work");
+        assert!(journal.is_file());
+        let before = snapshot_tree(&profiles);
+
+        let err = ProfileStore::open(&profiles).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::InvalidIndex { .. }),
+            "{case}: {err:?}"
+        );
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{case}: open changed disk state"
+        );
+
+        let err = store.create("third").unwrap_err();
+        assert!(
+            matches!(err, ProfileError::InvalidIndex { .. }),
+            "{case}: {err:?}"
+        );
+        assert_eq!(
+            snapshot_tree(&profiles),
+            before,
+            "{case}: mutation changed disk state"
+        );
+        assert!(journal.is_file(), "{case}: journal was removed");
+    }
 }
 
 #[test]
@@ -234,6 +517,11 @@ future_record = { keep = [1, 2, 3] }
 server_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 profile = "work"
 series_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+
+[[home_hidden_items]]
+server_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+profile = "kids"
+item_id = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 "#;
     fs::write(&path, original).unwrap();
 
@@ -258,29 +546,146 @@ series_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
         records[1]["server_id"].as_str(),
         Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     );
+    let item_records = value["home_hidden_items"].as_array().unwrap();
+    assert_eq!(item_records[0]["profile"].as_str(), Some("family"));
+    assert_eq!(
+        item_records[0]["item_id"].as_str(),
+        Some("ffffffff-ffff-4fff-8fff-ffffffffffff")
+    );
 }
 
 #[test]
-fn rename_index_write_failure_restores_settings_folder_and_index() {
+fn rename_rebinds_item_suppressions_when_only_the_item_table_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let path = root
+        .path()
+        .join("profiles/kids")
+        .join(kattri_settings::profile::PROFILE_SETTINGS_FILE);
+    let original = "schema_version = 3\n[[home_hidden_items]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nitem_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\n";
+    fs::write(&path, original).unwrap();
+
+    store.rename("kids", "family").unwrap();
+
+    let rewritten = fs::read_to_string(
+        root.path()
+            .join("profiles/family")
+            .join(kattri_settings::profile::PROFILE_SETTINGS_FILE),
+    )
+    .unwrap();
+    let value: toml::Table = rewritten.parse().unwrap();
+    let records = value["home_hidden_items"].as_array().unwrap();
+    assert_eq!(records[0]["profile"].as_str(), Some("family"));
+    assert_eq!(
+        records[0]["server_id"].as_str(),
+        Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    );
+}
+
+#[test]
+fn rename_rebinds_series_version_preferences_for_the_matching_profile_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let path = root
+        .path()
+        .join("profiles/kids")
+        .join(kattri_settings::profile::PROFILE_SETTINGS_FILE);
+    let original = "schema_version = 3\n[[series_version_preferences]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nversion_name = \"4K HDR\"\n[[series_version_preferences]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"work\"\nseries_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\nversion_name = \"Director's Cut\"\n";
+    fs::write(&path, original).unwrap();
+
+    store.rename("kids", "family").unwrap();
+
+    let rewritten = fs::read_to_string(
+        root.path()
+            .join("profiles/family")
+            .join(kattri_settings::profile::PROFILE_SETTINGS_FILE),
+    )
+    .unwrap();
+    let value: toml::Table = rewritten.parse().unwrap();
+    let records = value["series_version_preferences"].as_array().unwrap();
+    assert_eq!(records[0]["profile"].as_str(), Some("family"));
+    assert_eq!(records[0]["version_name"].as_str(), Some("4K HDR"));
+    assert_eq!(
+        records[0]["series_id"].as_str(),
+        Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    );
+    assert_eq!(records[1]["profile"].as_str(), Some("work"));
+    assert_eq!(records[1]["version_name"].as_str(), Some("Director's Cut"));
+}
+
+#[test]
+fn rename_rebinds_series_skip_overrides_for_the_matching_profile_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let path = root
+        .path()
+        .join("profiles/kids")
+        .join(kattri_settings::profile::PROFILE_SETTINGS_FILE);
+    let original = "schema_version = 3\n[[series_skip_overrides]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nintro = \"skip\"\ncredits = \"ask\"\nintro_prompted = true\n[[series_skip_overrides]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"work\"\nseries_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\nintro = \"ask\"\ncredits = \"never\"\n";
+    fs::write(&path, original).unwrap();
+
+    store.rename("kids", "family").unwrap();
+
+    let rewritten = fs::read_to_string(
+        root.path()
+            .join("profiles/family")
+            .join(kattri_settings::profile::PROFILE_SETTINGS_FILE),
+    )
+    .unwrap();
+    let value: toml::Table = rewritten.parse().unwrap();
+    let records = value["series_skip_overrides"].as_array().unwrap();
+    assert_eq!(records[0]["profile"].as_str(), Some("family"));
+    assert_eq!(records[0]["intro"].as_str(), Some("skip"));
+    assert_eq!(records[0]["intro_prompted"].as_bool(), Some(true));
+    assert_eq!(records[1]["profile"].as_str(), Some("work"));
+    assert_eq!(records[1]["credits"].as_str(), Some("never"));
+}
+
+#[test]
+fn rename_rebinds_play_on_devices_for_the_matching_profile_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = open_in(root.path());
+    store.create("kids").unwrap();
+    let path = root
+        .path()
+        .join("profiles/kids")
+        .join(kattri_settings::profile::PROFILE_SETTINGS_FILE);
+    let original = "schema_version = 3\n[[play_on_devices]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\ndevice_id = \"session-one\"\n[[play_on_devices]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"work\"\ndevice_id = \"session-two\"\n";
+    fs::write(&path, original).unwrap();
+
+    store.rename("kids", "family").unwrap();
+
+    let rewritten = fs::read_to_string(
+        root.path()
+            .join("profiles/family")
+            .join(kattri_settings::profile::PROFILE_SETTINGS_FILE),
+    )
+    .unwrap();
+    let value: toml::Table = rewritten.parse().unwrap();
+    let records = value["play_on_devices"].as_array().unwrap();
+    assert_eq!(records[0]["profile"].as_str(), Some("family"));
+    assert_eq!(records[0]["device_id"].as_str(), Some("session-one"));
+    assert_eq!(records[1]["profile"].as_str(), Some("work"));
+    assert_eq!(records[1]["device_id"].as_str(), Some("session-two"));
+}
+
+#[test]
+fn rename_ignores_a_stale_legacy_index_temp_path() {
     let root = tempfile::tempdir().unwrap();
     let mut store = open_in(root.path());
     store.create("kids").unwrap();
     let profiles = root.path().join("profiles");
-    let settings_path = profiles.join("kids/settings.toml");
-    let original = "schema_version = 3\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n";
-    fs::write(&settings_path, original).unwrap();
-    let index_path = profiles.join(kattri_settings::profile::PROFILE_INDEX_FILE);
-    let index_before = fs::read(&index_path).unwrap();
-    // `write_atomic` creates this sibling temp path before replacing the index.
     let temp_blocker = profiles.join(format!("index.tmp-{}", std::process::id()));
     fs::create_dir(&temp_blocker).unwrap();
 
-    assert!(store.rename("kids", "family").is_err());
+    store.rename("kids", "family").unwrap();
 
-    assert!(profiles.join("kids").is_dir());
-    assert!(!profiles.join("family").exists());
-    assert_eq!(fs::read(settings_path).unwrap(), original.as_bytes());
-    assert_eq!(fs::read(index_path).unwrap(), index_before);
+    assert!(!profiles.join("kids").exists());
+    assert!(profiles.join("family").is_dir());
+    assert!(profiles.join("family/settings.toml").is_file());
 }
 
 #[test]
@@ -297,24 +702,18 @@ fn rename_missing_settings_does_not_create_a_file() {
 }
 
 #[test]
-fn rename_settings_write_failure_restores_the_original_folder_and_bytes() {
+fn rename_ignores_a_stale_legacy_settings_temp_path() {
     let root = tempfile::tempdir().unwrap();
     let mut store = open_in(root.path());
     store.create("kids").unwrap();
     let profiles = root.path().join("profiles");
-    let settings_path = profiles.join("kids/settings.toml");
-    let original = "schema_version = 3\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n";
-    fs::write(&settings_path, original).unwrap();
-    let index_path = profiles.join(kattri_settings::profile::PROFILE_INDEX_FILE);
-    let index_before = fs::read(&index_path).unwrap();
     fs::create_dir(profiles.join(format!("kids/settings.tmp-{}", std::process::id()))).unwrap();
 
-    assert!(store.rename("kids", "family").is_err());
+    store.rename("kids", "family").unwrap();
 
-    assert!(profiles.join("kids").is_dir());
-    assert!(!profiles.join("family").exists());
-    assert_eq!(fs::read(settings_path).unwrap(), original.as_bytes());
-    assert_eq!(fs::read(index_path).unwrap(), index_before);
+    assert!(!profiles.join("kids").exists());
+    assert!(profiles.join("family").is_dir());
+    assert!(profiles.join("family/settings.toml").is_file());
 }
 
 #[test]

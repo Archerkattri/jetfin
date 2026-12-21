@@ -10,13 +10,16 @@ use std::time::Duration;
 use jellyfin_api::{ClientConfig, JellyfinClient, SessionAuthorization};
 use kattri_client_core::downloads::DownloadState;
 use kattri_downloads::driver::SYNC_CHUNK_BYTES;
-use kattri_downloads::manager::{DownloadManager, JOB_LIST_FILE, JobView, ManagerError};
+use kattri_downloads::manager::{
+    DownloadManager, DownloadOwner, JOB_LIST_FILE, JobView, ManagerError, PlaybackRefusal,
+};
 use kattri_downloads::verify::Verification;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const TOKEN: &str = "SENTINEL-TOKEN-7f3a";
 const SERVER_ID: &str = "server-1";
+const USER_ID: &str = "user-1";
 const ITEM: &str = "item-1";
 const BODY_LEN: usize = 1024 * 1024;
 /// The mock stops sending here on the first request, after one flush has happened.
@@ -24,6 +27,22 @@ const STALL_AFTER: usize = 300 * 1024;
 
 fn body() -> Vec<u8> {
     (0..BODY_LEN).map(|index| (index % 251) as u8).collect()
+}
+
+fn owner() -> DownloadOwner {
+    DownloadOwner::new(SERVER_ID, USER_ID).expect("valid owner")
+}
+
+fn owner_for(server_id: &str, user_id: &str) -> DownloadOwner {
+    DownloadOwner::new(server_id, user_id).expect("valid owner")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -84,31 +103,35 @@ async fn serve(mut socket: TcpStream, log: Arc<Mutex<Vec<Seen>>>) {
             authorization: header_value(&head, "authorization"),
         });
         let data = body();
-        let (start, status, content_range) = match range.as_deref().and_then(range_start) {
-            Some(start) => (
-                start,
-                "206 Partial Content",
-                format!(
-                    "Content-Range: bytes {start}-{}/{BODY_LEN}\r\n",
+        match range.as_deref().and_then(range_start) {
+            // A range at the end of a complete file: nothing is left to send.
+            Some(start) if start >= BODY_LEN => {
+                let reply = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nETag: \"v1\"\r\nContent-Range: bytes */{BODY_LEN}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+            Some(start) => {
+                let reply = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{}/{BODY_LEN}\r\nConnection: close\r\n\r\n",
+                    BODY_LEN - start,
                     BODY_LEN - 1
-                ),
-            ),
-            None => (0, "200 OK", String::new()),
-        };
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"v1\"\r\n{content_range}Connection: close\r\n\r\n",
-            BODY_LEN - start
-        );
-        if socket.write_all(reply.as_bytes()).await.is_err() {
-            return;
+                );
+                if socket.write_all(reply.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&data[start..]).await;
+                }
+            }
+            None => {
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {BODY_LEN}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(reply.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&data[..STALL_AFTER]).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+            }
         }
-        if start > 0 {
-            let _ = socket.write_all(&data[start..]).await;
-            let _ = socket.shutdown().await;
-        } else {
-            let _ = socket.write_all(&data[..STALL_AFTER]).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
+        let _ = socket.shutdown().await;
         return;
     }
     let _ = socket
@@ -235,7 +258,7 @@ async fn start_pause_resume_and_list_commit_the_whole_body() {
     assert!(manager.recovered_list().is_none());
 
     manager
-        .start(SERVER_ID, &server.base, ITEM, &authorization)
+        .start(&owner(), &server.base, ITEM, &authorization)
         .expect("start");
     let started = manager.list();
     assert_eq!(started.len(), 1);
@@ -243,7 +266,7 @@ async fn start_pause_resume_and_list_commit_the_whole_body() {
     assert!(started[0].running, "transfer owns the job after start");
 
     assert!(matches!(
-        manager.start(SERVER_ID, &server.base, ITEM, &authorization),
+        manager.start(&owner(), &server.base, ITEM, &authorization),
         Err(ManagerError::AlreadyTracked)
     ));
 
@@ -270,12 +293,17 @@ async fn start_pause_resume_and_list_commit_the_whole_body() {
         .pause(ITEM)
         .expect("pausing an idle paused job is a no-op");
     assert!(matches!(
-        manager.resume("server-2", &server.base, ITEM, &authorization),
+        manager.resume(
+            &owner_for("server-2", USER_ID),
+            &server.base,
+            ITEM,
+            &authorization
+        ),
         Err(ManagerError::ServerMismatch)
     ));
 
     manager
-        .resume(SERVER_ID, &server.base, ITEM, &authorization)
+        .resume(&owner(), &server.base, ITEM, &authorization)
         .expect("resume");
     let committed = wait_for(&manager, "commit after resume", |jobs| {
         !jobs[0].running && jobs[0].state == DownloadState::Committed
@@ -319,7 +347,7 @@ async fn job_list_file_holds_no_token_no_url_and_reloads_as_paused() {
     let downloads = dir.path().join("downloads");
     let manager = DownloadManager::open(&downloads).expect("open manager");
     manager
-        .start(SERVER_ID, &server.base, ITEM, &authorization)
+        .start(&owner(), &server.base, ITEM, &authorization)
         .expect("start");
     wait_for_flushed_bytes(&downloads.join("tmp"), flush_bytes()).await;
     manager.pause(ITEM).expect("pause");
@@ -355,7 +383,7 @@ async fn job_list_file_holds_no_token_no_url_and_reloads_as_paused() {
     );
 
     reopened
-        .resume(SERVER_ID, &server.base, ITEM, &authorization)
+        .resume(&owner(), &server.base, ITEM, &authorization)
         .expect("resume after reopening the manager");
     let completed = wait_for(&reopened, "commit after manager restart", |jobs| {
         !jobs[0].running && jobs[0].state == DownloadState::Committed
@@ -375,6 +403,14 @@ async fn job_list_file_holds_no_token_no_url_and_reloads_as_paused() {
         .expect("artifact lookup")
         .expect("committed artifact");
     assert_eq!(artifact.verification, Verification::Unverified);
+    assert_eq!(
+        artifact
+            .content_digest
+            .as_ref()
+            .map(|digest| digest.value()),
+        Some(sha256_hex(&body()).as_str()),
+        "a commit in this process reports the local digest"
+    );
     assert_eq!(fs::read(&artifact.path).expect("artifact bytes"), body());
 
     drop(reopened);
@@ -392,6 +428,14 @@ async fn job_list_file_holds_no_token_no_url_and_reloads_as_paused() {
     assert_eq!(
         artifact_after_restart.verification,
         Verification::Unverified
+    );
+    assert_eq!(
+        artifact_after_restart
+            .content_digest
+            .as_ref()
+            .map(|digest| digest.value()),
+        Some(sha256_hex(&body()).as_str()),
+        "the job list is the durable carrier, so the digest survives a restart"
     );
     assert_eq!(
         fs::read(artifact_after_restart.path).expect("reloaded artifact bytes"),
@@ -428,5 +472,241 @@ fn corrupt_job_list_is_moved_aside_and_the_manager_starts_empty() {
         fs::read(&first_moved).expect("first copy"),
         b"{ not json",
         "an earlier moved-aside copy is not overwritten"
+    );
+}
+
+/// Seeds a downloads folder as a crash after the body finished would leave it: a complete
+/// temp file and a `Verifying` job-list record with a matching total and strong ETag.
+fn seed_verifying_folder(downloads: &Path, temp_name: &str) -> Vec<u8> {
+    fs::create_dir_all(downloads.join("tmp")).expect("temp dir");
+    let data = body();
+    fs::write(downloads.join("tmp").join(temp_name), &data).expect("complete temp file");
+    let list = format!(
+        r#"{{"schemaVersion":1,"jobs":[{{"itemId":"{ITEM}","serverId":"{SERVER_ID}","userId":"{USER_ID}","record":{{"version":1,"state":"verifying","etag":"\"v1\"","last_modified":null,"expected_total_length":{BODY_LEN},"durable_offset":{BODY_LEN},"temp_name":"{temp_name}"}}}}]}}"#
+    );
+    fs::write(downloads.join(JOB_LIST_FILE), list).expect("verifying job list");
+    data
+}
+
+/// A restored `Verifying` job is offered by the manager, re-negotiated at the full offset,
+/// re-verified after a trusted 416 and committed without downloading the body again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_verifying_job_resumes_through_the_manager_and_commits() {
+    let server = start_server().await;
+    let authorization = authorization_for(&server.base).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    let data = seed_verifying_folder(&downloads, "0123456789abcdef.part");
+
+    let manager = DownloadManager::open(&downloads).expect("open manager");
+    let restored = manager.list();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].state, DownloadState::Verifying);
+    assert_eq!(restored[0].user_id.as_deref(), Some(USER_ID));
+    assert!(!restored[0].running);
+
+    assert!(matches!(
+        manager.resume(
+            &owner_for(SERVER_ID, "user-2"),
+            &server.base,
+            ITEM,
+            &authorization
+        ),
+        Err(ManagerError::UserMismatch)
+    ));
+    assert!(server.seen.lock().expect("log").is_empty());
+
+    manager
+        .resume(&owner(), &server.base, ITEM, &authorization)
+        .expect("resume a verifying job");
+    let committed = wait_for(&manager, "commit after re-verification", |jobs| {
+        !jobs[0].running && jobs[0].state == DownloadState::Committed
+    })
+    .await;
+    assert_eq!(committed[0].durable_offset, BODY_LEN as u64);
+    assert_eq!(committed[0].verification, Some(Verification::Unverified));
+
+    let seen = server.seen.lock().expect("log").clone();
+    assert_eq!(seen.len(), 1, "no body request for a complete file");
+    assert_eq!(
+        seen[0].range.as_deref(),
+        Some(format!("bytes={BODY_LEN}-").as_str())
+    );
+
+    let artifact = manager
+        .committed_artifact(ITEM)
+        .expect("artifact lookup")
+        .expect("committed artifact");
+    assert_eq!(artifact.verification, Verification::Unverified);
+    assert_eq!(
+        artifact
+            .content_digest
+            .as_ref()
+            .map(|digest| digest.value()),
+        Some(sha256_hex(&data).as_str()),
+        "re-verifying a restored file still produces the local digest"
+    );
+    assert_eq!(fs::read(&artifact.path).expect("artifact bytes"), data);
+
+    // The commit is saved in the job list, so a fresh manager sees it too.
+    drop(manager);
+    let reopened = DownloadManager::open(&downloads).expect("reopen manager");
+    assert_eq!(reopened.list()[0].state, DownloadState::Committed);
+    assert_eq!(reopened.list()[0].user_id.as_deref(), Some(USER_ID));
+}
+
+/// Seeds a downloads folder as a completed job would leave it. No server exists for these
+/// tests: every path below reads the profile folder only.
+fn seed_committed_folder(
+    downloads: &Path,
+    file_bytes: &[u8],
+    record_state: &str,
+    offset: usize,
+    total: usize,
+    verification: Option<&str>,
+    user_id: Option<&str>,
+) {
+    fs::create_dir_all(downloads.join("tmp")).expect("temp dir");
+    let temp_name = "0123456789abcdef.part";
+    fs::write(downloads.join("tmp").join(temp_name), file_bytes).expect("temp bytes");
+    let verification = verification
+        .map(|value| format!(r#","verification":"{value}""#))
+        .unwrap_or_default();
+    let user = user_id
+        .map(|value| format!(r#","userId":"{value}""#))
+        .unwrap_or_default();
+    let list = format!(
+        r#"{{"schemaVersion":1,"jobs":[{{"itemId":"{ITEM}","serverId":"{SERVER_ID}"{user},"record":{{"version":1,"state":"{record_state}","etag":null,"last_modified":null,"expected_total_length":{total},"durable_offset":{offset},"temp_name":"{temp_name}"}}{verification}}}]}}"#
+    );
+    fs::write(downloads.join(JOB_LIST_FILE), list).expect("job list");
+}
+
+#[test]
+fn committed_download_is_playable_offline_without_a_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    let bytes = b"offline playback bytes";
+    seed_committed_folder(
+        &downloads,
+        bytes,
+        "committed",
+        bytes.len(),
+        bytes.len(),
+        Some("verified"),
+        Some(USER_ID),
+    );
+
+    let manager = DownloadManager::open(&downloads).expect("open manager offline");
+    let playable = manager
+        .playable_download(ITEM, &owner())
+        .expect("playable offline");
+    assert_eq!(playable.item_id, ITEM);
+    assert_eq!(playable.length, bytes.len() as u64);
+    assert_eq!(playable.verification, Verification::Verified);
+    assert_eq!(fs::read(&playable.path).expect("artifact bytes"), bytes);
+}
+
+#[test]
+fn incomplete_download_is_refused_offline_with_a_reason() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    seed_committed_folder(&downloads, b"half", "paused", 4, 8, None, Some(USER_ID));
+
+    let manager = DownloadManager::open(&downloads).expect("open manager offline");
+    assert_eq!(
+        manager.playable_download(ITEM, &owner()),
+        Err(PlaybackRefusal::Incomplete {
+            state: DownloadState::Paused
+        })
+    );
+}
+
+#[test]
+fn damaged_committed_file_is_refused_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    seed_committed_folder(
+        &downloads,
+        b"short",
+        "committed",
+        8,
+        8,
+        Some("verified"),
+        Some(USER_ID),
+    );
+
+    let manager = DownloadManager::open(&downloads).expect("open manager offline");
+    assert_eq!(
+        manager.playable_download(ITEM, &owner()),
+        Err(PlaybackRefusal::CorruptFile)
+    );
+}
+
+#[test]
+fn committed_download_is_refused_for_another_server_or_user_across_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    let bytes = b"owned playback bytes";
+    seed_committed_folder(
+        &downloads,
+        bytes,
+        "committed",
+        bytes.len(),
+        bytes.len(),
+        Some("verified"),
+        Some(USER_ID),
+    );
+
+    {
+        let manager = DownloadManager::open(&downloads).expect("open manager offline");
+        let playable = manager
+            .playable_download(ITEM, &owner())
+            .expect("own bytes");
+        assert_eq!(playable.server_id, SERVER_ID);
+        assert_eq!(playable.user_id, USER_ID);
+        assert_eq!(fs::read(&playable.path).expect("bytes"), bytes);
+        assert_eq!(
+            manager.playable_download(ITEM, &owner_for("server-2", USER_ID)),
+            Err(PlaybackRefusal::ServerMismatch),
+            "the same item ID on another server is not these bytes"
+        );
+        assert_eq!(
+            manager.playable_download(ITEM, &owner_for(SERVER_ID, "user-2")),
+            Err(PlaybackRefusal::UserMismatch),
+            "another user on the same server is not these bytes"
+        );
+    }
+
+    let reopened = DownloadManager::open(&downloads).expect("reopen manager offline");
+    assert_eq!(reopened.list()[0].server_id, SERVER_ID);
+    assert_eq!(reopened.list()[0].user_id.as_deref(), Some(USER_ID));
+    assert!(reopened.playable_download(ITEM, &owner()).is_ok());
+    assert_eq!(
+        reopened.playable_download(ITEM, &owner_for(SERVER_ID, "user-2")),
+        Err(PlaybackRefusal::UserMismatch),
+        "saved ownership survives the restart"
+    );
+}
+
+#[test]
+fn a_legacy_job_without_a_saved_user_is_refused_offline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let downloads = dir.path().join("downloads");
+    let bytes = b"legacy bytes";
+    seed_committed_folder(
+        &downloads,
+        bytes,
+        "committed",
+        bytes.len(),
+        bytes.len(),
+        Some("verified"),
+        None,
+    );
+
+    let manager = DownloadManager::open(&downloads).expect("open manager offline");
+    assert_eq!(
+        manager.playable_download(ITEM, &owner()),
+        Err(PlaybackRefusal::OwnerUnknown),
+        "a job saved without a user is never assigned to the caller"
     );
 }

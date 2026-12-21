@@ -140,6 +140,17 @@ impl VideoTarget {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(None),
             );
+            let error = gl.get_error();
+            if error != glow::NO_ERROR {
+                return Err(format!("video FBO resize failed (GL error 0x{error:04x})"));
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.framebuffer));
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err(format!(
+                    "video FBO resize left an incomplete framebuffer (status 0x{status:04x})"
+                ));
+            }
         }
         self.size = size;
         self.clear_black(gl);

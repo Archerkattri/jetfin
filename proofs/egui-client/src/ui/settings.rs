@@ -12,17 +12,22 @@
 
 use std::path::PathBuf;
 
-use super::{ui_text, ui_text_args};
-use egui::{RichText, Ui};
+use super::direction::focus_direction;
+use super::{direction, ui_text, ui_text_args};
+use egui::{Align, RichText, Ui};
+use kattri_client_core::display_match::DisplayServerKind;
 use kattri_client_core::focus::NavAction;
 use kattri_i18n::ids;
 use kattri_settings::{
-    BrandDisplay, GeneralSettings, HdrPreference, ImageFormat, InterfaceSize, LogDetail, Settings,
-    ThemePreset,
+    BrandDisplay, ContrastLevel, ContrastPreset, GeneralSettings, HdrPreference, ImageFormat,
+    InterfaceScale, InterfaceSize, LAYOUT_HEIGHT_PCT_DEFAULT, LAYOUT_HEIGHT_PCT_MAX,
+    LAYOUT_HEIGHT_PCT_MIN, LayoutHeightPercent, LogDetail, Settings, ThemePreset,
 };
 
 use crate::app::{KattriApp, Page};
 use crate::theme::Palette;
+use crate::ui::engine::{EngineProvenanceView, engine_rows};
+use crate::ui::profiles_servers;
 use crate::ui::series_memory;
 use crate::ui::settings_input;
 use crate::ui::settings_media;
@@ -103,10 +108,12 @@ pub(crate) struct AboutInfo {
     pub(crate) device_id_path: Option<String>,
     /// Folder of `kattri.log`, for testers who are asked to share it.
     pub(crate) log_folder: Option<String>,
+    /// Managed media engine version, source and signature status.
+    pub(crate) engine: EngineProvenanceView,
 }
 
 impl AboutInfo {
-    fn current(runtime: &crate::app::RuntimeAbout) -> Self {
+    fn current(runtime: &crate::app::RuntimeAbout, engine: EngineProvenanceView) -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             target: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
@@ -116,6 +123,7 @@ impl AboutInfo {
             gpu_name: runtime.gpu.clone(),
             device_id_path: device_id_path(),
             log_folder: kattri_logging::log_directory().map(|dir| dir.display().to_string()),
+            engine,
         }
     }
 }
@@ -133,7 +141,7 @@ fn device_id_path() -> Option<String> {
 
 /// Label and value pairs for the About page, in display order.
 pub(crate) fn about_rows(info: &AboutInfo) -> Vec<(&'static str, String)> {
-    vec![
+    let mut rows = vec![
         (
             ui_text(ids::SETTINGS_ABOUT_APP_VERSION),
             info.version.clone(),
@@ -148,6 +156,9 @@ pub(crate) fn about_rows(info: &AboutInfo) -> Vec<(&'static str, String)> {
                 .clone()
                 .unwrap_or_else(|| ui_text(ids::SETTINGS_ABOUT_LIBMPV_NOT_LOADED).to_owned()),
         ),
+    ];
+    rows.extend(engine_rows(&info.engine));
+    rows.extend([
         (
             ui_text(ids::SETTINGS_ABOUT_FFMPEG),
             info.ffmpeg_version
@@ -172,7 +183,8 @@ pub(crate) fn about_rows(info: &AboutInfo) -> Vec<(&'static str, String)> {
                 .clone()
                 .unwrap_or_else(|| ui_text(ids::SETTINGS_VALUE_NOT_AVAILABLE).to_owned()),
         ),
-    ]
+    ]);
+    rows
 }
 
 /// The host (and port, if any) of a server address. The scheme, userinfo, path,
@@ -206,6 +218,8 @@ pub(crate) struct SettingsPageState {
     reveal_focus: bool,
     /// The remembered series languages sub-page under Playback (M2-10) is showing.
     series_memory: bool,
+    /// The Profiles & Servers sub-page under Server (FM-02) is showing.
+    profiles_servers: bool,
 }
 
 /// One Up or Down step over `len` entries. Movement clamps at both ends and does not wrap,
@@ -246,6 +260,13 @@ pub(crate) fn list_action(state: SettingsPageState, action: NavAction) -> Settin
 /// Back leaves the innermost view first: a sub-page returns to its category, and a category
 /// returns to the list. The same entry stays focused.
 pub(crate) fn page_back(state: SettingsPageState) -> SettingsPageState {
+    if state.profiles_servers {
+        return SettingsPageState {
+            profiles_servers: false,
+            reveal_focus: true,
+            ..state
+        };
+    }
     if state.series_memory {
         return SettingsPageState {
             series_memory: false,
@@ -257,17 +278,6 @@ pub(crate) fn page_back(state: SettingsPageState) -> SettingsPageState {
         open: None,
         reveal_focus: true,
         ..state
-    }
-}
-
-/// The egui focus move for a directional navigation action.
-fn focus_direction(action: NavAction) -> Option<egui::FocusDirection> {
-    match action {
-        NavAction::Up => Some(egui::FocusDirection::Up),
-        NavAction::Down => Some(egui::FocusDirection::Down),
-        NavAction::Left => Some(egui::FocusDirection::Left),
-        NavAction::Right => Some(egui::FocusDirection::Right),
-        _ => None,
     }
 }
 
@@ -342,6 +352,13 @@ pub(crate) fn show(
     let ctx = ui.ctx().clone();
     let mut state = load_state(&ctx);
     let was_open = state.open;
+    // The top bar asks for the Profiles & Servers sub-page; the request waits in
+    // egui memory until Settings is drawn, so one press can navigate and open it.
+    if profiles_servers::take_open_request(&ctx) {
+        state.open = Some(SettingsSection::Server);
+        state.profiles_servers = true;
+        state.reveal_focus = true;
+    }
     let allow_key_repeat = app.settings.settings().input.key_repeat;
     // Runs before navigation so that Escape cancels a key capture instead of leaving the page.
     let capturing = settings_input::capture_frame(&ctx, gamepad_actions);
@@ -369,10 +386,10 @@ pub(crate) fn show(
         state.open = Some(SettingsSection::General);
     }
     if wide {
-        ui.horizontal_top(|ui| {
+        ui.with_layout(direction::horizontal(Align::Min), |ui| {
             let mut sidebar = state;
             sidebar.reveal_focus &= state.open.is_none();
-            ui.vertical(|ui| {
+            ui.with_layout(direction::vertical(), |ui| {
                 ui.set_width(300.0);
                 section_list(ui, &mut sidebar, colors);
             });
@@ -382,7 +399,7 @@ pub(crate) fn show(
                 settings_input::reset(&ctx);
             }
             ui.add_space(24.0);
-            ui.vertical(|ui| {
+            ui.with_layout(direction::vertical(), |ui| {
                 if let Some(section) = state.open {
                     ui.push_id(section.label(), |ui| {
                         section_page(ui, app, &mut state, colors, section, true)
@@ -414,7 +431,7 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     // One grouped list: rows share a rounded card and are split by hairlines.
     egui::Frame::new()
         .fill(colors.panel)
-        .corner_radius(egui::CornerRadius::same(14))
+        .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
         .show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -430,6 +447,7 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
                         focus: index,
                         reveal_focus: true,
                         series_memory: false,
+                        profiles_servers: false,
                     };
                 }
                 if index + 1 < count {
@@ -456,22 +474,23 @@ fn section_row(
     let painter = ui.painter_at(rect);
     let first = section == SettingsSection::ALL[0];
     let last = section == SettingsSection::ALL[SettingsSection::ALL.len() - 1];
+    let card_radius = crate::theme::RADIUS_CARD as u8;
     let corners = egui::CornerRadius {
-        nw: if first { 14 } else { 0 },
-        ne: if first { 14 } else { 0 },
-        sw: if last { 14 } else { 0 },
-        se: if last { 14 } else { 0 },
+        nw: if first { card_radius } else { 0 },
+        ne: if first { card_radius } else { 0 },
+        sw: if last { card_radius } else { 0 },
+        se: if last { card_radius } else { 0 },
     };
     if response.is_pointer_button_down_on() {
-        painter.rect_filled(rect, corners, egui::Color32::from_white_alpha(22));
+        painter.rect_filled(rect, corners, colors.active);
     } else if response.hovered() {
-        painter.rect_filled(rect, corners, egui::Color32::from_white_alpha(12));
+        painter.rect_filled(rect, corners, colors.hover);
     }
     if response.has_focus() {
         painter.rect_stroke(
             rect.shrink(1.5),
             corners,
-            egui::Stroke::new(2.5, colors.focus),
+            egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
             egui::StrokeKind::Inside,
         );
     }
@@ -528,16 +547,32 @@ fn section_page(
     ui.set_max_width(ui.available_width().min(760.0));
     let reveal = std::mem::take(&mut state.reveal_focus);
     if side_by_side {
-        // The category list stays visible beside the page, so a Back button would be redundant.
-        if state.series_memory
-            && ui
-                .button(ui_text(ids::SETTINGS_BUTTON_BACK_TO_PLAYBACK))
-                .clicked()
-        {
-            state.series_memory = false;
+        // The category list stays visible beside the page, so a Back button would be redundant;
+        // a sub-page still needs its own way back to the category.
+        let sub_page_back = if section == SettingsSection::Server && state.profiles_servers {
+            Some("Back to Server settings")
+        } else if section == SettingsSection::Playback && state.series_memory {
+            Some(ui_text(ids::SETTINGS_BUTTON_BACK_TO_PLAYBACK))
+        } else {
+            None
+        };
+        if let Some(label) = sub_page_back {
+            let back = ui.button(label);
+            if reveal {
+                back.request_focus();
+            }
+            if back.clicked() {
+                if state.profiles_servers {
+                    state.profiles_servers = false;
+                } else {
+                    state.series_memory = false;
+                }
+            }
         }
     } else {
-        let back_label = if state.series_memory {
+        let back_label = if section == SettingsSection::Server && state.profiles_servers {
+            "Back to Server settings"
+        } else if state.series_memory {
             ui_text(ids::SETTINGS_BUTTON_BACK_TO_PLAYBACK)
         } else {
             ui_text(ids::SETTINGS_BUTTON_BACK_TO_SETTINGS)
@@ -550,6 +585,12 @@ fn section_page(
             *state = page_back(*state);
         }
         ui.add_space(14.0);
+    }
+    if section == SettingsSection::Server && state.profiles_servers {
+        heading(ui, "Profiles & Servers", colors);
+        ui.add_space(8.0);
+        profiles_servers::page(ui, app, colors);
+        return;
     }
     if state.series_memory {
         heading(ui, ui_text(ids::SETTINGS_MEMORY_HEADING), colors);
@@ -600,7 +641,7 @@ pub(super) fn finish_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette, bef
 pub(super) fn settings_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(crate::theme::palette().panel)
-        .corner_radius(egui::CornerRadius::same(14))
+        .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -614,7 +655,7 @@ pub(super) fn subsection_heading(ui: &mut Ui, text: &str, colors: Palette) {
 }
 
 /// One labelled choice from a fixed list. The list order is the display order.
-pub(super) fn choice<T: PartialEq + Copy>(
+pub(super) fn choice<T: PartialEq + Clone>(
     ui: &mut Ui,
     label: &str,
     id_salt: &'static str,
@@ -623,7 +664,7 @@ pub(super) fn choice<T: PartialEq + Copy>(
 ) {
     let current = options
         .iter()
-        .find(|(option, _)| *option == *value)
+        .find(|(option, _)| option == &*value)
         .map_or(ui_text(ids::SETTINGS_VALUE_UNKNOWN), |(_, text)| *text);
     ui.horizontal(|ui| {
         let caption = ui.label(label);
@@ -631,12 +672,29 @@ pub(super) fn choice<T: PartialEq + Copy>(
             .selected_text(current)
             .show_ui(ui, |ui| {
                 for (option, text) in options {
-                    ui.selectable_value(value, *option, *text);
+                    ui.selectable_value(value, option.clone(), *text);
                 }
             })
             .response
             .labelled_by(caption.id);
     });
+}
+
+/// The language choices the picker offers, from the shipped catalogs. A testing locale is
+/// labelled as such instead of pretending to be a translation.
+fn language_options() -> Vec<(kattri_settings::InterfaceLocale, &'static str)> {
+    crate::ui::localization::LOCALES
+        .iter()
+        .filter_map(|choice| {
+            let locale = kattri_settings::InterfaceLocale::parse(choice.tag).ok()?;
+            let label = if choice.testing {
+                ui_text(ids::SETTINGS_GENERAL_LANGUAGE_TESTING)
+            } else {
+                choice.name
+            };
+            Some((locale, label))
+        })
+        .collect()
 }
 
 /// A small painter-drawn triangle button for reordering a fixed list. Shapes instead of glyphs,
@@ -649,8 +707,16 @@ fn reorder_button(ui: &mut Ui, up: bool, enabled: bool, accessible_name: &str) -
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), sense);
     let visuals = ui.style().interact(&response);
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(6), visuals.weak_bg_fill);
+    let radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
+    ui.painter().rect_filled(rect, radius, visuals.weak_bg_fill);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.5, ui.visuals().selection.stroke.color),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if enabled {
         visuals.text_color()
     } else {
@@ -673,6 +739,50 @@ fn reorder_button(ui: &mut Ui, up: bool, enabled: bool, accessible_name: &str) -
     });
     let response = response.on_hover_text(accessible_name.to_owned());
     enabled && response.clicked()
+}
+
+/// A height percentage slider with its reset button, a small live preview card and the help
+/// text. Returns the validated value; the caller stores it in the settings.
+fn height_slider(
+    ui: &mut Ui,
+    colors: Palette,
+    label: &str,
+    help: &str,
+    current: LayoutHeightPercent,
+    preview_max_height: f32,
+) -> LayoutHeightPercent {
+    let mut percent = current.get();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Slider::new(&mut percent, LAYOUT_HEIGHT_PCT_MIN..=LAYOUT_HEIGHT_PCT_MAX)
+                .step_by(5.0)
+                .suffix("%")
+                .text(label),
+        );
+        if ui
+            .add_enabled(
+                percent != LAYOUT_HEIGHT_PCT_DEFAULT,
+                egui::Button::new(ui_text(ids::SETTINGS_GENERAL_LAYOUT_RESET)),
+            )
+            .clicked()
+        {
+            percent = LAYOUT_HEIGHT_PCT_DEFAULT;
+        }
+    });
+    let percent = LayoutHeightPercent::new(percent);
+    // Live preview: the same proportion the Home hero and the details backdrop use.
+    let width = ui.available_width().min(320.0);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, preview_max_height), egui::Sense::hover());
+    let preview_height = percent.scale(preview_max_height, 16.0);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(width, preview_height)),
+        egui::CornerRadius::same(6),
+        colors.accent.gamma_multiply(0.35),
+    );
+    muted(ui, colors, help, 12.0);
+    ui.add_space(8.0);
+    percent
 }
 
 fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
@@ -712,10 +822,7 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 (BrandDisplay::Jellyfin, "Jellyfin"),
             ],
         );
-        let mut displayed_preset = match general.theme_preset {
-            ThemePreset::System => ThemePreset::JellyfinDark,
-            preset => preset,
-        };
+        let mut displayed_preset = general.theme_preset;
         let previous_preset = displayed_preset;
         choice(
             ui,
@@ -732,23 +839,84 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     ui_text(ids::SETTINGS_GENERAL_THEME_WARM_DARK),
                 ),
                 (ThemePreset::Light, "Light"),
+                (ThemePreset::System, "System"),
             ],
         );
         if displayed_preset != previous_preset {
             general.theme_preset = displayed_preset;
         }
         crate::theme::set_current_preset(general.theme_preset);
-        let default_preset = match general.theme_preset {
-            ThemePreset::WarmDark => ThemePreset::WarmDark,
-            ThemePreset::Light => ThemePreset::Light,
-            ThemePreset::JellyfinDark | ThemePreset::System => ThemePreset::JellyfinDark,
-        };
+        // After the line above this is the host-resolved preset, so the custom
+        // color previews match what System is drawing.
+        let default_preset = crate::theme::active_preset();
         custom_theme_controls(
             ui,
             general,
             crate::theme::palette_for(default_preset),
             colors,
         );
+        let mut contrast = general.contrast_level().percent();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(
+                    &mut contrast,
+                    ContrastLevel::MIN_PERCENT..=ContrastLevel::MAX_PERCENT,
+                )
+                .step_by(5.0)
+                .suffix("%")
+                .text(ui_text(ids::SETTINGS_GENERAL_CONTRAST)),
+            );
+            if ui
+                .add_enabled(
+                    contrast != ContrastLevel::DEFAULT_PERCENT,
+                    egui::Button::new(ui_text(ids::SETTINGS_GENERAL_LAYOUT_RESET)),
+                )
+                .clicked()
+            {
+                contrast = ContrastLevel::DEFAULT_PERCENT;
+            }
+        });
+        general.set_contrast_level(ContrastLevel::from_percent(contrast));
+        ui.horizontal(|ui| {
+            for (preset, label) in [
+                (
+                    ContrastPreset::Standard,
+                    ids::SETTINGS_GENERAL_CONTRAST_STANDARD,
+                ),
+                (ContrastPreset::High, ids::SETTINGS_GENERAL_CONTRAST_HIGH),
+            ] {
+                let selected = general.contrast_level() == preset.level();
+                if ui.selectable_label(selected, ui_text(label)).clicked() {
+                    general.set_contrast_level(preset.level());
+                }
+            }
+        });
+        muted(
+            ui,
+            colors,
+            ui_text(ids::SETTINGS_GENERAL_CONTRAST_HELP),
+            12.0,
+        );
+        ui.add_space(8.0);
+        let mut locale = general.interface_locale().clone();
+        choice(
+            ui,
+            ui_text(ids::SETTINGS_GENERAL_LANGUAGE),
+            "general_interface_locale",
+            &mut locale,
+            &language_options(),
+        );
+        if locale != *general.interface_locale() {
+            general.set_interface_locale(locale.clone());
+            super::install_locale(locale.as_str());
+        }
+        muted(
+            ui,
+            colors,
+            ui_text(ids::SETTINGS_GENERAL_LANGUAGE_HELP),
+            12.0,
+        );
+        ui.add_space(8.0);
         choice(
             ui,
             ui_text(ids::SETTINGS_GENERAL_LIBRARY_LAYOUT),
@@ -833,6 +1001,15 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 12.0,
             );
         }
+        let backdrop_height = height_slider(
+            ui,
+            colors,
+            ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT,
+            ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP,
+            general.details_backdrop_height_percent(),
+            52.0,
+        );
+        general.set_details_backdrop_height_percent(backdrop_height);
         ui.checkbox(
             &mut general.home_hero_auto_rotate,
             ui_text(ids::SETTINGS_GENERAL_HOME_HERO_AUTO_ROTATE),
@@ -852,30 +1029,55 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ui_text(ids::SETTINGS_GENERAL_HOME_HERO_ROTATION_HELP),
             12.0,
         );
-        app.reduce_motion = general.reduce_motion;
+        let hero_height = height_slider(
+            ui,
+            colors,
+            ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT,
+            ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP,
+            general.home_hero_height_percent(),
+            64.0,
+        );
+        general.set_home_hero_height_percent(hero_height);
+        app.reduce_motion = kattri_platform::appearance::reduce_motion(general.reduce_motion);
         muted(ui, colors, ui_text(ids::SETTINGS_GENERAL_MOTION_HELP), 12.0);
         ui.add_space(8.0);
-        choice(
-            ui,
-            ui_text(ids::SETTINGS_GENERAL_INTERFACE_SIZE),
-            "general_interface_size",
-            &mut general.interface_size,
-            &[
+        ui.label(ui_text(ids::SETTINGS_GENERAL_INTERFACE_SIZE));
+        let mut percent = general.effective_interface_scale().percent();
+        if ui
+            .add(
+                egui::Slider::new(
+                    &mut percent,
+                    InterfaceScale::MIN_PERCENT..=InterfaceScale::MAX_PERCENT,
+                )
+                .suffix("%")
+                .step_by(5.0),
+            )
+            .changed()
+        {
+            general.set_interface_scale(InterfaceScale::from_percent(percent));
+        }
+        ui.horizontal(|ui| {
+            for (size, label) in [
                 (
                     InterfaceSize::Standard,
-                    ui_text(ids::SETTINGS_GENERAL_INTERFACE_SIZE_STANDARD),
+                    ids::SETTINGS_GENERAL_INTERFACE_SIZE_STANDARD,
                 ),
                 (
                     InterfaceSize::Large,
-                    ui_text(ids::SETTINGS_GENERAL_INTERFACE_SIZE_LARGE),
+                    ids::SETTINGS_GENERAL_INTERFACE_SIZE_LARGE,
                 ),
                 (
                     InterfaceSize::TenFoot,
-                    ui_text(ids::SETTINGS_GENERAL_INTERFACE_SIZE_TEN_FOOT),
+                    ids::SETTINGS_GENERAL_INTERFACE_SIZE_TEN_FOOT,
                 ),
-            ],
-        );
-        app.interface_size = general.interface_size;
+            ] {
+                let selected = general.interface_size == size && general.interface_scale.is_none();
+                if ui.selectable_label(selected, ui_text(label)).clicked() {
+                    general.set_interface_size(size);
+                }
+            }
+        });
+        app.interface_scale = general.effective_interface_scale();
         muted(
             ui,
             colors,
@@ -944,14 +1146,16 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         }
     });
     if app.settings.running_name().is_some() {
-        let hidden_records = app.settings.settings().home_hidden_series.clone();
-        let mut unhide = Vec::new();
+        let hidden_series = app.settings.settings().home_hidden_series.clone();
+        let hidden_items = app.settings.settings().home_hidden_items.clone();
+        let mut unhide_series = Vec::new();
+        let mut unhide_items = Vec::new();
         settings_card(ui, |ui| {
-            subsection_heading(ui, "Hidden Home series", colors);
-            if hidden_records.is_empty() {
-                muted(ui, colors, "No series are hidden for this profile.", 12.0);
+            subsection_heading(ui, "Hidden Home items", colors);
+            if hidden_series.is_empty() && hidden_items.is_empty() {
+                muted(ui, colors, "Nothing is hidden for this profile.", 12.0);
             }
-            for record in &hidden_records {
+            for record in &hidden_series {
                 ui.horizontal(|ui| {
                     muted(
                         ui,
@@ -963,7 +1167,7 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                         12.0,
                     );
                     if ui.button("Unhide").clicked() {
-                        unhide.push((
+                        unhide_series.push((
                             record.profile.clone(),
                             record.server_id.clone(),
                             record.series_id.clone(),
@@ -971,16 +1175,48 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     }
                 });
             }
+            for record in &hidden_items {
+                ui.horizontal(|ui| {
+                    muted(
+                        ui,
+                        colors,
+                        &format!(
+                            "Profile {} · server {} · item {}",
+                            record.profile, record.server_id, record.item_id
+                        ),
+                        12.0,
+                    );
+                    if ui.button("Unhide").clicked() {
+                        unhide_items.push((
+                            record.profile.clone(),
+                            record.server_id.clone(),
+                            record.item_id.clone(),
+                        ));
+                    }
+                });
+            }
         });
-        if !unhide.is_empty() {
+        if !unhide_series.is_empty() {
             app.settings
                 .settings_mut()
                 .home_hidden_series
                 .retain(|record| {
-                    !unhide.iter().any(|(profile, server_id, series_id)| {
+                    !unhide_series.iter().any(|(profile, server_id, series_id)| {
                         record.profile == profile.as_str()
                             && record.server_id == server_id.as_str()
                             && record.series_id == series_id.as_str()
+                    })
+                });
+        }
+        if !unhide_items.is_empty() {
+            app.settings
+                .settings_mut()
+                .home_hidden_items
+                .retain(|record| {
+                    !unhide_items.iter().any(|(profile, server_id, item_id)| {
+                        record.profile == profile.as_str()
+                            && record.server_id == server_id.as_str()
+                            && record.item_id == item_id.as_str()
                     })
                 });
         }
@@ -1221,15 +1457,30 @@ fn move_home_section(order: &mut Vec<String>, section: &str, direction: isize) {
     *order = normalized;
 }
 
-/// Local crash reports (M4-21). Off by default. The hook reads this switch at startup only.
+/// Local crash reports (M4-21). Off by default. The hook follows this switch live.
 fn diagnostics_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     settings_card(ui, |ui| {
         subsection_heading(ui, ui_text(ids::SETTINGS_HEADING_DIAGNOSTICS), colors);
-        ui.checkbox(
-            &mut app.settings.settings_mut().diagnostics.crash_reporting,
-            ui_text(ids::SETTINGS_DIAGNOSTICS_CRASH_REPORTS),
-        );
+        let mut crash_reporting = app.settings.settings().diagnostics.crash_reporting;
+        if ui
+            .checkbox(
+                &mut crash_reporting,
+                ui_text(ids::SETTINGS_DIAGNOSTICS_CRASH_REPORTS),
+            )
+            .changed()
+        {
+            let before = app.settings.settings().clone();
+            app.set_crash_reporting_enabled(crash_reporting, &before);
+        }
         muted(ui, colors, ui_text(ids::SETTINGS_DIAGNOSTICS_HELP), 12.0);
+        if !crash_reporting {
+            muted(
+                ui,
+                colors,
+                "Crash reports are off. No new reports are written; saved reports stay until you delete them.",
+                12.0,
+            );
+        }
         choice(
             ui,
             ui_text(ids::SETTINGS_DIAGNOSTICS_LOG_LEVEL),
@@ -1260,6 +1511,10 @@ fn diagnostics_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
+        if ui.button("Profiles & Servers").clicked() {
+            profiles_servers::request_open(ui.ctx());
+        }
+        ui.add_space(12.0);
         if let Some(server) = &app.server {
             ui.label(RichText::new(&server.name).size(16.0).color(colors.text));
             muted(
@@ -1274,6 +1529,9 @@ fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ui.add_space(12.0);
             if !app.server_url.trim().is_empty() {
                 subsection_heading(ui, "Failover server", colors);
+                if let Some(notice) = app.saved_servers.notice() {
+                    ui.label(egui::RichText::new(notice).color(colors.warning));
+                }
                 let current_url = app.server_url.trim().to_owned();
                 let draft_id = egui::Id::unique(("settings_fallback_url", &current_url));
                 let err_id = egui::Id::unique(("settings_fallback_err", &current_url));
@@ -1375,7 +1633,10 @@ fn path_field(ui: &mut Ui, label: &str, value: &mut Option<PathBuf>) {
 
 fn about_page(ui: &mut Ui, app: &KattriApp, colors: Palette) {
     settings_card(ui, |ui| {
-        for (label, value) in about_rows(&AboutInfo::current(app.runtime_about())) {
+        for (label, value) in about_rows(&AboutInfo::current(
+            app.runtime_about(),
+            EngineProvenanceView::current(),
+        )) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(label).strong().color(colors.text));
                 ui.label(RichText::new(value).color(colors.muted));
@@ -1536,24 +1797,52 @@ fn optional_choice(
     *value = (!selected.is_empty()).then_some(selected);
 }
 
+/// The display state the video settings page knows about. No M6-02 display capability probe is
+/// wired into the client yet, so HDR is not reported and no Dolby Vision output path is proven.
+const CURRENT_HDR_DISPLAY: kattri_client_core::hdr_policy::Display =
+    kattri_client_core::hdr_policy::Display {
+        hdr: false,
+        dolby_vision_output_proven: false,
+    };
+
+/// The HDR preference options offered on the video settings page. "Prefer Dolby Vision" is only
+/// offered when a Dolby Vision output path was proven for the current display state (M6-05).
+fn hdr_preference_options(
+    display: kattri_client_core::hdr_policy::Display,
+) -> Vec<(HdrPreference, &'static str)> {
+    let mut options = vec![(HdrPreference::Auto, "Automatic")];
+    if kattri_client_core::hdr_policy::dolby_vision_preference_offered(display) {
+        options.push((HdrPreference::Dovi, "Dolby Vision"));
+    }
+    options.push((HdrPreference::Hdr10, "HDR10"));
+    options
+}
+
 fn video_preferences_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
         subsection_heading(ui, "Video preferences", colors);
         let video = &mut app.settings.settings_mut().video;
+        let hdr_options = hdr_preference_options(CURRENT_HDR_DISPLAY);
         ui.add_enabled_ui(false, |ui| {
             choice(
                 ui,
                 "HDR preference",
                 "settings_hdr_preference",
                 &mut video.hdr_preference,
-                &[
-                    (HdrPreference::Auto, "Automatic"),
-                    (HdrPreference::Dovi, "Dolby Vision"),
-                    (HdrPreference::Hdr10, "HDR10"),
-                ],
+                &hdr_options,
             );
         });
+        if video.hdr_preference == HdrPreference::Dovi
+            && !kattri_client_core::hdr_policy::dolby_vision_preference_offered(CURRENT_HDR_DISPLAY)
+        {
+            muted(
+                ui,
+                colors,
+                "Saved preference: Dolby Vision. Not offered because no Dolby Vision output path is proven; it is ignored until one is measured.",
+                12.0,
+            );
+        }
         muted(
             ui,
             colors,
@@ -1570,8 +1859,10 @@ fn video_preferences_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             "Unavailable: HDR output control is not connected to playback yet.",
             12.0,
         );
-        // M6-04 supports the native display-switch backends available on Windows and macOS.
-        let switching_available = cfg!(windows) || cfg!(target_os = "macos");
+        // Capability comes from the running session: Windows and macOS have display
+        // backends; Wayland, X11 and other hosts keep the current mode and say so.
+        let display_server = DisplayServerKind::detect();
+        let switching_available = display_server.capability().can_switch_rate;
         ui.add_enabled(
             switching_available,
             egui::Checkbox::new(
@@ -1594,8 +1885,11 @@ fn video_preferences_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 12.0,
             );
         } else {
-            let unavailable = ui_text(ids::SETTINGS_MEDIA_REFRESH_SWITCH_UNAVAILABLE);
-            muted(ui, colors, unavailable, 12.0);
+            let unavailable = display_server.unsupported_note().map_or_else(
+                || ui_text(ids::SETTINGS_MEDIA_REFRESH_SWITCH_UNAVAILABLE).to_owned(),
+                str::to_owned,
+            );
+            muted(ui, colors, &unavailable, 12.0);
         }
         ui.add_enabled_ui(false, |ui| {
             ui.checkbox(&mut video.transcode.prefer_h265, "Prefer H.265 transcoding");
@@ -1656,17 +1950,30 @@ pub(super) fn muted(ui: &mut Ui, colors: Palette, text: &str, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AboutInfo, SettingsPageState, SettingsSection, about_rows, activate_gamepad_focus,
-        custom_theme_controls, focus_direction, list_action, move_gamepad_focus, move_home_section,
-        next_focus_index, normalized_home_section_order, page_back, path_field,
-        server_address_text,
+        AboutInfo, EngineProvenanceView, SettingsPageState, SettingsSection, about_rows,
+        activate_gamepad_focus, custom_theme_controls, focus_direction, hdr_preference_options,
+        language_options, list_action, move_gamepad_focus, move_home_section, next_focus_index,
+        normalized_home_section_order, page_back, path_field, server_address_text,
     };
     use std::path::PathBuf;
 
     use kattri_client_core::focus::NavAction;
-    use kattri_settings::{GeneralSettings, ThemePreset};
+    use kattri_settings::{GeneralSettings, HdrPreference, ThemePreset};
 
     const LEN: usize = SettingsSection::ALL.len();
+
+    #[test]
+    fn language_options_cover_every_shipped_locale() {
+        let options = language_options();
+        assert_eq!(options.len(), crate::ui::localization::LOCALES.len());
+        for (locale, label) in options {
+            assert!(!label.is_empty());
+            assert!(
+                kattri_i18n::LocaleId::parse(locale.as_str()).is_ok(),
+                "{locale}"
+            );
+        }
+    }
 
     #[test]
     fn home_section_order_drops_duplicates_and_unknown_ids() {
@@ -1867,10 +2174,26 @@ mod tests {
             focus: 2,
             reveal_focus: false,
             series_memory: true,
+            profiles_servers: false,
         };
         let back = page_back(sub_page);
         assert_eq!(back.open, Some(SettingsSection::Playback));
         assert!(!back.series_memory);
+        assert_eq!(page_back(back).open, None);
+    }
+
+    #[test]
+    fn back_on_the_profiles_servers_sub_page_returns_to_server_before_the_list() {
+        let sub_page = SettingsPageState {
+            open: Some(SettingsSection::Server),
+            focus: 1,
+            reveal_focus: false,
+            series_memory: false,
+            profiles_servers: true,
+        };
+        let back = page_back(sub_page);
+        assert_eq!(back.open, Some(SettingsSection::Server));
+        assert!(!back.profiles_servers);
         assert_eq!(page_back(back).open, None);
     }
 
@@ -1897,6 +2220,7 @@ mod tests {
             gpu_name: None,
             device_id_path: Some("C:/config/Kattri/device-id".to_owned()),
             log_folder: Some("C:/data/Kattri/logs".to_owned()),
+            engine: EngineProvenanceView::default(),
         }
     }
 
@@ -1932,7 +2256,11 @@ mod tests {
     fn about_reports_app_version_from_the_package() {
         // The About page, ClientVersion, and update check all read this one crate version.
         assert_eq!(
-            AboutInfo::current(&crate::app::RuntimeAbout::default()).version,
+            AboutInfo::current(
+                &crate::app::RuntimeAbout::default(),
+                EngineProvenanceView::default()
+            )
+            .version,
             env!("CARGO_PKG_VERSION")
         );
         let rows = about_rows(&about_fixture(None));
@@ -1961,6 +2289,7 @@ mod tests {
                 "App version",
                 "Build target",
                 "libmpv",
+                "Media engine",
                 "FFmpeg",
                 "GPU",
                 "Device ID file",
@@ -1969,6 +2298,35 @@ mod tests {
         );
         assert_eq!(value(&rows, "Device ID file"), "C:/config/Kattri/device-id");
         assert_eq!(value(&rows, "Log folder"), "C:/data/Kattri/logs");
+        assert_eq!(
+            value(&rows, "Media engine"),
+            "System library (no managed engine)"
+        );
+    }
+
+    #[test]
+    fn about_shows_a_verified_managed_engine_and_its_previous_version() {
+        use crate::ui::engine::{EngineRecordView, EngineSignatureView};
+
+        let mut info = about_fixture(Some("mpv 0.40.0"));
+        info.engine = EngineProvenanceView {
+            active: Some(EngineRecordView {
+                version: "2.0.0".to_owned(),
+                source: "updates.example.org".to_owned(),
+            }),
+            previous: Some(EngineRecordView {
+                version: "1.0.0".to_owned(),
+                source: "updates.example.org".to_owned(),
+            }),
+            signature: EngineSignatureView::Verified {
+                kid: "test-key".to_owned(),
+            },
+        };
+        let rows = about_rows(&info);
+        assert_eq!(value(&rows, "Media engine"), "2.0.0");
+        assert_eq!(value(&rows, "Engine source"), "updates.example.org");
+        assert!(value(&rows, "Engine signature").contains("test-key"));
+        assert_eq!(value(&rows, "Previous engine"), "1.0.0");
     }
 
     #[test]
@@ -1977,7 +2335,7 @@ mod tests {
             "kattri-server-tls-settings-{}",
             uuid::Uuid::new_v4()
         ));
-        let mut app = crate::app::KattriApp::new(egui::Context::default());
+        let mut app = crate::app::KattriApp::new_for_test(egui::Context::default());
         app.settings = crate::settings_state::SettingsState::open(Some(&dir), None);
         let before = app.settings.settings().clone();
         let ca_path = PathBuf::from("C:/certs/private-ca.pem");
@@ -2044,6 +2402,32 @@ mod tests {
                     .iter()
                     .map(|(_, node)| (node.role(), node.label()))
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn dolby_vision_preference_is_not_offered_when_output_is_unproven() {
+        for hdr in [false, true] {
+            let options = hdr_preference_options(kattri_client_core::hdr_policy::Display {
+                hdr,
+                dolby_vision_output_proven: false,
+            });
+            assert!(
+                !options
+                    .iter()
+                    .any(|(option, _)| *option == HdrPreference::Dovi),
+                "prefer Dolby Vision must not be offered without a proven output path (hdr={hdr})"
+            );
+            assert!(
+                options
+                    .iter()
+                    .any(|(option, _)| *option == HdrPreference::Auto)
+            );
+            assert!(
+                options
+                    .iter()
+                    .any(|(option, _)| *option == HdrPreference::Hdr10)
             );
         }
     }

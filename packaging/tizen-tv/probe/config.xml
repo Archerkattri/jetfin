@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Probe-only Tizen Web widget manifest. build_probe.py stamps the version from Cargo.toml. -->
+<widget xmlns="http://www.w3.org/ns/widgets"
+        xmlns:tizen="http://tizen.org/ns/widgets"
+        id="http://kattri.org/jetfin/tizen-packaging-probe"
+        version="0.0.0"
+        viewmodes="maximized">
+    <name>Jetfin Tizen Probe</name>
+    <description>Unsigned packaging feasibility probe. Not the Jetfin client.</description>
+    <icon src="icon.png"/>
+    <content src="index.html"/>
+    <feature name="http://tizen.org/feature/screen.size.normal.1080.1920"/>
+    <tizen:application id="kattrijetf.JetfinProbe" package="kattrijetf" required_version="5.5"/>
+    <tizen:profile name="tv-samsung"/>
+    <tizen:setting screen-orientation="landscape" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+</widget>

@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use jellyfin_api::SessionAuthorization;
 
-use crate::manager::{DownloadManager, ManagerError, is_valid_id};
+use crate::manager::{DownloadManager, DownloadOwner, ManagerError, is_valid_id};
 
 /// Most items one batch may contain.
 pub const MAX_BATCH_ITEMS: usize = 200;
@@ -124,14 +124,14 @@ impl DownloadManager {
     /// `Failed` state is retried by the single-item path, not treated as a duplicate.
     pub fn start_batch(
         &self,
-        server_id: &str,
+        owner: &DownloadOwner,
         base: &str,
         items: &[BatchItem],
         auth: &SessionAuthorization,
     ) -> Result<BatchReport, BatchError> {
-        validate_batch(server_id, items.len())?;
+        validate_batch(owner.server_id(), items.len())?;
         Ok(dispatch(items, |item| {
-            self.start(server_id, base, &item.item_id, auth)
+            self.start(owner, base, &item.item_id, auth)
         }))
     }
 }

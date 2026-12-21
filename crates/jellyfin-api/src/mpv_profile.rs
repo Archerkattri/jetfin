@@ -324,6 +324,12 @@ impl EffectiveMpvProfile {
                 audio_codec: Some(transcoding_audio_codecs.join(",")),
                 protocol: Some("hls".into()),
                 context: Some("Streaming".into()),
+                // Start HLS with one short segment so playback can begin as soon as
+                // the first segment exists instead of waiting for Jellyfin's default
+                // multi-segment window.
+                min_segments: Some(1),
+                segment_length: Some(3),
+                break_on_non_key_frames: Some(true),
                 ..TranscodingProfile::default()
             }]
         } else {
@@ -615,6 +621,9 @@ impl MpvProfile {
                 audio_codec: Some("aac".into()),
                 protocol: Some("hls".into()),
                 context: Some("Streaming".into()),
+                min_segments: Some(1),
+                segment_length: Some(3),
+                break_on_non_key_frames: Some(true),
                 ..TranscodingProfile::default()
             }]),
             ..DeviceProfile::default()
@@ -922,6 +931,9 @@ mod tests {
         assert_eq!(fallback.video_codec.as_deref(), Some("h264"));
         assert_eq!(fallback.audio_codec.as_deref(), Some("aac"));
         assert_eq!(fallback.context.as_deref(), Some("Streaming"));
+        assert_eq!(fallback.min_segments, Some(1));
+        assert_eq!(fallback.segment_length, Some(3));
+        assert_eq!(fallback.break_on_non_key_frames, Some(true));
     }
 
     #[test]
@@ -1198,6 +1210,9 @@ mod tests {
                 .get("EnableMpegtsM2TsMode")
                 .is_none()
         );
+        assert_eq!(json["TranscodingProfiles"][0]["MinSegments"], 1);
+        assert_eq!(json["TranscodingProfiles"][0]["SegmentLength"], 3);
+        assert_eq!(json["TranscodingProfiles"][0]["BreakOnNonKeyFrames"], true);
         assert!(json.get("ResponseProfiles").is_none());
         assert!(json["SubtitleProfiles"][0].get("Method").is_some());
     }

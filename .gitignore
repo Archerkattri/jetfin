@@ -37,6 +37,8 @@ device-id
 !/packaging/*/LICENSE.md
 !/packaging/*/libmpv-licenses/LICENSE.md
 !/packaging/android-tv/README.md
+!/packaging/android-tv/DISTRIBUTION.md
+!/packaging/tizen-tv/README.md
 !/README.md
 !/CHANGELOG.md
 
@@ -48,6 +50,8 @@ device-id
 *.p12
 *.pem
 *.key
+*.keystore
+*.jks
 
 # Editor and operating-system files
 .DS_Store

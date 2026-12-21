@@ -10,11 +10,13 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::Duration;
 
-use kattri_client_core::downloads::{DownloadState, DownloadTransitionError};
+use kattri_client_core::downloads::{
+    DownloadSnapshot, DownloadState, DownloadTransitionError, Validators,
+};
 use kattri_downloads::driver::{
     DriverConfig, FailureReason, OriginalFileSource, Outcome, RequestAuth, Transfer,
 };
-use kattri_downloads::fs::{TempStore, required_free_bytes};
+use kattri_downloads::fs::{QuarantineLimits, QuarantineStore, TempStore, required_free_bytes};
 use kattri_downloads::messages::Notice;
 use kattri_downloads::persist::{self, PersistedState};
 use kattri_platform::memory::MemoryDiskSpace;
@@ -254,6 +256,26 @@ fn final_bytes(h: &Harness, transfer: &Transfer) -> Vec<u8> {
 fn tmp_files(h: &Harness) -> Vec<PathBuf> {
     match fs::read_dir(h.store.dir()) {
         Ok(entries) => entries.map(|e| e.expect("entry").path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Adds a quarantine folder beside the temp folder and returns it.
+fn with_quarantine(h: &Harness, cfg: &mut DriverConfig) -> QuarantineStore {
+    let root = h
+        .store
+        .dir()
+        .parent()
+        .expect("temp folder has a parent")
+        .to_path_buf();
+    let quarantine = QuarantineStore::new(root.join("quarantine"));
+    cfg.quarantine = Some(quarantine.clone());
+    quarantine
+}
+
+fn quarantine_files(quarantine: &QuarantineStore) -> Vec<PathBuf> {
+    match fs::read_dir(quarantine.dir()) {
+        Ok(entries) => entries.map(|entry| entry.expect("entry").path()).collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -680,13 +702,19 @@ async fn repeated_network_cuts_fail_after_bounded_attempts() {
     }))
     .await;
     let h = harness(Duration::from_millis(5));
+    let mut cfg = h.cfg.clone();
+    let quarantine = with_quarantine(&h, &mut cfg);
     let mut transfer = Transfer::new(format!("{}/x", server.base));
 
-    let outcome = transfer.run(&h.cfg, None).await;
+    let outcome = transfer.run(&cfg, None).await;
 
     assert_eq!(outcome, Outcome::Failed(FailureReason::NetworkExhausted));
     assert_eq!(server.requests().len(), 3);
     assert_eq!(transfer.job().snapshot().state, DownloadState::Failed);
+    assert!(
+        quarantine_files(&quarantine).is_empty(),
+        "a transport failure is not corruption"
+    );
 }
 
 #[tokio::test]
@@ -734,10 +762,10 @@ async fn matching_server_checksum_commits_verified() {
     assert_eq!(transfer.verification(), Some(Verification::Verified));
 }
 
-/// A failed record leaves nothing behind (M3-10): the bytes, the snapshot and the manifest
-/// are all removed when the checksum does not match.
+/// A checksum mismatch is known corruption: the bytes move to quarantine, the failed
+/// snapshot stays as the recovery result, and the manifest is removed.
 #[tokio::test]
-async fn mismatching_server_checksum_fails_and_removes_temp_file_and_records() {
+async fn mismatching_server_checksum_quarantines_temp_file_and_removes_records() {
     use kattri_downloads::verify::ServerChecksum;
     let body = content(TOTAL);
     let scripted = body.clone();
@@ -746,7 +774,8 @@ async fn mismatching_server_checksum_fails_and_removes_temp_file_and_records() {
     }))
     .await;
     let h = harness(Duration::from_millis(5));
-    let (cfg, snapshot, manifest) = cfg_with_records(&h);
+    let (mut cfg, snapshot, manifest) = cfg_with_records(&h);
+    let quarantine = with_quarantine(&h, &mut cfg);
     let wrong = ServerChecksum::parse("sha1", &"0".repeat(40)).expect("parse");
     let mut transfer = Transfer::new(format!("{}/x", server.base)).with_server_checksum(wrong);
 
@@ -755,11 +784,22 @@ async fn mismatching_server_checksum_fails_and_removes_temp_file_and_records() {
     assert_eq!(outcome, Outcome::Failed(FailureReason::ChecksumMismatch));
     assert_eq!(transfer.job().snapshot().state, DownloadState::Failed);
     assert_eq!(transfer.verification(), None);
+    assert_eq!(
+        transfer.content_digest(),
+        None,
+        "a failed checksum has no committed digest"
+    );
     assert!(
         transfer.temp_name().is_some(),
         "failed record retains its temp name"
     );
-    assert!(tmp_files(&h).is_empty(), "failed temp file is removed");
+    assert!(
+        tmp_files(&h).is_empty(),
+        "the temp file left the temp folder"
+    );
+    let kept = quarantine_files(&quarantine);
+    assert_eq!(kept.len(), 1, "the corrupt bytes are kept once");
+    assert_eq!(fs::read(&kept[0]).expect("kept bytes"), body);
     assert_eq!(
         persist::load(&snapshot).expect("failed snapshot").state,
         PersistedState::Failed
@@ -767,8 +807,28 @@ async fn mismatching_server_checksum_fails_and_removes_temp_file_and_records() {
     assert!(!manifest.exists(), "failed manifest file is removed");
 }
 
+/// Without a quarantine store the failed bytes are still removed, as before.
 #[tokio::test]
-async fn no_server_checksum_commits_unverified() {
+async fn mismatching_server_checksum_without_quarantine_removes_temp_file() {
+    use kattri_downloads::verify::ServerChecksum;
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let wrong = ServerChecksum::parse("sha1", &"0".repeat(40)).expect("parse");
+    let mut transfer = Transfer::new(format!("{}/x", server.base)).with_server_checksum(wrong);
+
+    let outcome = transfer.run(&h.cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Failed(FailureReason::ChecksumMismatch));
+    assert!(tmp_files(&h).is_empty(), "failed temp file is removed");
+}
+
+#[tokio::test]
+async fn no_server_checksum_commits_unverified_without_quarantine() {
     use kattri_downloads::verify::Verification;
     let body = content(TOTAL);
     let scripted = body.clone();
@@ -777,12 +837,46 @@ async fn no_server_checksum_commits_unverified() {
     }))
     .await;
     let h = harness(Duration::from_millis(5));
+    let mut cfg = h.cfg.clone();
+    let quarantine = with_quarantine(&h, &mut cfg);
     let mut transfer = Transfer::new(format!("{}/x", server.base));
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    assert_eq!(transfer.verification(), Some(Verification::Unverified));
+    assert!(
+        quarantine_files(&quarantine).is_empty(),
+        "a missing checksum is not corruption"
+    );
+    let digest = transfer.content_digest().expect("local digest of the body");
+    assert_eq!(digest.value(), sha256_hex(&body));
+    assert_eq!(digest.size(), TOTAL as u64);
+    assert_ne!(digest.value(), "\"v1\"", "the ETag is not a content digest");
+}
+
+/// A server checksum decides `Verification`; the local digest is separate evidence and is
+/// always SHA-256 of the bytes, even when the server named SHA-1.
+#[tokio::test]
+async fn server_checksum_and_local_digest_are_reported_separately() {
+    use kattri_downloads::verify::{ServerChecksum, Verification};
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let checksum = ServerChecksum::parse("sha1", &sha1_hex(&body)).expect("parse");
+    let mut transfer = Transfer::new(format!("{}/x", server.base)).with_server_checksum(checksum);
 
     let outcome = transfer.run(&h.cfg, None).await;
 
     assert_eq!(outcome, Outcome::Committed);
-    assert_eq!(transfer.verification(), Some(Verification::Unverified));
+    assert_eq!(transfer.verification(), Some(Verification::Verified));
+    let digest = transfer.content_digest().expect("local digest");
+    assert_eq!(digest.value(), sha256_hex(&body));
+    assert_ne!(digest.value(), sha1_hex(&body));
 }
 
 /// A video with two external text subtitles, one failing with 500. The video
@@ -866,6 +960,7 @@ async fn failing_subtitle_does_not_fail_the_video_and_manifest_has_no_urls() {
         temp_name: video.temp_name(),
         final_name: Some("item1.mkv"),
         verification: video.verification(),
+        content_digest: video.content_digest(),
         failed: false,
         added_at: 1_700_000_000,
     });
@@ -886,6 +981,14 @@ async fn failing_subtitle_does_not_fail_the_video_and_manifest_has_no_urls() {
     }
     assert!(text.contains("\"status\": \"failed\""));
     assert!(text.contains("\"fileName\": \"2.srt\""));
+    assert!(
+        text.contains("\"contentDigest\""),
+        "the committed manifest carries the local digest"
+    );
+    assert!(
+        text.contains(&sha256_hex(&body)),
+        "the stored digest is SHA-256 of the committed bytes"
+    );
 }
 
 #[tokio::test]
@@ -1601,4 +1704,496 @@ async fn rejected_run_on_committed_job_keeps_its_temp_file() {
     assert_eq!(again, Outcome::Failed(FailureReason::InvalidState));
     assert_eq!(transfer.job().snapshot().state, DownloadState::Committed);
     assert_eq!(final_bytes(&h, &transfer), body);
+}
+
+/// Coalesced durability: after the early 512 KiB checkpoint window, both the data sync
+/// and the snapshot checkpoint move only at `sync_batch_bytes` boundaries. The cut leaves
+/// a tail that was received but is not counted as durable.
+#[tokio::test]
+async fn coalesces_data_syncs_and_checkpoints_after_early_progress() {
+    let body_len = 2 * TOTAL;
+    let cut_after = 1700 * 1024;
+    let body = content(body_len);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |index, _recorded: &Recorded| match index {
+        0 => cut_full(&scripted, "\"v1\"", cut_after),
+        _ => Reply {
+            status: 401,
+            headers: vec![],
+            body: vec![],
+            cut_after: None,
+            stall: false,
+        },
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = h._dir.path().join("snapshot.json");
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    cfg.sync_chunk_bytes = 64 * 1024;
+    cfg.sync_batch_bytes = 1024 * 1024;
+    let mut transfer = Transfer::new(format!("{}/x", server.base));
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::NeedsAuth);
+    // 1 MiB batch boundary; a per-64 KiB cadence would have persisted 1,703,936 bytes.
+    let expected_durable = 1024 * 1024u64;
+    assert_eq!(transfer.job().snapshot().durable_offset, expected_durable);
+    let record = persist::load(&snapshot_path).expect("batch checkpoint");
+    assert_eq!(record.state, PersistedState::Queued);
+    assert_eq!(record.durable_offset, expected_durable);
+    assert_eq!(record.expected_total_length, Some(body_len as u64));
+    let temp_name = transfer.temp_name().expect("temp name");
+    assert_eq!(record.temp_name.as_deref(), Some(temp_name));
+    assert_eq!(
+        fs::metadata(h.store.dir().join(temp_name))
+            .expect("temp file")
+            .len(),
+        expected_durable
+    );
+}
+
+/// Pause flushes the buffered tail synchronously and writes one Paused checkpoint whose
+/// offset matches the temp file exactly. A fresh transfer restored only from that
+/// checkpoint resumes at the range and commits the whole body.
+#[tokio::test]
+async fn pause_flushes_coalesced_tail_and_checkpoint_resumes_after_restart() {
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |index, recorded: &Recorded| {
+        if index == 0 {
+            stalled(&scripted, "\"v1\"", CUT_AFTER)
+        } else {
+            partial(&scripted, range_start(recorded), TOTAL, "\"v1\"")
+        }
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = h._dir.path().join("snapshot.json");
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    let url = format!("{}/Items/abc/Download", server.base);
+    let mut transfer = Transfer::new(url.clone());
+    let pause = transfer.pause_handle();
+    let running_cfg = cfg.clone();
+    let running = tokio::spawn(async move {
+        let outcome = transfer.run(&running_cfg, None).await;
+        (outcome, transfer)
+    });
+
+    wait_for_temp_file(&h.store, 512 * 1024).await;
+    // Let the stalled response's remaining tail reach the driver's pending buffer so the
+    // pause exercises the synchronous tail flush rather than an empty one.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pause.store(true, Ordering::SeqCst);
+    let (paused, transfer) = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("pause is observed while the body is stalled")
+        .expect("download task joins");
+
+    assert_eq!(paused, Outcome::Paused);
+    let durable_offset = transfer.job().snapshot().durable_offset;
+    assert_eq!(durable_offset, CUT_AFTER as u64);
+    let record = persist::load(&snapshot_path).expect("paused checkpoint");
+    assert_eq!(record.state, PersistedState::Paused);
+    assert_eq!(record.durable_offset, durable_offset);
+    assert_eq!(
+        fs::metadata(h.store.dir().join(transfer.temp_name().expect("temp name")))
+            .expect("temp file")
+            .len(),
+        durable_offset
+    );
+
+    let (job, temp_name) = record.into_job().expect("restore paused job");
+    let mut restored = Transfer::restored(url, job, temp_name);
+    let outcome = restored.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    let requests = server.requests();
+    assert_eq!(
+        requests[1].range.as_deref(),
+        Some(format!("bytes={durable_offset}-").as_str())
+    );
+    assert_eq!(final_bytes(&h, &restored), body);
+    let terminal = persist::load(&snapshot_path).expect("terminal checkpoint");
+    assert_eq!(terminal.state, PersistedState::Committed);
+    assert_eq!(terminal.durable_offset, TOTAL as u64);
+}
+
+/// Completion flushes the buffered coalesced tail synchronously and records a terminal
+/// snapshot with the full durable offset and verification.
+#[tokio::test]
+async fn completion_flushes_coalesced_tail_and_writes_terminal_snapshot() {
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = h._dir.path().join("snapshot.json");
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    let mut transfer = Transfer::new(format!("{}/x", server.base));
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    assert_eq!(final_bytes(&h, &transfer), body);
+    let record = persist::load(&snapshot_path).expect("terminal checkpoint");
+    assert_eq!(record.state, PersistedState::Committed);
+    assert_eq!(record.durable_offset, TOTAL as u64);
+    assert_eq!(record.expected_total_length, Some(TOTAL as u64));
+    assert_eq!(record.verification, transfer.verification());
+}
+
+/// Writes what a crash after the body finished leaves behind: a temp file plus a
+/// `Verifying` snapshot whose total equals its durable offset and a strong ETag. The file
+/// bytes are separate so a damaged partial file can be seeded against a full record.
+fn seed_verifying(
+    h: &Harness,
+    name: &str,
+    file_bytes: &[u8],
+    recorded_len: u64,
+    etag: &str,
+) -> PathBuf {
+    fs::create_dir_all(h.store.dir()).expect("temp dir");
+    fs::write(h.store.dir().join(name), file_bytes).expect("temp bytes");
+    let snapshot = DownloadSnapshot {
+        state: DownloadState::Verifying,
+        validators: Validators {
+            etag: Some(etag.to_owned()),
+            last_modified: None,
+        },
+        expected_total_length: Some(recorded_len),
+        durable_offset: recorded_len,
+    };
+    let path = h._dir.path().join("snapshot.json");
+    persist::save(
+        &path,
+        &persist::PersistedDownload::capture(&snapshot, Some(name)),
+    )
+    .expect("verifying snapshot");
+    path
+}
+
+fn restored_from_snapshot(path: &std::path::Path, url: String) -> Transfer {
+    let (job, temp_name) = persist::load(path)
+        .expect("load snapshot")
+        .into_job()
+        .expect("restore job");
+    Transfer::restored(url, job, temp_name)
+}
+
+/// A restored `Verifying` job keeps every byte and identity. The driver re-negotiates from
+/// the full offset, and an exact trusted 416 lets it verify the local file and commit
+/// without requesting the body again.
+#[tokio::test]
+async fn restored_verifying_job_reverifies_on_a_trusted_416_and_commits() {
+    let body = content(TOTAL);
+    let server = start(Arc::new(|_index, _recorded: &Recorded| Reply {
+        status: 416,
+        headers: vec![
+            ("ETag".into(), "\"v1\"".into()),
+            ("Content-Range".into(), format!("bytes */{TOTAL}")),
+        ],
+        body: vec![],
+        cut_after: None,
+        stall: false,
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = seed_verifying(&h, "0123456789abcdef.part", &body, TOTAL as u64, "\"v1\"");
+    let mut transfer = restored_from_snapshot(
+        &snapshot_path,
+        format!("{}/Items/abc/Download", server.base),
+    );
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "a complete file needs only the identity check"
+    );
+    assert_eq!(
+        requests[0].range.as_deref(),
+        Some(format!("bytes={TOTAL}-").as_str())
+    );
+    assert_eq!(final_bytes(&h, &transfer), body);
+    let expected_digest = sha256_hex(&body);
+    assert_eq!(
+        transfer.content_digest().map(|digest| digest.value()),
+        Some(expected_digest.as_str()),
+        "a restored verification still produces the local digest"
+    );
+    let terminal = persist::load(&snapshot_path).expect("terminal snapshot");
+    assert_eq!(terminal.state, PersistedState::Committed);
+    assert_eq!(terminal.durable_offset, TOTAL as u64);
+    assert_eq!(terminal.verification, transfer.verification());
+}
+
+/// If the resource identity changed, the restored job must not commit its old bytes. The
+/// driver discards them, says so, and downloads the resource again from zero.
+#[tokio::test]
+async fn restored_verifying_job_with_changed_etag_restarts_from_zero() {
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |index, _recorded: &Recorded| {
+        if index == 0 {
+            Reply {
+                status: 416,
+                headers: vec![
+                    ("ETag".into(), "\"v2\"".into()),
+                    ("Content-Range".into(), format!("bytes */{TOTAL}")),
+                ],
+                body: vec![],
+                cut_after: None,
+                stall: false,
+            }
+        } else {
+            full(&scripted, "\"v2\"")
+        }
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = seed_verifying(&h, "0123456789abcdef.part", &body, TOTAL as u64, "\"v1\"");
+    let mut transfer = restored_from_snapshot(&snapshot_path, format!("{}/x", server.base));
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    assert_eq!(transfer.notice(), Some(Notice::RangeRejected));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].range.as_deref(),
+        Some(format!("bytes={TOTAL}-").as_str())
+    );
+    assert_eq!(requests[1].range, None, "the restart is a full GET");
+    assert_eq!(final_bytes(&h, &transfer), body);
+}
+
+/// A short temp file cannot back the recorded offset. The driver falls back to a full GET
+/// and still commits, with the local-bytes-lost notice.
+#[tokio::test]
+async fn restored_verifying_job_with_short_temp_restarts_from_zero() {
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = seed_verifying(
+        &h,
+        "0123456789abcdef.part",
+        &body[..HALF],
+        TOTAL as u64,
+        "\"v1\"",
+    );
+    let mut transfer = restored_from_snapshot(&snapshot_path, format!("{}/x", server.base));
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    let quarantine = with_quarantine(&h, &mut cfg);
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Committed);
+    assert_eq!(transfer.notice(), Some(Notice::LocalBytesLost));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].range, None);
+    assert_eq!(final_bytes(&h, &transfer), body);
+    let kept = quarantine_files(&quarantine);
+    assert_eq!(kept.len(), 1, "the short partial file is kept");
+    assert_eq!(fs::read(&kept[0]).expect("kept bytes"), body[..HALF]);
+}
+
+/// A network outage during re-verification must not delete a complete body. The job is left
+/// paused at the full offset with its bytes and checkpoint intact, ready to resume.
+#[tokio::test]
+async fn restored_verifying_job_keeps_complete_bytes_when_network_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let body = content(TOTAL);
+    let h = harness(Duration::from_millis(5));
+    let snapshot_path = seed_verifying(&h, "0123456789abcdef.part", &body, TOTAL as u64, "\"v1\"");
+    let mut transfer = restored_from_snapshot(&snapshot_path, format!("http://{addr}/x"));
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    cfg.max_network_attempts = 2;
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Paused);
+    assert_eq!(transfer.job().snapshot().state, DownloadState::Paused);
+    assert_eq!(transfer.job().snapshot().durable_offset, TOTAL as u64);
+    assert_eq!(final_bytes(&h, &transfer), body, "complete bytes are kept");
+    let record = persist::load(&snapshot_path).expect("paused checkpoint");
+    assert_eq!(record.state, PersistedState::Paused);
+    assert_eq!(record.durable_offset, TOTAL as u64);
+}
+
+/// A complete restored `Verifying` body whose post-exhaustion checkpoint is refused once
+/// must stay recoverable. The refused checkpoint may not turn the job terminal: a later
+/// terminal write would replace the only valid record and delete the complete bytes.
+#[tokio::test]
+async fn restored_verifying_checkpoint_failure_keeps_complete_bytes_recoverable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let body = content(TOTAL);
+    let h = harness(Duration::from_millis(5));
+    let root = h
+        .store
+        .dir()
+        .parent()
+        .expect("temp folder has a parent")
+        .to_path_buf();
+    let manifest_path = root.join("manifest.json");
+    fs::write(&manifest_path, b"{\"schemaVersion\":1}").expect("seed manifest");
+    let snapshot_path = seed_verifying(&h, "0123456789abcdef.part", &body, TOTAL as u64, "\"v1\"");
+    let before = persist::load(&snapshot_path).expect("seeded record");
+    let mut transfer = restored_from_snapshot(&snapshot_path, format!("http://{addr}/x"));
+    let mut cfg = h.cfg.clone();
+    cfg.snapshot_path = Some(snapshot_path.clone());
+    cfg.manifest_path = Some(manifest_path.clone());
+    cfg.max_network_attempts = 2;
+    // Refuse exactly the first checkpoint write; the terminal write can then succeed.
+    let refuse_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = Arc::clone(&refuse_once);
+    cfg.checkpoint_fault = Some(Arc::new(move || flag.swap(false, Ordering::SeqCst)));
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Failed(FailureReason::Storage));
+    assert_eq!(
+        transfer.job().snapshot().state,
+        DownloadState::Paused,
+        "the complete body stays non-terminal"
+    );
+    assert_eq!(
+        persist::load(&snapshot_path).expect("recovery record"),
+        before,
+        "the prior durable snapshot is unchanged"
+    );
+    assert_eq!(final_bytes(&h, &transfer), body, "complete bytes are kept");
+    assert!(manifest_path.exists(), "manifest is kept");
+
+    // The surviving record is valid and resumable: a trusted 416 commits it.
+    let server = start(Arc::new(|_index, _recorded: &Recorded| Reply {
+        status: 416,
+        headers: vec![
+            ("ETag".into(), "\"v1\"".into()),
+            ("Content-Range".into(), format!("bytes */{TOTAL}")),
+        ],
+        body: vec![],
+        cut_after: None,
+        stall: false,
+    }))
+    .await;
+    let mut resumed = restored_from_snapshot(&snapshot_path, format!("{}/x", server.base));
+    let mut resume_cfg = h.cfg.clone();
+    resume_cfg.snapshot_path = Some(snapshot_path.clone());
+    assert_eq!(resumed.run(&resume_cfg, None).await, Outcome::Committed);
+}
+
+/// After a checksum mismatch is quarantined, a retry must start from zero in a fresh temp
+/// file, never append to the kept bytes, and commit when the checksum matches.
+#[tokio::test]
+async fn retry_after_a_quarantined_checksum_mismatch_downloads_from_zero_and_commits() {
+    use kattri_downloads::verify::ServerChecksum;
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let mut cfg = h.cfg.clone();
+    let quarantine = with_quarantine(&h, &mut cfg);
+    let wrong = ServerChecksum::parse("sha1", &"0".repeat(40)).expect("parse");
+    let mut first = Transfer::new(format!("{}/x", server.base)).with_server_checksum(wrong);
+
+    assert_eq!(
+        first.run(&cfg, None).await,
+        Outcome::Failed(FailureReason::ChecksumMismatch)
+    );
+    let kept = quarantine_files(&quarantine);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(fs::read(&kept[0]).expect("kept bytes"), body);
+    let old_temp = first.temp_name().expect("old temp name").to_owned();
+
+    let right = ServerChecksum::parse("sha1", &sha1_hex(&body)).expect("parse");
+    let mut second = Transfer::new(format!("{}/x", server.base)).with_server_checksum(right);
+    assert_eq!(second.run(&cfg, None).await, Outcome::Committed);
+
+    assert_ne!(
+        second.temp_name(),
+        Some(old_temp.as_str()),
+        "fresh temp file"
+    );
+    assert_eq!(final_bytes(&h, &second), body);
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|request| request.range.is_none()),
+        "every attempt is a full GET, never a range over quarantined bytes"
+    );
+    assert_eq!(
+        quarantine_files(&quarantine).len(),
+        1,
+        "the kept file is unchanged"
+    );
+}
+
+/// A corrupt file larger than the per-file bound is not retained: the normal cleanup
+/// removes it, so quarantine can never grow with a full movie.
+#[tokio::test]
+async fn a_corrupt_file_over_the_quarantine_bound_is_discarded() {
+    use kattri_downloads::verify::ServerChecksum;
+    let body = content(TOTAL);
+    let scripted = body.clone();
+    let server = start(Arc::new(move |_index, _recorded: &Recorded| {
+        full(&scripted, "\"v1\"")
+    }))
+    .await;
+    let h = harness(Duration::from_millis(5));
+    let mut cfg = h.cfg.clone();
+    let root = h
+        .store
+        .dir()
+        .parent()
+        .expect("temp folder has a parent")
+        .to_path_buf();
+    let quarantine = QuarantineStore::with_limits(
+        root.join("quarantine"),
+        QuarantineLimits {
+            max_files: 4,
+            max_bytes: 1024,
+            max_file_bytes: 4,
+        },
+    );
+    cfg.quarantine = Some(quarantine.clone());
+    let wrong = ServerChecksum::parse("sha1", &"0".repeat(40)).expect("parse");
+    let mut transfer = Transfer::new(format!("{}/x", server.base)).with_server_checksum(wrong);
+
+    let outcome = transfer.run(&cfg, None).await;
+
+    assert_eq!(outcome, Outcome::Failed(FailureReason::ChecksumMismatch));
+    assert!(
+        tmp_files(&h).is_empty(),
+        "an over-bound file is still removed"
+    );
+    assert!(quarantine_files(&quarantine).is_empty(), "nothing is kept");
 }

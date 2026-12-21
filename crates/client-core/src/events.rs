@@ -245,6 +245,7 @@ impl EventBus {
 
     /// Remove a subscriber. Returns `false` if the id was not subscribed.
     pub fn unsubscribe(&mut self, id: SubscriberId) -> bool {
+        self.prune();
         let before = self.subscribers.len();
         self.subscribers.retain(|slot| slot.id != id);
         self.subscribers.len() != before
@@ -254,6 +255,7 @@ impl EventBus {
     /// counted in [`Subscription::quarantine_dropped`] and not queued. Returns `false` if
     /// the id is not subscribed.
     pub fn set_quarantined(&mut self, id: SubscriberId, quarantined: bool) -> bool {
+        self.prune();
         match self.subscribers.iter().find(|slot| slot.id == id) {
             Some(slot) => {
                 lock(&slot.queue).quarantined = quarantined;
@@ -290,7 +292,6 @@ impl EventBus {
     /// Deliver `event`, using `now` (time since any fixed origin the caller chooses) for the
     /// progress throttle. Times must not go backwards between calls.
     pub fn publish_at(&mut self, now: Duration, event: PlaybackBusEvent) -> PublishReport {
-        self.prune();
         let event = redact_event(event);
         // The state follows every publish, including progress the throttle refuses below.
         self.track(&event);
@@ -306,6 +307,8 @@ impl EventBus {
             }
             self.last_progress_at = Some(now);
         }
+        // Throttled ticks never inspect queues. Subscriber operations prune independently.
+        self.prune();
 
         let mut report = PublishReport::default();
         for slot in &self.subscribers {
@@ -668,6 +671,26 @@ mod tests {
         assert!(!stop.throttled);
         assert_eq!(sub.len(), 2);
         assert_eq!(bus.throttled_total(), 0);
+    }
+
+    #[test]
+    fn throttled_ticks_do_not_keep_dropped_subscribers_addressable() {
+        for quarantine in [true, false] {
+            let mut bus = EventBus::new(8, 1).unwrap();
+            let sub = bus.subscribe().unwrap();
+            let id = sub.id();
+            bus.publish_at(at(0), PlaybackBusEvent::Position { position_ms: 0 });
+            drop(sub);
+            let tick = bus.publish_at(at(1), PlaybackBusEvent::Position { position_ms: 1000 });
+            assert!(tick.throttled);
+            assert_eq!(bus.subscriber_count(), 0);
+            if quarantine {
+                assert!(!bus.set_quarantined(id, true));
+            } else {
+                assert!(!bus.unsubscribe(id));
+            }
+            assert!(bus.subscribe().is_ok());
+        }
     }
 
     #[test]

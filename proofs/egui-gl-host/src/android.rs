@@ -32,6 +32,11 @@ pub extern "system" fn Java_org_jetfin_tv_JetfinActivity_requestNativeShutdown(
 
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
+    // Do not call `MpvSession::ensure_loopback_proxy_bypass` here: NativeActivity runs
+    // inside a JVM that already has runtime threads, so mutating the process environment
+    // would violate the single-threaded startup precondition (PB-13). Android app
+    // processes do not carry libcurl's process-wide proxy environment; the relay stays on
+    // loopback and is reached directly.
     if let Err(error) = run(app) {
         super::report_error(format!("Jetfin TV could not start: {error}"));
     }

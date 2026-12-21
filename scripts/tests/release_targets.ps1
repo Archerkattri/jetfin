@@ -269,6 +269,10 @@ try {
     }
 
     $sbomWorkflow = Get-Content '.github/workflows/sbom.yml' -Raw
+    if ($sbomWorkflow -match '--linux-run-id' -and
+        $sbomWorkflow -notmatch '(?m)^\s+workflows:\s*\["Release Linux"\][ \t]*\r?$') {
+        throw 'The SBOM collector may use the triggering run as the Linux run only when Release Linux is the sole trigger.'
+    }
     if ($sbomWorkflow -notmatch 'cargo auditable build --release --locked -p egui-gl-host-proof --bin jellyfin-kattri' -or
         $sbomWorkflow -notmatch 'cargo audit --json bin target/release/jellyfin-kattri' -or
         $sbomWorkflow -notmatch 'audit-release-executables\.py' -or

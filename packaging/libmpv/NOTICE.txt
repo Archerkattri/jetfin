@@ -11,8 +11,9 @@ The recorded build configuration disables GPL components and enables FFmpeg's
 version-3 components. The corresponding LGPL-3.0 license, upstream copyright
 notices, build configuration and source availability must accompany binary
 distribution as applicable to that build. This short notice does not replace
-those upstream materials. Packaging and license-compliance acceptance remain
-incomplete; a pinned archive alone is not a validated release.
+those upstream materials. The owner accepted GPL-3.0-only and LGPL/FFmpeg
+distribution terms on 2026-11-15; that is an owner policy decision, not an
+external legal audit, and packaged builds must still carry the upstream notices.
 
 macOS universal and Linux x64 pin their libmpv v0.41.0 archives in
 packaging/libmpv/manifest.toml. The Linux archive also enables FFmpeg NVDEC

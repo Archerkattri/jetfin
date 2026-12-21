@@ -48,7 +48,60 @@ pub(crate) fn plan_launch(
     LaunchPlan { profile, notice }
 }
 
+/// A restart into another settings profile, requested by the Profiles &
+/// Servers page. The native host closes this process cleanly and starts a new
+/// one with [`RestartRequest::args`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRequest {
+    args: Vec<String>,
+}
+
+impl RestartRequest {
+    /// A request for `profile`, or `None` when the name is blank. The name is
+    /// one argument value, never shell text.
+    pub fn for_profile(profile: &str) -> Option<Self> {
+        let profile = profile.trim();
+        if profile.is_empty() {
+            return None;
+        }
+        Some(Self {
+            args: restart_args(profile),
+        })
+    }
+
+    /// Arguments for the replacement process: `--profile` and the name only.
+    /// Launch paths, media and deep links from this run are not replayed.
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// The profile the replacement process opens.
+    pub fn profile(&self) -> Option<&str> {
+        self.args.get(1).map(String::as_str)
+    }
+}
+
 /// Arguments for the restarted process. The profile name is the only value passed on.
 pub(crate) fn restart_args(profile: &str) -> Vec<String> {
     vec!["--profile".to_owned(), profile.to_owned()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restart_carries_only_the_profile_as_one_argument() {
+        let request = RestartRequest::for_profile(" kids ").expect("a name makes a request");
+        assert_eq!(
+            request
+                .args()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["--profile", "kids"]
+        );
+        assert_eq!(request.profile(), Some("kids"));
+        assert!(RestartRequest::for_profile("   ").is_none());
+    }
 }

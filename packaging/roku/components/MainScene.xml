@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component name="MainScene" extends="Scene">
+    <interface>
+        <field id="ready" type="boolean" onChange="onReady" />
+        <field id="launch" type="assocarray" alwaysNotify="true" onChange="onLaunch" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/MainScene.brs" />
+    <script type="text/brightscript" uri="pkg:/components/Account.brs" />
+    <script type="text/brightscript" uri="pkg:/components/Playback.brs" />
+    <children>
+        <Rectangle width="1920" height="1080" color="0x0A0A0CFF" />
+        <Rectangle translation="[88,65]" width="7" height="46" color="0xFF5A42FF" />
+        <Label translation="[111,55]" width="205" height="66" font="font:LargeBoldSystemFont" text="Jetfin" />
+        <Group id="hero" visible="false" translation="[88,153]">
+            <Rectangle width="1744" height="184" color="0x151519FF" />
+            <Rectangle width="7" height="184" color="0xC41218FF" />
+            <Poster id="heroArt" translation="[1485,0]" width="259" height="184" loadWidth="259" loadHeight="184"
+                loadDisplayMode="scaleToZoom" />
+            <Label translation="[30,15]" width="1400" height="36" text="Featured" color="0xFF5A42FF" font="font:SmallBoldSystemFont" />
+            <Label id="heroTitle" translation="[30,50]" width="1370" height="63" font="font:LargeBoldSystemFont" />
+            <Label id="heroCopy" translation="[32,115]" width="1350" height="48" font="font:MediumSystemFont" />
+        </Group>
+        <Label id="heading" translation="[88,156]" width="1744" height="72" font="font:LargeBoldSystemFont" />
+        <Group id="detail" visible="false" translation="[88,263]">
+            <Poster id="detailArt" width="340" height="510" loadWidth="340" loadHeight="510" loadDisplayMode="scaleToZoom"
+                loadingBitmapUri="pkg:/images/placeholder.png" failedBitmapUri="pkg:/images/placeholder.png" />
+            <Label id="detailMeta" translation="[395,4]" width="1295" height="56" color="0xFF8C79FF" font="font:MediumBoldSystemFont" />
+            <Label id="detailCopy" translation="[395,85]" width="1260" height="310" wrap="true" vertAlign="top" font="font:MediumSystemFont" />
+        </Group>
+        <RowList id="rows" translation="[88,365]" itemSize="[1744,299]" itemSpacing="[0,10]"
+            rowItemSize="[[180,269]]" rowItemSpacing="[[23,0]]" numRows="2" showRowLabel="[true]"
+            vertFocusAnimationStyle="floatingFocus" drawFocusFeedback="false" itemComponentName="MediaCard" />
+        <Group id="actions" />
+        <Label id="status" translation="[88,991]" width="1744" height="48" font="font:SmallSystemFont" color="0xD2CED5FF" />
+        <Timer id="quickTimer" duration="3" repeat="true" />
+        <Timer id="progressTimer" duration="10" repeat="true" />
+        <Video id="video" width="1920" height="1080" visible="false" />
+    </children>
+</component>

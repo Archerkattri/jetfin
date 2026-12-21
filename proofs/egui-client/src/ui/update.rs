@@ -69,6 +69,17 @@ pub(crate) fn status_line(status: &UpdateStatus) -> Option<String> {
             ids::UPDATE_STATUS_ROLLING_BACK,
             &[("version", version.as_str())],
         ),
+        UpdateStatus::RollbackOffered {
+            version,
+            restore_to,
+            ..
+        } => ui_text_args(
+            ids::UPDATE_STATUS_ROLLBACK_OFFERED,
+            &[
+                ("version", version.as_str()),
+                ("restore_to", restore_to.as_str()),
+            ],
+        ),
         UpdateStatus::RolledBack { version } => ui_text_args(
             ids::UPDATE_STATUS_ROLLED_BACK,
             &[("version", version.as_str())],
@@ -87,7 +98,6 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
         app.check_releases();
     }
     ui.label(ui_text(ids::RELEASE_CHECK_HELP));
-    let mut install_clicked = false;
     match &app.update.release_check {
         ReleaseCheckStatus::Idle => {}
         ReleaseCheckStatus::Checking => {
@@ -112,18 +122,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
                 ids::RELEASE_CHECK_NEWER,
                 &[("version", version)],
             ));
-            let installing = matches!(
-                app.update.release_install,
-                ReleaseInstallStatus::Installing { .. }
-            );
             ui.horizontal(|ui| {
-                if download_url.is_some()
-                    && ui
-                        .add_enabled(!installing, egui::Button::new("Install now"))
-                        .clicked()
-                {
-                    install_clicked = true;
-                }
                 if let Some(url) = download_url {
                     ui.hyperlink_to(ui_text(ids::RELEASE_CHECK_DOWNLOAD_LINK), url);
                 }
@@ -139,6 +138,9 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
                 }
                 ReleaseInstallStatus::Launched { version } => {
                     ui.label(format!("Installer launched for Jetfin {version}."));
+                }
+                ReleaseInstallStatus::Opened { version } => {
+                    ui.label(format!("Opened the downloaded file for Jetfin {version}."));
                 }
                 ReleaseInstallStatus::Failed { reason, .. } => {
                     ui.label(reason);
@@ -166,15 +168,14 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
             ));
         }
     }
-    if install_clicked {
-        app.install_release();
-    }
     let Some(line) = status_line(&app.update.status) else {
         return;
     };
     ui.label(line);
-    if let UpdateStatus::Staged { .. } = app.update.status
-        && ui.button(ui_text(ids::UPDATE_BUTTON_ROLL_BACK)).clicked()
+    if matches!(
+        app.update.status,
+        UpdateStatus::Staged { .. } | UpdateStatus::RollbackOffered { .. }
+    ) && ui.button(ui_text(ids::UPDATE_BUTTON_ROLL_BACK)).clicked()
     {
         app.rollback_update();
     }
@@ -308,7 +309,7 @@ fn read_envelope(path: &Path) -> Result<String, String> {
 
 /// The per-user update folder, next to the app's other local data.
 fn default_store_dir() -> Option<PathBuf> {
-    kattri_platform::app_dirs::AppDirs::get().map(|dirs| dirs.data_local_dir().join("update-store"))
+    crate::worker::update::default_update_store_dir()
 }
 
 #[cfg(test)]
@@ -366,7 +367,7 @@ mod tests {
         use super::{InstallForm, install_from_form};
         use crate::app::KattriApp;
 
-        let mut app = KattriApp::new(egui::Context::default());
+        let mut app = KattriApp::new_for_test(egui::Context::default());
         let form = InstallForm {
             envelope_path: "no-such-envelope-for-test.json".to_owned(),
             staged_path: "no-such-build-for-test.exe".to_owned(),
@@ -385,7 +386,7 @@ mod tests {
         use super::{InstallForm, install_from_form};
         use crate::app::KattriApp;
 
-        let mut app = KattriApp::new(egui::Context::default());
+        let mut app = KattriApp::new_for_test(egui::Context::default());
         let form = InstallForm {
             envelope_path: "anything.json".to_owned(),
             staged_path: "   ".to_owned(),

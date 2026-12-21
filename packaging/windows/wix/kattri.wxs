@@ -39,7 +39,12 @@
     Language="1033"
     Scope="perUserOrMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Jetfin is already installed." />
+    <!-- Same-version rebuilds get a new product code, so without
+         AllowSameVersionUpgrades the old product is not detected and both copies
+         stay installed. Older versions still block the install. -->
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of Jetfin is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- Application icon. One File entry in the package carries it, and both the Add/Remove

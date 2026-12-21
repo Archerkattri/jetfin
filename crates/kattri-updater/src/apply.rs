@@ -306,6 +306,10 @@ pub enum LaunchOutcome {
     /// The pending update never reached the commit. The installed build is unchanged and the
     /// pending record was cleared.
     AbandonedUpdate { target: String },
+    /// A rollback restored the previous build but its journal update did not complete. The
+    /// previous build is running, the pending record is cleared and the failed target is
+    /// recorded so it is not offered again.
+    RollbackRecovered { target: String, restore_to: String },
     /// The target is committed to the store but the previous build is still running.
     Staged { target: String },
     /// The target is running without a healthy marker so far. Count recorded.
@@ -343,7 +347,20 @@ pub fn on_launch<S: InstallStore>(
         if installed != (pending.previous.clone(), pending.previous_sha256.clone()) {
             return Err(ApplyError::InstalledMismatch);
         }
+        // A rollback swaps previous into installed before committing the journal. If that
+        // journal write failed, the kept previous slot still matches the installed build;
+        // record the failed target instead of forgetting it as an abandoned update.
+        let rollback_was_swapped = store.previous_identity().ok().flatten() == Some(installed);
         journal.pending = None;
+        if rollback_was_swapped && !journal.failed_targets.contains(&pending.target) {
+            journal.failed_targets.push(pending.target.clone());
+            store.set_journal(journal)?;
+            let _ = store.drop_previous();
+            return Ok(LaunchOutcome::RollbackRecovered {
+                target: pending.target,
+                restore_to: pending.previous,
+            });
+        }
         store.set_journal(journal)?;
         return Ok(LaunchOutcome::AbandonedUpdate {
             target: pending.target,

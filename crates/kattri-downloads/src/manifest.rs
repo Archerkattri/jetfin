@@ -18,7 +18,7 @@ use kattri_client_core::downloads::{DownloadSnapshot, DownloadState};
 use kattri_settings::guard::is_secret_like_value;
 use serde::{Deserialize, Serialize};
 
-use crate::verify::Verification;
+use crate::verify::{ContentDigest, Verification};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Manifests are a few hundred bytes; a larger file is refused rather than allocated.
@@ -65,6 +65,10 @@ pub struct Manifest {
     /// `None` until the file is committed or failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<ManifestVerification>,
+    /// Optional local SHA-256 of the complete file. Absent in older manifests and when no
+    /// digest was recorded. This is not a server checksum and never an `ETag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<ContentDigest>,
     /// Unix seconds when the download was added.
     pub added_at: u64,
     /// External text subtitle files. Names and languages only, no URLs.
@@ -93,6 +97,16 @@ impl Manifest {
                 | "needsAuth"
         ) {
             return Err("invalid manifest state");
+        }
+        if let Some(digest) = &self.content_digest {
+            digest
+                .validate()
+                .map_err(|_| "invalid manifest content digest")?;
+            // The digest covers the complete file, so it must agree with both the recorded
+            // offset and the total. A partial-file digest is refused.
+            if Some(digest.size()) != self.total_length || digest.size() != self.durable_offset {
+                return Err("content digest does not cover the recorded file");
+            }
         }
         if self
             .title
@@ -196,6 +210,7 @@ pub struct ManifestInput<'a> {
     pub temp_name: Option<&'a str>,
     pub final_name: Option<&'a str>,
     pub verification: Option<Verification>,
+    pub content_digest: Option<&'a ContentDigest>,
     pub failed: bool,
     pub added_at: u64,
 }
@@ -218,6 +233,7 @@ impl Manifest {
             temp_name: input.temp_name.map(str::to_owned),
             final_name: input.final_name.map(str::to_owned),
             verification,
+            content_digest: input.content_digest.cloned(),
             added_at: input.added_at,
             subtitles: Vec::new(),
         }
@@ -329,6 +345,7 @@ mod tests {
             temp_name: Some("0123456789abcdef.part"),
             final_name: None,
             verification: None,
+            content_digest: None,
             failed: true,
             added_at: 1_700_000_000,
         });
@@ -336,5 +353,75 @@ mod tests {
         assert_eq!(manifest.verification, Some(ManifestVerification::Failed));
         assert_eq!(manifest.title.as_deref(), Some("A Film"));
         assert_eq!(manifest.durable_offset, 4);
+    }
+
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn digest(size: u64) -> ContentDigest {
+        ContentDigest::parse("sha256", SHA256_ABC, size).expect("digest")
+    }
+
+    /// A committed manifest whose recorded file is three bytes.
+    fn complete_manifest(content_digest: Option<&ContentDigest>) -> Manifest {
+        let snapshot = DownloadSnapshot {
+            state: DownloadState::Committed,
+            validators: Default::default(),
+            expected_total_length: Some(3),
+            durable_offset: 3,
+        };
+        Manifest::build(&ManifestInput {
+            server_id: "srv-1",
+            item_id: "item-9",
+            raw_title: Some("A Film"),
+            snapshot: &snapshot,
+            temp_name: Some("0123456789abcdef.part"),
+            final_name: Some("item-9.mkv"),
+            verification: Some(Verification::Unverified),
+            content_digest,
+            failed: false,
+            added_at: 1_700_000_000,
+        })
+    }
+
+    #[test]
+    fn manifest_digest_is_optional_and_does_not_change_verification() {
+        let manifest = complete_manifest(Some(&digest(3)));
+        assert_eq!(manifest.validate(), Ok(()));
+        assert_eq!(
+            manifest.verification,
+            Some(ManifestVerification::Unverified),
+            "a local digest never upgrades the server status"
+        );
+        assert_eq!(manifest.content_digest.as_ref(), Some(&digest(3)));
+        let text = serde_json::to_string(&manifest).expect("json");
+        assert!(text.contains("\"contentDigest\""));
+        let round_trip: Manifest = serde_json::from_str(&text).expect("read");
+        assert_eq!(round_trip, manifest);
+    }
+
+    #[test]
+    fn older_manifest_without_a_digest_still_parses() {
+        let mut value = serde_json::to_value(complete_manifest(Some(&digest(3)))).expect("json");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("contentDigest");
+        let text = serde_json::to_vec(&value).expect("bytes");
+        let read_back: Manifest = serde_json::from_slice(&text).expect("old manifest");
+        assert_eq!(read_back.content_digest, None);
+        assert_eq!(read_back.validate(), Ok(()));
+    }
+
+    #[test]
+    fn digest_that_does_not_cover_the_recorded_file_is_refused() {
+        assert!(complete_manifest(Some(&digest(4))).validate().is_err());
+    }
+
+    #[test]
+    fn digest_is_never_read_as_an_etag() {
+        assert!(ContentDigest::parse("etag", "\"v1\"", 3).is_none());
+        let text = serde_json::to_string(&complete_manifest(None)).expect("json");
+        assert!(!text.contains("\"etag\""));
+        assert!(!text.contains("\"contentDigest\""));
     }
 }

@@ -32,7 +32,7 @@ const MAX_ITEM_ID_LEN: usize = 64;
 
 /// Whether one item id from a remote payload is usable: bounded, non-empty, and made of the
 /// characters a server id can contain. A payload cannot smuggle a path or a wildcard.
-fn usable_item_id(id: &str) -> bool {
+pub(crate) fn usable_item_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ITEM_ID_LEN
         && id

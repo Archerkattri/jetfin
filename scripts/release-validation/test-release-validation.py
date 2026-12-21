@@ -341,36 +341,27 @@ class ReleaseValidationTests(unittest.TestCase):
             encoding="ascii",
         )
 
-    def _run_fixture_binding(self, root: Path, asset_root: Path, output_dir: Path) -> int:
-        return self._bind_quietly(
-            asset_root=asset_root,
-            source_commit="a" * 40,
-            release_tag="v1.2.3",
-            cargo_lock=root / "Cargo.lock",
-            rust_sbom=root / "rust-dependencies.cdx.json",
-            binary_audit=root / "source-build-audit.json",
-            audited_binary=root / "source-build.exe",
-            libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-            collection=asset_root / "collection.json",
-            output_dir=output_dir,
-        )
+    def _run_fixture_binding(self, root: Path, asset_root: Path, output_dir: Path, **overrides) -> int:
+        kwargs: dict[str, Any] = {
+            "asset_root": asset_root,
+            "source_commit": "a" * 40,
+            "release_tag": "v1.2.3",
+            "cargo_lock": root / "Cargo.lock",
+            "rust_sbom": root / "rust-dependencies.cdx.json",
+            "binary_audit": root / "source-build-audit.json",
+            "audited_binary": root / "source-build.exe",
+            "libmpv_manifest": REPO_ROOT / "packaging/libmpv/manifest.toml",
+            "collection": asset_root / "collection.json",
+            "output_dir": output_dir,
+        }
+        kwargs.update(overrides)
+        return self._bind_quietly(**kwargs)
 
     def test_binder_links_real_package_hashes_and_preserves_claims(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             asset_root, output_dir, _ = self._write_binding_fixture(root)
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 0)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "verified_with_disclosed_gaps")
@@ -571,18 +562,7 @@ class ReleaseValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             asset_root, output_dir, _ = self._write_binding_fixture(root, bad_package_hash=True)
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 1)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "incomplete")
@@ -593,18 +573,7 @@ class ReleaseValidationTests(unittest.TestCase):
             root = Path(temporary)
             asset_root, output_dir, _ = self._write_binding_fixture(root)
             (asset_root / "release-windows-x64-artifact" / "LICENSE.LGPL").unlink()
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 1)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertTrue(any("license evidence file" in item for item in report["issues"]))
@@ -616,18 +585,7 @@ class ReleaseValidationTests(unittest.TestCase):
             sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
             sidecar["native_components"][0]["license_claim"] = "MIT"
             sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 1)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertTrue(any("license claim differs" in item for item in report["issues"]))
@@ -643,18 +601,7 @@ class ReleaseValidationTests(unittest.TestCase):
             )
             sidecar["native_components"][0]["license_claim"] = "LGPL " + synthetic_credential
             sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 1)
             evidence_text = "\n".join(
                 path.read_text(encoding="utf-8")
@@ -668,18 +615,7 @@ class ReleaseValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             asset_root, output_dir, _ = self._write_binding_fixture(root, with_package_audit=True)
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 0)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             package = report["release_assets"][0]
@@ -719,18 +655,8 @@ class ReleaseValidationTests(unittest.TestCase):
             self.assertEqual(index["completeness"], "partial_panic_recovery")
             self.assertEqual(len(index["records"]), 1)
 
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                binary_audit_index=output_dir / "binary-audit-index.json",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
+            status = self._run_fixture_binding(
+                root, asset_root, output_dir, binary_audit_index=output_dir / "binary-audit-index.json"
             )
             self.assertEqual(status, 0)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
@@ -818,18 +744,8 @@ class ReleaseValidationTests(unittest.TestCase):
             index["records"][0]["binary_sha256"] = "0" * 64
             index_path.write_text(json.dumps(index), encoding="utf-8")
 
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                binary_audit_index=index_path,
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
+            status = self._run_fixture_binding(
+                root, asset_root, output_dir, binary_audit_index=index_path
             )
             self.assertEqual(status, 1)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
@@ -870,18 +786,7 @@ class ReleaseValidationTests(unittest.TestCase):
                     }
                 )
             sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 0)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertEqual(report["status"], "verified_with_disclosed_gaps")
@@ -904,18 +809,7 @@ class ReleaseValidationTests(unittest.TestCase):
             )
             sidecar["package_members"] = []
             sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=root / "Cargo.lock",
-                rust_sbom=root / "rust-dependencies.cdx.json",
-                binary_audit=root / "source-build-audit.json",
-                audited_binary=root / "source-build.exe",
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=asset_root / "collection.json",
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 0)
             missing_inventory = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertEqual(missing_inventory["release_assets"][0]["member_content_verification"]["declared_member_count"], 0)
@@ -1018,18 +912,7 @@ class ReleaseValidationTests(unittest.TestCase):
             collection = asset_root / "collection.json"
             collection.write_text(json.dumps({"release_tag": "v1.2.3", "source_commit": "a" * 40}), encoding="utf-8")
 
-            status = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="a" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=cargo_lock,
-                rust_sbom=rust_sbom,
-                binary_audit=audit_record,
-                audited_binary=audited_binary,
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                collection=collection,
-                output_dir=output_dir,
-            )
+            status = self._run_fixture_binding(root, asset_root, output_dir)
             self.assertEqual(status, 0)
             report = json.loads((output_dir / "release-asset-binding.json").read_text(encoding="utf-8"))
             self.assertEqual(report["release_assets"][0]["sha256"], sha256(package.read_bytes()))
@@ -1199,18 +1082,9 @@ class ReleaseValidationTests(unittest.TestCase):
             audited_binary.write_bytes(b"separate source build\n")
             collection = asset_root / "collection.json"
             collection.write_text(json.dumps({"release_tag": "v1.2.3", "source_commit": "b" * 40}), encoding="utf-8")
-            result = self._bind_quietly(
-                asset_root=asset_root,
-                source_commit="b" * 40,
-                release_tag="v1.2.3",
-                cargo_lock=cargo_lock,
-                rust_sbom=rust_sbom,
-                binary_audit=audit_record,
-                audited_binary=audited_binary,
-                libmpv_manifest=REPO_ROOT / "packaging/libmpv/manifest.toml",
-                flatpak_manifest=flatpak_manifest,
-                collection=collection,
-                output_dir=output_dir,
+            result = self._run_fixture_binding(
+                root, asset_root, output_dir,
+                source_commit="b" * 40, audited_binary=audited_binary, flatpak_manifest=flatpak_manifest,
             )
             return result, output_dir
 

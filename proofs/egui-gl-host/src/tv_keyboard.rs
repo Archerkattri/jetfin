@@ -22,6 +22,23 @@ const SHIFTED_KEYS: [[&str; 10]; 5] = [
 
 const EXTRA_KEYS: [&str; 10] = ["\\", "|", "€", "£", "¥", "©", "é", "ñ", "ä", "ß"];
 
+/// Keep the newest typed characters visible in the TV keyboard's preview row.
+#[cfg(any(target_os = "android", test))]
+fn preview_tail(value: &str) -> String {
+    const MAX_CHARS: usize = 32;
+    const ELLIPSIS: &str = "...";
+    let count = value.chars().count();
+    if count <= MAX_CHARS {
+        value.to_owned()
+    } else {
+        let keep = MAX_CHARS - ELLIPSIS.len();
+        format!(
+            "{ELLIPSIS}{}",
+            value.chars().skip(count - keep).collect::<String>()
+        )
+    }
+}
+
 /// NativeActivity does not provide an InputConnection for IME text commits.
 /// Keep the egui editor focused and feed it text from the TV remote.
 #[derive(Default)]
@@ -33,6 +50,33 @@ pub struct TvKeyboard {
 }
 
 impl TvKeyboard {
+    #[cfg(any(target_os = "android", test))]
+    fn key_height(screen_height: f32) -> f32 {
+        if screen_height < 520.0 { 21.0 } else { 26.0 }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn reserved_height(screen_height: f32) -> f32 {
+        Self::key_height(screen_height) * (KEYS.len() + 1) as f32 + 64.0
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub fn reserve_space(&self, root: &mut egui::Ui) {
+        root.ctx().data_mut(|data| {
+            data.remove::<(String, String, Option<usize>)>(egui::Id::unique(
+                "tv_active_text_preview",
+            ));
+        });
+        if self.open {
+            let height = Self::reserved_height(root.ctx().content_rect().height());
+            egui::Panel::bottom("android-tv-keyboard-space")
+                .exact_size(height)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(root, |_| {});
+        }
+    }
+
     fn row(&self, index: usize) -> &[&'static str; 10] {
         if index == KEYS.len() {
             &EXTRA_KEYS
@@ -43,7 +87,7 @@ impl TvKeyboard {
         }
     }
 
-    pub fn input(&mut self, input: &mut egui::RawInput, editing: bool) {
+    pub fn input(&mut self, input: &mut egui::RawInput, editing: bool, focused: bool) {
         self.open &= editing;
         let mut output = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
@@ -60,7 +104,9 @@ impl TvKeyboard {
             if !self.open {
                 if editing && key == egui::Key::Enter && !repeat {
                     self.open = true;
-                } else if editing && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown) {
+                } else if (editing || !focused)
+                    && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
+                {
                     let mut tab = key_event(egui::Key::Tab);
                     if let egui::Event::Key { modifiers, .. } = &mut tab {
                         modifiers.shift = key == egui::Key::ArrowUp;
@@ -81,7 +127,11 @@ impl TvKeyboard {
                     "Shift" => self.shifted = !self.shifted,
                     "Space" => output.push(egui::Event::Text(" ".to_owned())),
                     "Delete" => output.push(key_event(egui::Key::Backspace)),
-                    "Done" => self.open = false,
+                    "Done" => {
+                        self.open = false;
+                        // Submit the editor once; the next Enter would only reopen this keyboard.
+                        output.push(key_event(egui::Key::Enter));
+                    }
                     text => output.push(egui::Event::Text(text.to_owned())),
                 },
                 egui::Key::Enter => {}
@@ -91,7 +141,7 @@ impl TvKeyboard {
         input.events = output;
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", test))]
     pub fn show(&self, ctx: &egui::Context) {
         if !self.open {
             return;
@@ -100,7 +150,7 @@ impl TvKeyboard {
         let rect = ctx.content_rect();
         let compact = rect.height() < 520.0;
         let width = (rect.width() / 10.0 - 8.0).clamp(24.0, 56.0);
-        let key_height = if compact { 21.0 } else { 26.0 };
+        let key_height = Self::key_height(rect.height());
         let font_size = if compact { 11.5 } else { 13.0 };
         let preview = ctx.data(|d| {
             d.get_temp::<(String, String, Option<usize>)>(egui::Id::unique(
@@ -117,6 +167,7 @@ impl TvKeyboard {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        ui.set_max_width(width * KEYS[0].len() as f32 + 36.0);
                         ui.horizontal(|ui| {
                             let (label, shown) = match &preview {
                                 Some((label, _, Some(count))) => (
@@ -132,7 +183,7 @@ impl TvKeyboard {
                                     if value.is_empty() {
                                         "(empty)".to_owned()
                                     } else {
-                                        value.clone()
+                                        preview_tail(value)
                                     },
                                 ),
                                 // Fields without explicit preview opt-in may be passwords or PINs.
@@ -144,11 +195,14 @@ impl TvKeyboard {
                                     .strong()
                                     .color(colors.muted),
                             );
-                            ui.label(
-                                egui::RichText::new(shown)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(colors.text),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(shown)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(colors.text),
+                                )
+                                .truncate(),
                             );
                         });
                         let selected_fg = contrast_text(colors.accent);
@@ -184,10 +238,9 @@ impl TvKeyboard {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 fn contrast_text(bg: egui::Color32) -> egui::Color32 {
-    let luma =
-        (u16::from(bg.r()) * 299 + u16::from(bg.g()) * 587 + u16::from(bg.b()) * 114) / 1000;
+    let luma = (u32::from(bg.r()) * 299 + u32::from(bg.g()) * 587 + u32::from(bg.b()) * 114) / 1000;
     if luma > 140 {
         egui::Color32::BLACK
     } else {
@@ -211,6 +264,73 @@ mod tests {
     use egui::{Event, Key, RawInput};
 
     #[test]
+    fn open_keyboard_renders_with_reserved_space() {
+        let ctx = egui::Context::default();
+        let keyboard = TvKeyboard {
+            open: true,
+            row: 2,
+            column: 3,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |root| {
+                keyboard.reserve_space(root);
+                egui::CentralPanel::default().show(root, |ui| {
+                    ui.label("Body");
+                });
+                keyboard.show(root.ctx());
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn contrast_text_handles_bright_surfaces_without_overflow() {
+        assert_eq!(contrast_text(egui::Color32::WHITE), egui::Color32::BLACK);
+        assert_eq!(
+            contrast_text(egui::Color32::from_rgb(0xF5, 0xF7, 0xFA)),
+            egui::Color32::BLACK
+        );
+        assert_eq!(
+            contrast_text(egui::Color32::from_rgb(0x9A, 0x12, 0x18)),
+            egui::Color32::WHITE
+        );
+    }
+
+    #[test]
+    fn compact_tv_reserves_space_for_keyboard_and_editor() {
+        let ctx = egui::Context::default();
+        let keyboard = TvKeyboard {
+            open: true,
+            ..Default::default()
+        };
+        for screen_height in [360.0, 432.0, 720.0] {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, screen_height),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |root| {
+                let initial = root.available_height();
+                keyboard.reserve_space(root);
+                let remaining = root.available_height();
+                assert!(initial - remaining >= TvKeyboard::reserved_height(screen_height));
+                assert!(remaining >= 120.0);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn select_opens_only_for_a_focused_editor() {
         let ctx = egui::Context::default();
         let mut keyboard = TvKeyboard::default();
@@ -231,7 +351,11 @@ mod tests {
                 events: vec![key_event(Key::Enter)],
                 ..Default::default()
             };
-            keyboard.input(&mut input, ctx.text_edit_focused());
+            keyboard.input(
+                &mut input,
+                ctx.text_edit_focused(),
+                ctx.egui_wants_keyboard_input(),
+            );
             assert_eq!(keyboard.open, editor);
             assert_eq!(input.events.is_empty(), editor);
         }
@@ -247,9 +371,125 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        keyboard.input(&mut input, true);
+        keyboard.input(&mut input, true, true);
         assert_eq!(input.events, [Event::Text("q".to_owned())]);
         assert!(!keyboard.open);
+    }
+
+    #[test]
+    fn remote_select_keeps_a_scrolled_password_editor_focused() {
+        let ctx = egui::Context::default();
+        let mut keyboard = TvKeyboard::default();
+        let mut password = String::new();
+
+        for (frame, key) in [None, Some(Key::Enter), Some(Key::Enter)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 432.0),
+                )),
+                events: key.into_iter().map(key_event).collect(),
+                ..Default::default()
+            };
+            keyboard.input(
+                &mut input,
+                ctx.text_edit_focused(),
+                ctx.egui_wants_keyboard_input(),
+            );
+            let mut output = ctx.run_ui(input, |root| {
+                keyboard.reserve_space(root);
+                egui::CentralPanel::default().show(root, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(230.0);
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut password)
+                                .id(egui::Id::unique("test-tv-password"))
+                                .password(true),
+                        );
+                        if frame == 0 {
+                            field.request_focus();
+                        }
+                        if field.has_focus() {
+                            field.scroll_to_me(None);
+                        }
+                    });
+                });
+                keyboard.show(root.ctx());
+            });
+            output.textures_delta.clear();
+            assert!(
+                ctx.text_edit_focused(),
+                "lost editor focus on frame {frame}"
+            );
+        }
+        assert_eq!(password, "1");
+    }
+
+    #[test]
+    fn long_preview_keeps_the_newest_characters() {
+        let long = "x".repeat(40) + "é";
+        let shown = preview_tail(&long);
+        assert!(shown.starts_with("..."), "{shown}");
+        assert!(shown.ends_with("é"), "{shown}");
+        assert_eq!(shown.chars().count(), 32);
+        assert_eq!(preview_tail("short"), "short");
+    }
+
+    #[test]
+    fn done_closes_the_keyboard_and_submits_the_editor_once() {
+        let ctx = egui::Context::default();
+        let mut keyboard = TvKeyboard::default();
+        let mut value = String::new();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut value))
+                .request_focus();
+        });
+        output.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+
+        // Open the keyboard, move to Done, and activate it.
+        let mut events = vec![key_event(Key::Enter)];
+        events.extend(std::iter::repeat_n(key_event(Key::ArrowDown), 4));
+        events.extend(std::iter::repeat_n(key_event(Key::ArrowRight), 9));
+        events.push(key_event(Key::Enter));
+        let mut input = RawInput {
+            events,
+            ..Default::default()
+        };
+        keyboard.input(
+            &mut input,
+            ctx.text_edit_focused(),
+            ctx.egui_wants_keyboard_input(),
+        );
+        assert!(!keyboard.open);
+        assert_eq!(input.events, vec![key_event(Key::Enter)]);
+
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut value));
+        });
+        output.textures_delta.clear();
+        assert!(
+            !ctx.text_edit_focused(),
+            "submitted editor gives up focus so the next Enter is not captured"
+        );
+    }
+
+    #[test]
+    fn remote_down_enters_the_focus_chain_when_no_widget_has_focus() {
+        let ctx = egui::Context::default();
+        let mut keyboard = TvKeyboard::default();
+        let mut input = RawInput {
+            events: vec![key_event(Key::ArrowDown)],
+            ..Default::default()
+        };
+        keyboard.input(&mut input, false, ctx.egui_wants_keyboard_input());
+        let mut output = ctx.run_ui(input, |ui| {
+            assert!(ui.button("Check server").has_focus());
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -259,7 +499,7 @@ mod tests {
             events: vec![key_event(Key::ArrowUp), key_event(Key::Escape)],
             ..Default::default()
         };
-        keyboard.input(&mut input, true);
+        keyboard.input(&mut input, true, true);
         assert!(matches!(
             &input.events[0],
             Event::Key { key: Key::Tab, modifiers, .. } if modifiers.shift

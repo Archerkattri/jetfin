@@ -3,6 +3,7 @@
 use kattri_client_core::downloads::DownloadTransitionError;
 
 use crate::driver::FailureReason;
+use crate::manager::PlaybackRefusal;
 
 /// Notice shown in a download item's status. At most one per attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,6 +176,24 @@ pub fn failure_message(reason: &FailureReason) -> &'static str {
     }
 }
 
+/// User text for a refused offline playback. The match is exhaustive on purpose: a new
+/// refusal variant fails to compile until it has a message. No path or server detail is shown.
+pub const fn playback_message(refusal: PlaybackRefusal) -> &'static str {
+    match refusal {
+        PlaybackRefusal::UnknownItem => "This download is no longer in the list.",
+        PlaybackRefusal::Running => "This download is still running. Wait for it to finish.",
+        PlaybackRefusal::Incomplete { .. } => "This download is not complete yet.",
+        PlaybackRefusal::MissingFile => "The downloaded file is missing. Download it again.",
+        PlaybackRefusal::CorruptFile => "The downloaded file is damaged. Download it again.",
+        PlaybackRefusal::OutsideProfile => "The downloaded file is outside this profile.",
+        PlaybackRefusal::ServerMismatch => "This download belongs to a different server.",
+        PlaybackRefusal::UserMismatch => "This download belongs to a different user.",
+        PlaybackRefusal::OwnerUnknown => {
+            "This download was saved without an owner. Download it again to play it."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +260,34 @@ mod tests {
         assert_eq!(failure_from_code("unknown"), None);
         for forbidden in ["://", "token", "api_key"] {
             assert!(!failure_code(&FailureReason::Http(500)).contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn every_playback_refusal_has_distinct_safe_text() {
+        use kattri_client_core::downloads::DownloadState;
+
+        let all = [
+            PlaybackRefusal::UnknownItem,
+            PlaybackRefusal::Running,
+            PlaybackRefusal::Incomplete {
+                state: DownloadState::Paused,
+            },
+            PlaybackRefusal::MissingFile,
+            PlaybackRefusal::CorruptFile,
+            PlaybackRefusal::OutsideProfile,
+            PlaybackRefusal::ServerMismatch,
+            PlaybackRefusal::UserMismatch,
+            PlaybackRefusal::OwnerUnknown,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for refusal in all {
+            let text = playback_message(refusal);
+            assert!(!text.is_empty(), "{refusal:?} has no message");
+            assert!(seen.insert(text), "{refusal:?} duplicates another message");
+            for forbidden in ["://", "token", "api_key", "password", "\\\\"] {
+                assert!(!text.contains(forbidden), "{refusal:?} leaks {forbidden:?}");
+            }
         }
     }
 

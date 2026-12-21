@@ -1,14 +1,27 @@
 //! Read-only metadata panel for a Jellyfin library item.
 
-use super::{ui_text, ui_text_args};
+use super::{direction, ui_text, ui_text_args};
 use egui::{Color32, FontId, RichText, Ui};
 use jellyfin_api::{BaseItemDto, UserItemDataDto};
 use kattri_i18n::ids;
+use kattri_settings::LayoutHeightPercent;
 
 const TICKS_PER_MINUTE: i64 = 10_000_000 * 60;
 const OVERVIEW_MAX_LINES: usize = 6;
 const OVERVIEW_FONT_SIZE: f32 = 16.0;
 const OVERVIEW_SEARCH_CHAR_BUDGET: usize = 1024;
+/// Smallest header kept when the viewer shrinks the backdrop. The text block still expands
+/// the header past this when it needs the room, so nothing overlaps.
+const BACKDROP_MIN_USABLE_HEIGHT: f32 = 240.0;
+
+/// Height of the details header backdrop for a content width and the viewer's percentage.
+///
+/// 100% is exactly the shipped responsive height (16:9 of the width, clamped to 320..=460);
+/// lower percentages shrink it but never below a usable minimum.
+fn backdrop_height(width: f32, percent: LayoutHeightPercent) -> f32 {
+    let base = (width.max(1.0) * 9.0 / 16.0).clamp(320.0, 460.0);
+    percent.scale(base, BACKDROP_MIN_USABLE_HEIGHT)
+}
 
 /// Watched-toggle state for one item. The flag flips as soon as a change is
 /// requested, further changes are refused while that request is in flight, and
@@ -77,6 +90,8 @@ pub struct DetailPanel {
     cached_overview: Option<CachedClampedOverview>,
     requested_chapter_ticks: Option<u64>,
     logo: Option<egui::load::SizedTexture>,
+    /// Viewer height preference for the header backdrop, 45-100% of the shipped height.
+    backdrop_height_percent: LayoutHeightPercent,
 }
 
 #[derive(Debug)]
@@ -92,6 +107,11 @@ impl DetailPanel {
     /// Set or clear the optional ClearLogo texture drawn in place of the text title.
     pub fn set_logo(&mut self, logo: Option<egui::load::SizedTexture>) {
         self.logo = logo;
+    }
+
+    /// Set the header backdrop height preference, 45-100% of the shipped responsive height.
+    pub fn set_backdrop_height_percent(&mut self, percent: LayoutHeightPercent) {
+        self.backdrop_height_percent = percent;
     }
 
     /// Returns and clears any chapter seek requested by clicking a chapter card.
@@ -111,7 +131,7 @@ impl DetailPanel {
         actions: impl FnOnce(&mut Ui),
     ) -> DetailHeaderResponse {
         let width = ui.available_width().max(1.0);
-        let min_hero_height = (width * 9.0 / 16.0).clamp(320.0, 460.0);
+        let min_hero_height = backdrop_height(width, self.backdrop_height_percent);
         let inset = 20.0;
         let text_width = (width * 0.62)
             .max((width - 2.0 * inset).min(360.0))
@@ -150,6 +170,18 @@ impl DetailPanel {
         let top_row_height = inset + 36.0;
         let spacer = (min_hero_height - top_row_height - estimated_block_height).max(16.0);
 
+        let colors = crate::theme::active_palette();
+        let has_artwork = artwork.is_some();
+        let header_text = if has_artwork {
+            Color32::WHITE
+        } else {
+            colors.text
+        };
+        let header_muted = if has_artwork {
+            Color32::from_gray(205)
+        } else {
+            colors.muted
+        };
         let bg_idx = ui.painter().add(egui::Shape::Noop);
         let mut back = false;
         let hero_response = ui.scope(|ui| {
@@ -163,10 +195,14 @@ impl DetailPanel {
                     .add_sized(
                         egui::vec2(104.0, 36.0),
                         egui::Button::new(
-                            RichText::new("←  Back")
-                                .size(16.0)
-                                .strong()
-                                .color(Color32::WHITE),
+                            RichText::new(format!(
+                                "{}  {}",
+                                direction::back_glyph(),
+                                ui_text(ids::DETAIL_BUTTON_BACK)
+                            ))
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::WHITE),
                         )
                         .fill(Color32::from_black_alpha(150))
                         .corner_radius(egui::CornerRadius::same(18)),
@@ -176,7 +212,7 @@ impl DetailPanel {
             ui.add_space(spacer);
             ui.horizontal(|ui| {
                 ui.add_space(inset);
-                ui.vertical(|ui| {
+                ui.with_layout(direction::vertical(), |ui| {
                     ui.set_max_width(text_width);
                     if let Some(logo) = self.logo {
                         let is_episode = item
@@ -204,7 +240,7 @@ impl DetailPanel {
                                     RichText::new(&item.name)
                                         .size(28.0)
                                         .strong()
-                                        .color(Color32::WHITE),
+                                        .color(header_text),
                                 )
                                 .wrap(),
                             );
@@ -215,7 +251,7 @@ impl DetailPanel {
                                 RichText::new(&item.name)
                                     .size(42.0)
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(header_text),
                             )
                             .wrap(),
                         );
@@ -226,23 +262,17 @@ impl DetailPanel {
                             ui.spacing_mut().item_spacing.x = 9.0;
                             for (index, label) in metadata.iter().enumerate() {
                                 if index > 0 {
-                                    ui.label(RichText::new("·").color(Color32::from_gray(160)));
+                                    ui.label(RichText::new("·").color(header_muted));
                                 }
                                 ui.label(
-                                    RichText::new(label)
-                                        .strong()
-                                        .size(15.0)
-                                        .color(Color32::WHITE),
+                                    RichText::new(label).strong().size(15.0).color(header_text),
                                 );
                             }
                         });
                     }
                     if let Some(genres) = genres {
                         ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(RichText::new(genres).color(Color32::from_gray(205)))
-                                .wrap(),
-                        );
+                        ui.add(egui::Label::new(RichText::new(genres).color(header_muted)).wrap());
                     }
                     ui.add_space(8.0);
                     actions(ui);
@@ -259,54 +289,82 @@ impl DetailPanel {
                 hero_response.response.rect.height().max(min_hero_height),
             ),
         );
+        let hero_radius = crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY);
         let mut bg_shapes = Vec::with_capacity(4);
         match artwork {
             Some(texture) => {
                 let uv = super::row::cover_uv(texture.size_vec2(), hero_rect.size());
-                let mut mesh = egui::Mesh::with_texture(texture.id());
-                mesh.add_rect_with_uv(hero_rect, uv, Color32::WHITE);
-                bg_shapes.push(egui::Shape::mesh(mesh));
+                bg_shapes.push(
+                    egui::epaint::RectShape::filled(hero_rect, hero_radius, Color32::WHITE)
+                        .with_texture(texture.id(), uv)
+                        .into(),
+                );
             }
             None => {
                 bg_shapes.push(egui::Shape::rect_filled(
                     hero_rect,
-                    egui::CornerRadius::ZERO,
-                    Color32::from_rgb(31, 31, 34),
+                    hero_radius,
+                    colors.raised,
                 ));
                 let unavailable = ui.fonts_mut(|fonts| {
                     fonts.layout_no_wrap(
                         ui_text(ids::DETAIL_ARTWORK_UNAVAILABLE).to_owned(),
                         FontId::proportional(14.0),
-                        Color32::from_gray(140),
+                        colors.muted,
                     )
                 });
                 let text_pos = egui::pos2(
-                    hero_rect.right() - 28.0 - unavailable.size().x,
+                    if direction::is_rtl() {
+                        hero_rect.left() + 28.0
+                    } else {
+                        hero_rect.right() - 28.0 - unavailable.size().x
+                    },
                     hero_rect.top() + inset + 18.0 - unavailable.size().y * 0.5,
                 );
-                bg_shapes.push(egui::Shape::galley(
-                    text_pos,
-                    unavailable,
-                    Color32::from_gray(140),
-                ));
+                bg_shapes.push(egui::Shape::galley(text_pos, unavailable, colors.muted));
             }
         }
-        // Darken the left (behind the text) and the bottom so the title reads on any artwork.
-        let dark = Color32::from_black_alpha(215);
-        let clear = Color32::TRANSPARENT;
-        let left_band = egui::Rect::from_min_max(
-            hero_rect.left_top(),
-            egui::pos2(
-                hero_rect.left() + hero_rect.width() * 0.65,
-                hero_rect.bottom(),
-            ),
-        );
-        bg_shapes.push(gradient_quad_shape(left_band, [dark, clear, clear, dark]));
-        let bottom_band = egui::Rect::from_min_max(
-            egui::pos2(hero_rect.left(), hero_rect.top() + hero_rect.height() * 0.4),
-            hero_rect.right_bottom(),
-        );
-        bg_shapes.push(gradient_quad_shape(bottom_band, [clear, clear, dark, dark]));
+        if has_artwork {
+            // Darken the side behind the text and the bottom so white copy reads on artwork.
+            let dark = Color32::from_black_alpha(215);
+            let clear = Color32::TRANSPARENT;
+            let text_band = if direction::is_rtl() {
+                egui::Rect::from_min_max(
+                    egui::pos2(
+                        hero_rect.right() - hero_rect.width() * 0.65,
+                        hero_rect.top(),
+                    ),
+                    hero_rect.right_bottom(),
+                )
+            } else {
+                egui::Rect::from_min_max(
+                    hero_rect.left_top(),
+                    egui::pos2(
+                        hero_rect.left() + hero_rect.width() * 0.65,
+                        hero_rect.bottom(),
+                    ),
+                )
+            };
+            let band_gradient = if direction::is_rtl() {
+                [clear, dark, dark, clear]
+            } else {
+                [dark, clear, clear, dark]
+            };
+            bg_shapes.push(rounded_gradient_quad_shape(
+                text_band,
+                hero_radius,
+                band_gradient,
+            ));
+            let bottom_band = egui::Rect::from_min_max(
+                egui::pos2(hero_rect.left(), hero_rect.top() + hero_rect.height() * 0.4),
+                hero_rect.right_bottom(),
+            );
+            bg_shapes.push(rounded_gradient_quad_shape(
+                bottom_band,
+                hero_radius,
+                [clear, clear, dark, dark],
+            ));
+        }
         ui.painter().set(bg_idx, egui::Shape::Vec(bg_shapes));
 
         if let Some(tagline) = item
@@ -322,7 +380,7 @@ impl DetailPanel {
                         RichText::new(tagline)
                             .italics()
                             .size(15.0)
-                            .color(Color32::from_gray(190)),
+                            .color(colors.muted),
                     )
                     .wrap(),
                 );
@@ -396,6 +454,7 @@ impl DetailPanel {
         let Some(chapters) = item.chapters.as_deref().filter(|list| !list.is_empty()) else {
             return;
         };
+        let colors = crate::theme::active_palette();
         ui.add_space(18.0);
         ui.heading("Scenes");
         ui.add_space(8.0);
@@ -425,32 +484,36 @@ impl DetailPanel {
                             card_rect.left_top(),
                             egui::vec2(card_w, thumb_h),
                         );
-                        let rounding = egui::CornerRadius::same(10);
+                        let rounding = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
                         ui.painter()
-                            .rect_filled(thumb_rect, rounding, Color32::from_gray(24));
+                            .rect_filled(thumb_rect, rounding, colors.raised);
                         if let Some(texture) = chapter_texture(index) {
-                            ui.painter().image(
-                                texture,
-                                thumb_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
+                            ui.painter().add(
+                                egui::epaint::RectShape::filled(
+                                    thumb_rect,
+                                    rounding,
+                                    Color32::WHITE,
+                                )
+                                .with_texture(
+                                    texture,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
                                 ),
-                                Color32::WHITE,
                             );
                         }
-                        let border_color = if response.hovered() || response.has_focus() {
-                            Color32::WHITE
+                        let (border_color, border_width) = if response.has_focus() {
+                            (colors.focus, crate::theme::FOCUS_RING_WIDTH)
+                        } else if response.hovered() {
+                            (colors.accent, 1.5)
                         } else {
-                            Color32::from_white_alpha(28)
+                            (colors.divider, 1.0)
                         };
                         ui.painter().rect_stroke(
                             thumb_rect,
                             rounding,
-                            egui::Stroke::new(
-                                if response.hovered() { 2.0 } else { 1.0 },
-                                border_color,
-                            ),
+                            egui::Stroke::new(border_width, border_color),
                             egui::StrokeKind::Inside,
                         );
                         // Timestamp pill in bottom-right corner of the thumbnail.
@@ -474,21 +537,22 @@ impl DetailPanel {
                         );
                         ui.painter()
                             .galley(ts_rect.left_top() + ts_pad, ts_galley, Color32::WHITE);
+                        let title_color = if response.hovered() || response.has_focus() {
+                            colors.accent
+                        } else {
+                            colors.text
+                        };
                         let mut title_job = egui::text::LayoutJob::simple_singleline(
                             name.clone(),
                             egui::FontId::proportional(13.5),
-                            if response.hovered() {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_gray(230)
-                            },
+                            title_color,
                         );
                         title_job.wrap = egui::text::TextWrapping::truncate_at_width(card_w);
                         let title_galley = ui.painter().layout_job(title_job);
                         ui.painter().galley(
                             egui::pos2(thumb_rect.left() + 2.0, thumb_rect.bottom() + 6.0),
                             title_galley,
-                            Color32::WHITE,
+                            title_color,
                         );
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(
@@ -571,7 +635,7 @@ fn show_external_links(ui: &mut Ui, item: &BaseItemDto) {
                 .add(
                     egui::Button::new(RichText::new(label).size(12.0))
                         .fill(Color32::from_black_alpha(130))
-                        .corner_radius(egui::CornerRadius::same(12)),
+                        .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY)),
                 )
                 .clicked()
             {
@@ -594,14 +658,90 @@ fn format_chapter_timestamp(ticks: u64) -> String {
     }
 }
 
-fn gradient_quad_shape(rect: egui::Rect, corners: [Color32; 4]) -> egui::Shape {
+fn rounded_rect_points(rect: egui::Rect, radius: egui::CornerRadius) -> Vec<egui::Pos2> {
+    let r = (radius.nw as f32).clamp(0.0, (rect.width() * 0.5).min(rect.height() * 0.5));
+    if r <= 0.0 {
+        return vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ];
+    }
+    const STEPS: usize = 6;
+    let corners = [
+        (
+            egui::pos2(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            std::f32::consts::FRAC_PI_2 * 3.0,
+        ),
+        (
+            egui::pos2(rect.right() - r, rect.top() + r),
+            std::f32::consts::FRAC_PI_2 * 3.0,
+            std::f32::consts::TAU,
+        ),
+        (
+            egui::pos2(rect.right() - r, rect.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            egui::pos2(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    let mut points = Vec::with_capacity(corners.len() * (STEPS + 1));
+    for (center, start_angle, end_angle) in corners {
+        for step in 0..=STEPS {
+            let t = step as f32 / STEPS as f32;
+            let angle = start_angle + (end_angle - start_angle) * t;
+            let (sin, cos) = angle.sin_cos();
+            points.push(egui::pos2(center.x + cos * r, center.y + sin * r));
+        }
+    }
+    points
+}
+
+fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix =
+        |a: u8, b: u8| -> u8 { (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(
+        mix(from.r(), to.r()),
+        mix(from.g(), to.g()),
+        mix(from.b(), to.b()),
+        mix(from.a(), to.a()),
+    )
+}
+
+fn rounded_gradient_quad_shape(
+    rect: egui::Rect,
+    radius: egui::CornerRadius,
+    corners: [Color32; 4],
+) -> egui::Shape {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return egui::Shape::Noop;
+    }
+    let points = rounded_rect_points(rect, radius);
+    let sample = |pos: egui::Pos2| -> Color32 {
+        let tx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let ty = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let top = lerp_color(corners[0], corners[1], tx);
+        let bottom = lerp_color(corners[3], corners[2], tx);
+        lerp_color(top, bottom, ty)
+    };
+    let center = rect.center();
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), corners[0]);
-    mesh.colored_vertex(rect.right_top(), corners[1]);
-    mesh.colored_vertex(rect.right_bottom(), corners[2]);
-    mesh.colored_vertex(rect.left_bottom(), corners[3]);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
+    mesh.colored_vertex(center, sample(center));
+    for point in &points {
+        mesh.colored_vertex(*point, sample(*point));
+    }
+    let count = points.len() as u32;
+    for index in 0..count {
+        let next = if index + 1 == count { 1 } else { index + 2 };
+        mesh.add_triangle(0, index + 1, next);
+    }
     egui::Shape::mesh(mesh)
 }
 
@@ -818,14 +958,45 @@ fn layout_overview(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Gall
 #[cfg(test)]
 mod tests {
     use super::{
-        DetailPanel, OVERVIEW_SEARCH_CHAR_BUDGET, WatchedToggle, bounded_prefix, format_runtime,
-        metadata_labels,
+        BACKDROP_MIN_USABLE_HEIGHT, DetailPanel, OVERVIEW_SEARCH_CHAR_BUDGET, WatchedToggle,
+        backdrop_height, bounded_prefix, direction, format_runtime, metadata_labels,
     };
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
     use jellyfin_api::{BaseItemDto, UserItemDataDto};
+    use kattri_settings::LayoutHeightPercent;
     use serde_json::json;
 
     const TICKS_PER_MINUTE: i64 = 10_000_000 * 60;
+
+    #[test]
+    fn backdrop_height_keeps_the_shipped_layout_by_default() {
+        for width in [0.0_f32, 320.0, 640.0, 1000.0, 4000.0] {
+            let shipped = (width.max(1.0) * 9.0 / 16.0).clamp(320.0, 460.0);
+            assert_eq!(
+                backdrop_height(width, LayoutHeightPercent::DEFAULT),
+                shipped,
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn backdrop_height_shrinks_to_the_floor_and_never_grows() {
+        // 640 wide ships 360; 45% is 162, lifted to the floor.
+        assert_eq!(
+            backdrop_height(640.0, LayoutHeightPercent::MIN),
+            BACKDROP_MIN_USABLE_HEIGHT
+        );
+        // 1000 wide is at the 460 cap; 45% of it is 207, also lifted.
+        assert_eq!(
+            backdrop_height(1000.0, LayoutHeightPercent::MIN),
+            BACKDROP_MIN_USABLE_HEIGHT
+        );
+        assert_eq!(
+            backdrop_height(640.0, LayoutHeightPercent::MAX),
+            backdrop_height(640.0, LayoutHeightPercent::DEFAULT)
+        );
+    }
 
     #[test]
     fn watched_toggle_flips_and_blocks_a_second_change_while_pending() {
@@ -1075,7 +1246,8 @@ mod tests {
         );
         output.textures_delta.clear();
 
-        let back = text_shape(&output, "←  Back").expect("Back button is rendered");
+        let back_label = format!("{}  Back", direction::back_glyph());
+        let back = text_shape(&output, &back_label).expect("Back button is rendered");
         let title = text_shape(&output, &item.name).expect("Title is rendered");
         let overview = text_shape(&output, "Overview text rendered below the hero.")
             .expect("Overview rendered");

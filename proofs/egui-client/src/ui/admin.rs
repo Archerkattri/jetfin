@@ -2,7 +2,7 @@
 //! overview remains read-only; user writes are emitted as typed intents by the
 //! separate `admin_users` component and authorized again in the worker.
 
-use super::{ui_text, ui_text_args};
+use super::{server_compat_label, ui_text, ui_text_args};
 use egui::{RichText, Ui};
 use jellyfin_api::{
     ActivityLogEntry, AdminUser, AdminUserPolicyChanges, ErrorClass, ScheduledTask, ServerInfo,
@@ -395,9 +395,10 @@ fn value_for<'a>(rows: &'a [DashboardRow], label: &str) -> Option<&'a str> {
 }
 
 fn metric_card(ui: &mut Ui, label: &str, value: &str, colors: Palette) {
-    egui::Frame::group(ui.style())
+    egui::Frame::new()
         .fill(colors.raised)
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
+        .stroke(egui::Stroke::new(1.0, colors.divider))
+        .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
         .inner_margin(egui::Margin::symmetric(18, 14))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -641,6 +642,15 @@ pub(crate) fn dashboard_view(enabled: bool, load: &AdminLoad) -> DashboardView {
                 row(
                     ui_text(ids::ADMIN_ROW_SERVER_VERSION),
                     snapshot.server_version.clone().unwrap_or_else(not_reported),
+                ),
+                row(
+                    ui_text(ids::ADMIN_ROW_SERVER_COMPATIBILITY),
+                    server_compat_label(
+                        kattri_client_core::server_compat::ServerCompatibility::shipped()
+                            .classify(snapshot.server_version.as_deref())
+                            .verdict(),
+                    )
+                    .to_owned(),
                 ),
                 row(
                     ui_text(ids::ADMIN_ROW_LIBRARIES),
@@ -1229,6 +1239,7 @@ mod tests {
                     row("Product", "Jellyfin Server".to_owned()),
                     row("Operating system", "Linux".to_owned()),
                     row("Server version", "0.0.0-mock".to_owned()),
+                    row("Compatibility", "Older than tested".to_owned()),
                     row("Libraries", "0".to_owned()),
                     row("Users", "0".to_owned()),
                     row("Active sessions", "0".to_owned()),
@@ -1251,6 +1262,7 @@ mod tests {
                     row("Product", "Jellyfin Server".to_owned()),
                     row("Operating system", "Linux".to_owned()),
                     row("Server version", "0.0.0-mock".to_owned()),
+                    row("Compatibility", "Older than tested".to_owned()),
                     row("Libraries", "3".to_owned()),
                     row("Library", "Movies · 74 items".to_owned()),
                     row("Library", "Shows".to_owned()),
@@ -1285,8 +1297,8 @@ mod tests {
         else {
             panic!("expected rows");
         };
-        assert_eq!(rows[5], row("Library", "Movies · 74 items".to_owned()));
-        assert_eq!(rows[6], row("Library", "Shows".to_owned()));
+        assert_eq!(rows[6], row("Library", "Movies · 74 items".to_owned()));
+        assert_eq!(rows[7], row("Library", "Shows".to_owned()));
     }
 
     #[test]
@@ -1311,7 +1323,7 @@ mod tests {
         else {
             panic!("expected rows");
         };
-        assert_eq!(rows[5], row("Users", "3".to_owned()));
+        assert_eq!(rows[6], row("Users", "3".to_owned()));
     }
 
     #[test]
@@ -1340,21 +1352,21 @@ mod tests {
             panic!("expected rows");
         };
         assert_eq!(
-            rows[7],
+            rows[8],
             row(
                 "Scheduled tasks",
                 "5 · 1 running · 1 last failed".to_owned()
             )
         );
         assert_eq!(
-            rows[8],
+            rows[9],
             row("Task", "Library scan · Running · Completed".to_owned())
         );
         assert_eq!(
-            rows[9],
+            rows[10],
             row("Task", "Metadata refresh · Idle · Failed".to_owned())
         );
-        assert_eq!(rows.len(), 10, "rows: {rows:?}");
+        assert_eq!(rows.len(), 11, "rows: {rows:?}");
     }
 
     #[test]
@@ -1379,15 +1391,15 @@ mod tests {
             panic!("expected rows");
         };
         assert_eq!(
-            rows[7],
+            rows[8],
             row(
                 "Scheduled tasks",
                 format!("{} · {} running", tasks.len(), tasks.len())
             )
         );
-        assert_eq!(rows[8].label, ui_text(ids::ADMIN_ROW_TASK));
-        assert_eq!(rows[8 + MAX_TASK_DETAIL_ROWS].value, "2 more not shown");
-        assert_eq!(rows.len(), 8 + MAX_TASK_DETAIL_ROWS + 1);
+        assert_eq!(rows[9].label, ui_text(ids::ADMIN_ROW_TASK));
+        assert_eq!(rows[9 + MAX_TASK_DETAIL_ROWS].value, "2 more not shown");
+        assert_eq!(rows.len(), 9 + MAX_TASK_DETAIL_ROWS + 1);
     }
 
     #[test]
@@ -1426,10 +1438,10 @@ mod tests {
         };
         let not_reported = ui_text(ids::ADMIN_VALUE_NOT_REPORTED);
         assert_eq!(
-            rows[8],
+            rows[9],
             row("Task", format!("{not_reported} · {not_reported} · Failed"))
         );
-        assert_eq!(rows.len(), 9, "an idle task that never failed stays out");
+        assert_eq!(rows.len(), 10, "an idle task that never failed stays out");
     }
 
     #[test]
@@ -1829,6 +1841,7 @@ mod tests {
             None,
             vec![SessionInfo {
                 id: "sess-1".to_owned(),
+                is_active: Some(true),
                 device_id: Some("dev-1".to_owned()),
                 device_name: Some("Living Room TV".to_owned()),
                 client: Some("Jetfin".to_owned()),
@@ -1913,5 +1926,99 @@ mod tests {
         let restart_y = find_text_y(&texts, "Restart").expect("Restart button missing");
         assert!(find_text_y(&texts, "Confirm Restart").is_none());
         let _ = restart_y;
+    }
+
+    #[test]
+    fn non_admin_forbidden_dashboard_is_hidden_and_renders_without_leaks() {
+        let colors = crate::theme::palette();
+        for (enabled, load) in [
+            (true, AdminLoad::Refused),
+            (false, AdminLoad::Refused),
+            (false, AdminLoad::Loaded(Box::new(mock_snapshot()))),
+        ] {
+            let view = dashboard_view(enabled, &load);
+            assert_eq!(view, DashboardView::Hidden, "enabled={enabled}");
+            for width in [600.0_f32, 960.0] {
+                let context = egui::Context::default();
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let action = show(ui, &view, colors, true);
+                        assert_eq!(action, AdminAction::default());
+                    },
+                );
+                output.textures_delta.clear();
+                let texts = collect_texts(&output.shapes);
+                assert!(
+                    texts.is_empty(),
+                    "forbidden or gated-off dashboard rendered text at {width}: {texts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_admin_forbidden_user_management_error_renders_without_leaking_server_details() {
+        let mut data = AdminUsersData::default();
+        data.reset(1);
+        assert!(data.begin_list(7, 1));
+        assert!(data.finish_list(7, 1, Err(ErrorClass::Forbidden)));
+        let error = data.error.as_deref().expect("forbidden error message");
+        assert_eq!(
+            error,
+            "The server did not allow this user-management action."
+        );
+        for leaked in [
+            "http://", "https://", "api_key", "token", "Bearer", "/Users",
+        ] {
+            assert!(
+                !error.contains(leaked),
+                "error message leaked {leaked}: {error}"
+            );
+        }
+
+        let users = data.users.clone();
+        let loading = data.is_loading();
+        let error_message = error.to_owned();
+        let component = &mut data.component;
+        let context = egui::Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let snapshot = crate::ui::admin_users::AdminUsersSnapshot {
+                    users: &users,
+                    loading,
+                    error: Some(error_message.as_str()),
+                    current_user_id: Some("u1"),
+                };
+                let _ = crate::ui::admin_users::show(ui, snapshot, component);
+            },
+        );
+        output.textures_delta.clear();
+        let texts = collect_texts(&output.shapes);
+        assert!(
+            find_text_y(&texts, error).is_some(),
+            "access-denied message missing: {texts:?}"
+        );
+        for (_, text) in &texts {
+            for leaked in ["http://", "https://", "api_key", "token", "Bearer"] {
+                assert!(
+                    !text.contains(leaked),
+                    "rendered text leaked {leaked}: {text}"
+                );
+            }
+        }
     }
 }

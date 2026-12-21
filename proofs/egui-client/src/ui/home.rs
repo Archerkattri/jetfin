@@ -8,10 +8,11 @@
 use std::collections::BTreeSet;
 
 use super::{ui_text, ui_text_args};
-use egui::{CornerRadius, RichText, Stroke, load::SizedTexture};
+use egui::{RichText, Stroke, load::SizedTexture};
 use jellyfin_api::{BaseItemDto, UserView};
 use kattri_client_core::focus::FocusId;
 use kattri_i18n::ids;
+use kattri_settings::LayoutHeightPercent;
 
 use super::hero::{HeroBanner, HeroItem, HeroOptions};
 use super::row::{PosterRow, RowCard, RowOptions};
@@ -22,6 +23,31 @@ use crate::theme::Palette;
 use crate::worker::{HomeCatalogKind, HomeRowKind};
 
 const HERO_HEIGHT: f32 = 340.0;
+const HERO_HEIGHT_MAX: f32 = 640.0;
+/// Smallest hero kept when the viewer shrinks it: below this the title and buttons would be
+/// clipped by the banner's own painter.
+const HERO_MIN_USABLE_HEIGHT: f32 = 280.0;
+
+/// Height of the Home hero for a viewport height and the viewer's height percentage.
+///
+/// 100% is exactly the shipped responsive height (60% of the viewport, clamped to
+/// 340..=640); lower percentages shrink it but never below a usable minimum.
+fn hero_height(viewport_height: f32, percent: LayoutHeightPercent) -> f32 {
+    let base = (viewport_height.max(0.0) * 0.6).clamp(HERO_HEIGHT, HERO_HEIGHT_MAX);
+    percent.scale(base, HERO_MIN_USABLE_HEIGHT)
+}
+
+/// Overview lines that still fit a hero of `height` above its title and buttons. The shipped
+/// minimum height keeps the full three lines, so the default layout is unchanged.
+fn hero_overview_lines(height: f32) -> usize {
+    if height < 300.0 {
+        1
+    } else if height < HERO_HEIGHT {
+        2
+    } else {
+        3
+    }
+}
 
 /// Load state of one row. A row keeps its last good cards while it reloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +271,9 @@ pub struct HomeState {
     /// The sections drawn; hidden ones are neither drawn nor loaded.
     pub sections: HomeSections,
     rows: [HomeRowState; 4],
-    suppressed_series_ids: BTreeSet<String>,
+    suppression: HomeSuppression,
+    /// Whether this server/profile may hide cards at all (a valid scope is known).
+    can_hide: bool,
     hero: HeroBanner,
     /// Index into the current hero candidate list. `None` means "first candidate".
     /// Whether rotation is currently paused by interaction/focus.
@@ -257,12 +285,32 @@ pub struct HomeState {
     collections: Vec<HomeCard>,
 }
 
+/// Hidden Home cards: series ids hide every card of that show, item ids hide one card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HomeSuppression {
+    pub(crate) series: BTreeSet<String>,
+    pub(crate) items: BTreeSet<String>,
+}
+
+impl HomeSuppression {
+    /// True when the card is hidden by either its series or its own item id.
+    fn contains(&self, card: &HomeCard) -> bool {
+        card.media
+            .series_id
+            .as_deref()
+            .and_then(canonical_guid)
+            .is_some_and(|series_id| self.series.contains(&series_id))
+            || canonical_guid(&card.media.id).is_some_and(|item_id| self.items.contains(&item_id))
+    }
+}
+
 impl Default for HomeState {
     fn default() -> Self {
         Self {
             sections: HomeSections::default(),
             rows: HomeRowKind::ALL.map(HomeRowState::new),
-            suppressed_series_ids: BTreeSet::new(),
+            suppression: HomeSuppression::default(),
+            can_hide: false,
             hero: HeroBanner::default(),
             libraries_status: RowStatus::Idle,
             libraries_request_id: 0,
@@ -281,9 +329,6 @@ pub enum HomeAction {
     Select(String),
     /// Start playing this item now (resuming where it was left).
     Play(String),
-    /// Hide a series from the Home episode shelf(s) for this server and profile.
-    #[cfg(test)]
-    HideSeries(String),
     /// Reload all three rows.
     Refresh,
     /// Reload one row after a failure.
@@ -304,18 +349,26 @@ impl HomeState {
     }
 
     /// Applies only GUIDs from the current server/profile scope. Missing identity disables hide.
-    pub fn set_series_suppressions(
+    pub fn set_home_suppressions(
         &mut self,
-        can_hide_series: bool,
+        can_hide: bool,
         series_ids: impl IntoIterator<Item = String>,
+        item_ids: impl IntoIterator<Item = String>,
     ) {
-        self.suppressed_series_ids = if can_hide_series {
-            series_ids
-                .into_iter()
-                .filter_map(|id| canonical_guid(&id))
-                .collect()
+        self.can_hide = can_hide;
+        self.suppression = if can_hide {
+            HomeSuppression {
+                series: series_ids
+                    .into_iter()
+                    .filter_map(|id| canonical_guid(&id))
+                    .collect(),
+                items: item_ids
+                    .into_iter()
+                    .filter_map(|id| canonical_guid(&id))
+                    .collect(),
+            }
         } else {
-            BTreeSet::new()
+            HomeSuppression::default()
         };
     }
 
@@ -325,7 +378,7 @@ impl HomeState {
             &self.rows[row_index(HomeRowKind::NextUp)].cards,
             self.sections.continue_watching,
             self.sections.next_up,
-            &self.suppressed_series_ids,
+            &self.suppression,
         )
     }
 
@@ -346,7 +399,7 @@ impl HomeState {
                     visible_row_cards(
                         HomeRowKind::ContinueWatching,
                         &self.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &self.suppressed_series_ids,
+                        &self.suppression,
                     )
                     .into_iter()
                     .next()
@@ -357,7 +410,7 @@ impl HomeState {
                     visible_row_cards(
                         HomeRowKind::NextUp,
                         &self.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &self.suppressed_series_ids,
+                        &self.suppression,
                     )
                     .into_iter()
                     .next()
@@ -564,7 +617,7 @@ impl HomeState {
                     candidates.extend(visible_row_cards(
                         HomeRowKind::ContinueWatching,
                         &self.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &self.suppressed_series_ids,
+                        &self.suppression,
                     ));
                 }
                 HomeSection::NextUp
@@ -573,7 +626,7 @@ impl HomeState {
                     candidates.extend(visible_row_cards(
                         HomeRowKind::NextUp,
                         &self.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &self.suppressed_series_ids,
+                        &self.suppression,
                     ));
                 }
                 HomeSection::Latest if self.sections.latest => {
@@ -626,7 +679,7 @@ fn combined_home_cards<'a>(
     next_up: &'a [HomeCard],
     include_continue_watching: bool,
     include_next_up: bool,
-    suppressed_series_ids: &BTreeSet<String>,
+    suppression: &HomeSuppression,
 ) -> Vec<&'a HomeCard> {
     let mut item_ids = BTreeSet::new();
     let mut series_ids = BTreeSet::new();
@@ -641,7 +694,7 @@ fn combined_home_cards<'a>(
         )
     {
         let series_id = card.media.series_id.as_deref().and_then(canonical_guid);
-        if card_is_suppressed(card, suppressed_series_ids) {
+        if suppression.contains(card) {
             continue;
         }
         let item_id = canonical_guid(&card.media.id).unwrap_or_else(|| card.media.id.clone());
@@ -658,30 +711,36 @@ fn combined_home_cards<'a>(
     combined
 }
 
-fn card_is_suppressed(card: &HomeCard, suppressed_series_ids: &BTreeSet<String>) -> bool {
-    card.media
-        .series_id
-        .as_deref()
-        .and_then(canonical_guid)
-        .is_some_and(|series_id| suppressed_series_ids.contains(&series_id))
-}
-
 fn visible_row_cards<'a>(
     kind: HomeRowKind,
     cards: &'a [HomeCard],
-    suppressed_series_ids: &BTreeSet<String>,
+    suppression: &HomeSuppression,
 ) -> Vec<&'a HomeCard> {
     cards
         .iter()
         .filter(|card| match kind {
-            HomeRowKind::ContinueWatching => !card_is_suppressed(card, suppressed_series_ids),
+            HomeRowKind::ContinueWatching => !suppression.contains(card),
             HomeRowKind::NextUp => {
-                !card_is_suppressed(card, suppressed_series_ids)
-                    && card.progress.is_none_or(|p| p <= 0.0)
+                !suppression.contains(card) && card.progress.is_none_or(|p| p <= 0.0)
             }
             HomeRowKind::LatestMovies | HomeRowKind::LatestShows => true,
         })
         .collect()
+}
+
+/// True when a Continue Watching or Next Up row has cards, is Ready, and would draw none of
+/// them: every card is hidden (or, for Next Up, already in progress). Such a row collapses
+/// instead of drawing an empty shelf.
+pub(crate) fn home_row_is_hidden(
+    kind: HomeRowKind,
+    cards: &[HomeCard],
+    suppression: &HomeSuppression,
+    status: &RowStatus,
+) -> bool {
+    matches!(kind, HomeRowKind::ContinueWatching | HomeRowKind::NextUp)
+        && !cards.is_empty()
+        && *status == RowStatus::Ready
+        && visible_row_cards(kind, cards, suppression).is_empty()
 }
 
 fn canonical_guid(raw: &str) -> Option<String> {
@@ -898,6 +957,8 @@ pub(super) struct HeroRotation {
     pub auto_rotate: bool,
     pub interval_seconds: f64,
     pub reduce_motion: bool,
+    /// Viewer height preference for the banner, 45-100% of the shipped height.
+    pub height_percent: LayoutHeightPercent,
 }
 
 pub(super) fn show(
@@ -919,11 +980,13 @@ pub(super) fn show(
         auto_rotate,
         interval_seconds,
         reduce_motion,
+        height_percent,
     }: HeroRotation,
 ) -> Option<HomeAction> {
     let mut action = None;
     let hero_rotation_paused = ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
-    let suppressed_series_ids = state.suppressed_series_ids.clone();
+    let suppression = state.suppression.clone();
+    let can_hide = state.can_hide;
     let sections = state.sections;
     // Collect borrowed references to the ordered, filtered hero candidates without
     // cloning every HomeCard on every frame.
@@ -937,7 +1000,7 @@ pub(super) fn show(
                     &state.rows[row_index(HomeRowKind::NextUp)].cards,
                     sections.continue_watching,
                     sections.next_up,
-                    &suppressed_series_ids,
+                    &suppression,
                 ));
                 continue;
             }
@@ -948,14 +1011,14 @@ pub(super) fn show(
                     candidates.extend(visible_row_cards(
                         HomeRowKind::ContinueWatching,
                         &state.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &suppressed_series_ids,
+                        &suppression,
                     ));
                 }
                 HomeSection::NextUp if !sections.combine_continue_next_up && sections.next_up => {
                     candidates.extend(visible_row_cards(
                         HomeRowKind::NextUp,
                         &state.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &suppressed_series_ids,
+                        &suppression,
                     ));
                 }
                 HomeSection::Latest if sections.latest => {
@@ -1049,8 +1112,10 @@ pub(super) fn show(
             backdrop: hero_backdrop.or_else(|| card_view(card).image),
             logo: hero_logo,
         };
+        let height = hero_height(ui.ctx().content_rect().height(), height_percent);
         let options = HeroOptions {
-            height: (ui.ctx().content_rect().height() * 0.6).clamp(HERO_HEIGHT, 640.0),
+            height,
+            overview_lines: hero_overview_lines(height),
             palette: colors,
             slide_index: slide_index.min(slide_count.saturating_sub(1)),
             slide_count,
@@ -1084,12 +1149,8 @@ pub(super) fn show(
             {
                 let kind = row.kind;
                 let title = title_for(kind);
-                let visible_cards = visible_row_cards(kind, &row.cards, &suppressed_series_ids);
-                if matches!(kind, HomeRowKind::ContinueWatching | HomeRowKind::NextUp)
-                    && !row.cards.is_empty()
-                    && visible_cards.is_empty()
-                    && row.status == RowStatus::Ready
-                {
+                let visible_cards = visible_row_cards(kind, &row.cards, &suppression);
+                if home_row_is_hidden(kind, &row.cards, &suppression, &row.status) {
                     continue;
                 }
                 ui.add_space(26.0);
@@ -1140,8 +1201,13 @@ pub(super) fn show(
                     ..RowOptions::default()
                 };
                 let response = row.poster.show(ui, title, &cards, &options);
-                let overlay_handled =
-                    handle_row_card_actions(ui, &response, visible_cards.as_slice());
+                let overlay_handled = handle_row_card_actions(
+                    ui,
+                    &response,
+                    visible_cards.as_slice(),
+                    Some(kind),
+                    can_hide,
+                );
                 let focus_row = $focus_row;
                 for (index, card) in visible_cards.iter().enumerate() {
                     let focus_response = response.focus_response.clone();
@@ -1200,7 +1266,7 @@ pub(super) fn show(
     macro_rules! render_my_media {
         ($focus_row:expr) => {{
             if sections.my_media && (!library_tiles.is_empty() || libraries.is_empty()) {
-                ui.add_space(24.0);
+                ui.add_space(crate::theme::SPACE_XL);
                 ui.label(
                     RichText::new(ui_text(ids::HOME_HEADING_MY_MEDIA))
                         .size(22.0)
@@ -1224,7 +1290,9 @@ pub(super) fn show(
                                         )
                                         .fill(colors.panel)
                                         .stroke(Stroke::new(1.0, colors.divider))
-                                        .corner_radius(CornerRadius::same(16)),
+                                        .corner_radius(
+                                            crate::theme::corner_radius(crate::theme::RADIUS_PANEL),
+                                        ),
                                     );
                                     focus_entries.push(CardFocus {
                                         row: $focus_row,
@@ -1307,7 +1375,7 @@ pub(super) fn show(
                     &rows[row_index(HomeRowKind::NextUp)].cards,
                     sections.continue_watching,
                     sections.next_up,
-                    &suppressed_series_ids,
+                    &suppression,
                 )
                 .into_iter()
                 .cloned()
@@ -1328,8 +1396,13 @@ pub(super) fn show(
                         },
                     );
                     let combined_refs: Vec<&HomeCard> = combined_cards.iter().collect();
-                    let overlay_handled =
-                        handle_row_card_actions(ui, &response, combined_refs.as_slice());
+                    let overlay_handled = handle_row_card_actions(
+                        ui,
+                        &response,
+                        combined_refs.as_slice(),
+                        None,
+                        can_hide,
+                    );
                     for (index, card) in combined_cards.iter().enumerate() {
                         let focus_response = response.focus_response.clone();
                         focus_entries.push(CardFocus {
@@ -1443,12 +1516,25 @@ fn handle_row_card_actions(
     ui: &mut egui::Ui,
     response: &super::row::RowResponse,
     cards: &[&HomeCard],
+    kind: Option<HomeRowKind>,
+    can_hide: bool,
 ) -> bool {
+    // The removal entry is offered only where a card can be hidden: on Continue Watching and
+    // Next Up, including the combined row (`kind` is `None` there).
+    let remove_entry = [super::item_menu::ItemMenuAction::RemoveFromHome];
+    let extra: &[super::item_menu::ItemMenuAction] = if can_hide
+        && kind
+            .is_none_or(|kind| matches!(kind, HomeRowKind::ContinueWatching | HomeRowKind::NextUp))
+    {
+        &remove_entry
+    } else {
+        &[]
+    };
     if let Some(card) = response
         .menu_card
         .and_then(|index| cards.get(index).copied())
     {
-        super::item_menu::attach(&response.focus_response, &card.media);
+        super::item_menu::attach_with_entries(&response.focus_response, &card.media, extra);
     }
     let mut handled = false;
     for &(index, poster_rect) in &response.visible_posters {
@@ -1465,6 +1551,7 @@ fn handle_row_card_actions(
             ui.rect_contains_pointer(poster_rect),
             false,
             &card.media,
+            extra,
         );
     }
     handled
@@ -1472,9 +1559,9 @@ fn handle_row_card_actions(
 
 fn failure_line(ui: &mut egui::Ui, title: &str, message: &str, colors: Palette) {
     egui::Frame::new()
-        .fill(colors.danger.gamma_multiply(0.14))
+        .fill(colors.panel)
         .stroke(Stroke::new(1.0, colors.danger))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
             ui.label(
@@ -1492,6 +1579,45 @@ fn failure_line(ui: &mut egui::Ui, title: &str, message: &str, colors: Palette) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hero_height_keeps_the_shipped_layout_by_default() {
+        // The shipped formula is unchanged at 100%: 60% of the viewport, clamped to 340..640.
+        for viewport in [0.0_f32, 400.0, 800.0, 1080.0, 2000.0] {
+            let shipped = (viewport * 0.6).clamp(HERO_HEIGHT, HERO_HEIGHT_MAX);
+            assert_eq!(
+                hero_height(viewport, LayoutHeightPercent::DEFAULT),
+                shipped,
+                "{viewport}"
+            );
+        }
+    }
+
+    #[test]
+    fn hero_height_shrinks_to_the_floor_and_never_grows() {
+        // An 800-point viewport gives the shipped 480; 45% of it is 216, lifted to the floor.
+        assert_eq!(
+            hero_height(800.0, LayoutHeightPercent::MIN),
+            HERO_MIN_USABLE_HEIGHT
+        );
+        // A tall viewport still has room above the floor: 640 * 45% = 288.
+        assert_eq!(hero_height(2000.0, LayoutHeightPercent::MIN), 288.0);
+        // Never above the shipped height and never above 100%.
+        assert_eq!(
+            hero_height(800.0, LayoutHeightPercent::MAX),
+            hero_height(800.0, LayoutHeightPercent::DEFAULT)
+        );
+    }
+
+    #[test]
+    fn a_shrunk_hero_drops_overview_lines_only_below_the_shipped_height() {
+        assert_eq!(hero_overview_lines(HERO_HEIGHT), 3);
+        assert_eq!(hero_overview_lines(HERO_HEIGHT_MAX), 3);
+        assert_eq!(hero_overview_lines(HERO_HEIGHT - 1.0), 2);
+        assert_eq!(hero_overview_lines(300.0), 2);
+        assert_eq!(hero_overview_lines(299.0), 1);
+        assert_eq!(hero_overview_lines(HERO_MIN_USABLE_HEIGHT), 1);
+    }
 
     fn episode_card(id: &str, progress: Option<f32>) -> HomeCard {
         let mut dto = BaseItemDto {
@@ -1522,13 +1648,78 @@ mod tests {
             episode_card("unstarted", None),
             episode_card("zero-progress", Some(0.0)),
         ];
-        let visible = visible_row_cards(HomeRowKind::NextUp, &cards, &BTreeSet::new());
+        let suppression = HomeSuppression::default();
+        let visible = visible_row_cards(HomeRowKind::NextUp, &cards, &suppression);
         let ids: Vec<&str> = visible.iter().map(|c| c.media.id.as_str()).collect();
         assert_eq!(ids, vec!["unstarted", "zero-progress"]);
 
-        let combined = combined_home_cards(&[], &cards, false, true, &BTreeSet::new());
+        let combined = combined_home_cards(&[], &cards, false, true, &suppression);
         let combined_ids: Vec<&str> = combined.iter().map(|c| c.media.id.as_str()).collect();
         assert_eq!(combined_ids, vec!["unstarted", "zero-progress"]);
+    }
+
+    #[test]
+    fn item_and_series_suppressions_filter_their_cards() {
+        let movie_dto = BaseItemDto {
+            id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            name: "Film".to_owned(),
+            item_type: Some("Movie".to_owned()),
+            ..BaseItemDto::default()
+        };
+        let series_dto = BaseItemDto {
+            id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned(),
+            name: "Pilot".to_owned(),
+            item_type: Some("Episode".to_owned()),
+            series_id: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+            ..BaseItemDto::default()
+        };
+        let cards = vec![card_from_item(movie_dto), card_from_item(series_dto)];
+
+        let mut suppression = HomeSuppression::default();
+        suppression
+            .items
+            .insert("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned());
+        let visible = visible_row_cards(HomeRowKind::ContinueWatching, &cards, &suppression);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].media.id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+
+        suppression
+            .series
+            .insert("11111111-1111-4111-8111-111111111111".to_owned());
+        assert!(visible_row_cards(HomeRowKind::ContinueWatching, &cards, &suppression).is_empty());
+    }
+
+    #[test]
+    fn a_ready_row_collapses_only_when_every_card_is_filtered() {
+        let cards = vec![episode_card("00000000-0000-4000-8000-000000000001", None)];
+        let mut suppression = HomeSuppression::default();
+        suppression
+            .items
+            .insert("00000000-0000-4000-8000-000000000001".to_owned());
+        assert!(home_row_is_hidden(
+            HomeRowKind::ContinueWatching,
+            &cards,
+            &suppression,
+            &RowStatus::Ready,
+        ));
+        assert!(!home_row_is_hidden(
+            HomeRowKind::ContinueWatching,
+            &cards,
+            &suppression,
+            &RowStatus::Failed("offline".to_owned()),
+        ));
+        assert!(!home_row_is_hidden(
+            HomeRowKind::LatestMovies,
+            &cards,
+            &suppression,
+            &RowStatus::Ready,
+        ));
+        assert!(!home_row_is_hidden(
+            HomeRowKind::ContinueWatching,
+            &cards,
+            &HomeSuppression::default(),
+            &RowStatus::Ready,
+        ));
     }
 
     #[test]

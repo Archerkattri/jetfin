@@ -55,7 +55,12 @@
     Language="1033"
     Scope="perUserOrMachine">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Jellyfin Kattri is already installed." />
+    <!-- Same-version rebuilds get a new product code, so without
+         AllowSameVersionUpgrades the old product is not detected and both copies
+         stay installed. Older versions still block the install. -->
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of Jellyfin Kattri is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- One icon serves the Add/Remove Programs entry and the Start menu shortcut. -->

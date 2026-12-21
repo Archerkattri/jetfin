@@ -172,6 +172,21 @@ try {
         'raw application logs are not copied into QA evidence'
     Assert-Test (($script:mockNotes -join "`n") -notmatch 'https?://|token-value|offline-password') `
         'diagnostic log summaries contain no URL or credential data'
+    Assert-Equal 1 (Get-QaDiagnosticMarkerCount (Join-Path $logQaDirectory 'debug.log')) `
+        'real ERROR line is counted as a diagnostic marker'
+    $benignLog = Join-Path $logQaDirectory 'benign.log'
+    [System.IO.File]::WriteAllText(
+        $benignLog,
+        ("server_check_error=None catalog_error=None playback_error=None start_error=None`n" +
+            "mpv read Volume: 100 error=0`n"))
+    Assert-Equal 0 (Get-QaDiagnosticMarkerCount $benignLog) `
+        'benign state dumps and error=0 replies are not counted as markers'
+    $failedLog = Join-Path $logQaDirectory 'failed.log'
+    [System.IO.File]::WriteAllText(
+        $failedLog,
+        ("mpv read Volume: error=-5`nthread panic at probe`n"))
+    Assert-Equal 2 (Get-QaDiagnosticMarkerCount $failedLog) `
+        'nonzero mpv errors and panics are counted as markers'
 
     $script:qaDirectory = $null
     $script:appProcess = $null

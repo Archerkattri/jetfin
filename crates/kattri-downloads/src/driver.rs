@@ -3,7 +3,8 @@
 //! The driver never sets a job state directly. Every change goes through
 //! `DownloadJob` methods, and every response is turned into a `RangeResponse` and
 //! handed to `handle_response`. Bytes are written and persisted through
-//! `fs::persist_chunk`, so the durable offset moves only after fsync.
+//! `fs::persist_chunk` in coalesced batches, so the durable offset moves only after
+//! fsync and a snapshot checkpoint never records more than the synced bytes.
 //!
 //! Credentials: the auth header is passed in per call as [`RequestAuth`]. It is never
 //! stored on the job, the transfer or the file system. The URL is kept in memory only;
@@ -43,15 +44,28 @@ use reqwest::Url;
 use reqwest::header::{self, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 
-use crate::fs::{ChunkError, FsError, TempFile, TempStore, check_free_space, persist_chunk};
+use crate::fs::{
+    ChunkError, FsError, QuarantineOutcome, QuarantineStore, TempFile, TempStore, check_free_space,
+    persist_chunk,
+};
 use crate::messages::Notice;
 use crate::persist::{self, PersistedDownload};
-use crate::verify::{ServerChecksum, Verification, VerifyError, verify_file};
+use crate::verify::{
+    ContentDigest, ServerChecksum, Verification, VerifyError, verify_file_with_digest,
+};
 
-/// Flush at least every 256 KiB written.
+/// Early progress checkpoint unit. The first 512 KiB stay at this cadence so a freshly
+/// started download becomes resumable quickly.
 pub const SYNC_CHUNK_BYTES: usize = 256 * 1024;
+/// Once early progress is checkpointed, coalesce data syncs and metadata checkpoints to
+/// at most one batch per this many bytes.
+pub const SYNC_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes of early progress checkpointed at the `sync_chunk_bytes` cadence.
+const SYNC_EARLY_BYTES: u64 = 2 * SYNC_CHUNK_BYTES as u64;
 /// Flush at least every 2 seconds while bytes are arriving.
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(2);
+/// Poll interval for pause while a request or response body is idle.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Network-level attempts per call before the download fails.
 pub const MAX_NETWORK_ATTEMPTS: u32 = 3;
 /// Base backoff between network attempts; multiplied by the attempt number.
@@ -143,7 +157,10 @@ pub struct DriverConfig {
     pub store: TempStore,
     pub max_network_attempts: u32,
     pub retry_backoff: Duration,
+    /// Unit used for early progress checkpoints and small writes.
     pub sync_chunk_bytes: usize,
+    /// Coalesced data-sync and snapshot-checkpoint cadence after early progress.
+    pub sync_batch_bytes: usize,
     pub sync_interval: Duration,
     /// When set, the job snapshot is saved here after every durable advance and the
     /// record is removed on commit.
@@ -153,11 +170,19 @@ pub struct DriverConfig {
     /// Production leaves this `None`; tests use it to prove recovery is never cleared before
     /// a durable result.
     pub terminal_checkpoint_fault: Option<Arc<dyn TerminalCheckpointFault>>,
+    /// Diagnostic hook: when set, called before each non-terminal snapshot write.
+    /// Returning `true` forces that write to fail as if the disk refused it. Production
+    /// leaves this `None`; tests use it to prove a refused checkpoint keeps recovery state.
+    pub checkpoint_fault: Option<Arc<dyn TerminalCheckpointFault>>,
     /// When set, a fresh temp file is refused if the volume cannot hold the full body.
     pub disk_space: Option<Arc<dyn DiskSpace + Send + Sync>>,
     /// Manifest file the app writes for this download. The driver only deletes it, and
     /// only when the download fails (see [`remove_failed_record`]).
     pub manifest_path: Option<PathBuf>,
+    /// When set, a corrupt partial file is copied here before its failed record is
+    /// cleaned up. Only a checksum mismatch and a damaged partial file are quarantined;
+    /// a missing checksum, a transport failure and a storage error are not corruption.
+    pub quarantine: Option<QuarantineStore>,
 }
 
 impl DriverConfig {
@@ -180,11 +205,14 @@ impl DriverConfig {
             max_network_attempts: MAX_NETWORK_ATTEMPTS,
             retry_backoff: RETRY_BACKOFF,
             sync_chunk_bytes: SYNC_CHUNK_BYTES,
+            sync_batch_bytes: SYNC_BATCH_BYTES,
             sync_interval: SYNC_INTERVAL,
             snapshot_path: None,
             disk_space: None,
             manifest_path: None,
             terminal_checkpoint_fault: None,
+            checkpoint_fault: None,
+            quarantine: None,
         })
     }
 }
@@ -514,9 +542,15 @@ pub struct Transfer {
     progress: TransferProgress,
     checksum: Option<ServerChecksum>,
     verification: Option<Verification>,
+    /// Local SHA-256 of the committed bytes, computed in the verification pass. It is not a
+    /// server checksum and never changes `verification`.
+    content_digest: Option<ContentDigest>,
     /// Absolute offset just past the last byte the current response promised. Used to tell a
     /// legal short range (ask for the next one) from a truncated body (network failure).
     response_end: Option<u64>,
+    /// The durable bytes were found shorter than recorded. The next restart quarantines
+    /// the damaged temp file instead of discarding it.
+    quarantine_restart: bool,
 }
 
 enum Step {
@@ -548,7 +582,9 @@ impl Transfer {
             progress: Default::default(),
             checksum: None,
             verification: None,
+            content_digest: None,
             response_end: None,
+            quarantine_restart: false,
         }
     }
 
@@ -571,7 +607,9 @@ impl Transfer {
             progress: Default::default(),
             checksum: None,
             verification: None,
+            content_digest: None,
             response_end: None,
+            quarantine_restart: false,
         }
     }
 
@@ -594,6 +632,12 @@ impl Transfer {
     /// Verification status after `Committed` (`None` before commit).
     pub fn verification(&self) -> Option<Verification> {
         self.verification
+    }
+
+    /// Local SHA-256 of the committed bytes (`None` before commit or when verification
+    /// failed). It is separate from [`Self::verification`] and is never filled from an ETag.
+    pub fn content_digest(&self) -> Option<&ContentDigest> {
+        self.content_digest.as_ref()
     }
 
     /// The notice for the current attempt, if any. At most one per attempt.
@@ -623,29 +667,29 @@ impl Transfer {
             if cfg.snapshot_path.is_some() {
                 let record =
                     PersistedDownload::capture(self.job.snapshot(), self.temp_name.as_deref());
-                if self.save_terminal(cfg, &record) {
-                    let _ = remove_failed_record(
-                        &cfg.store,
-                        self.temp_name.as_deref(),
-                        None,
-                        cfg.manifest_path.as_deref(),
-                    );
+                if !self.save_terminal(cfg, &record) {
+                    // A failed failure-checkpoint leaves the previous record and bytes intact.
+                    return outcome;
                 }
-                // A failed failure-checkpoint leaves the previous record and bytes intact.
-            } else {
-                let _ = remove_failed_record(
-                    &cfg.store,
-                    self.temp_name.as_deref(),
-                    None,
-                    cfg.manifest_path.as_deref(),
-                );
             }
+            // Only a proven checksum mismatch is known corruption. A missing checksum
+            // commits as unverified, and a transport or storage failure keeps the normal
+            // cleanup: those bytes are not known to be bad.
+            let quarantined = matches!(outcome, Outcome::Failed(FailureReason::ChecksumMismatch))
+                && self.quarantine_corrupt(cfg);
+            let temp_name = if quarantined {
+                None
+            } else {
+                self.temp_name.as_deref()
+            };
+            let _ = remove_failed_record(&cfg.store, temp_name, None, cfg.manifest_path.as_deref());
         }
         outcome
     }
 
     async fn run_attempts(&mut self, cfg: &DriverConfig, auth: Option<&RequestAuth>) -> Outcome {
         self.notice = None;
+        self.quarantine_restart = false;
         match self.job.snapshot().state {
             DownloadState::Queued => {}
             DownloadState::Paused => {
@@ -658,10 +702,16 @@ impl Transfer {
                     return self.fail(FailureReason::InvalidState);
                 }
             }
+            DownloadState::Verifying => {
+                if self.job.restart_verification().is_err() {
+                    return self.fail(FailureReason::InvalidState);
+                }
+            }
             _ => return self.fail(FailureReason::InvalidState),
         }
 
         let mut network_failures = 0u32;
+        let mut last_failed_offset: Option<u64> = None;
         loop {
             let step = if self.stop.load(Ordering::SeqCst) {
                 self.pause(cfg)
@@ -676,8 +726,35 @@ impl Transfer {
                     return outcome;
                 }
                 Step::Interrupted => {
+                    let offset = self.job.snapshot().durable_offset;
+                    if last_failed_offset.is_some_and(|previous| offset > previous) {
+                        network_failures = 0;
+                    }
+                    last_failed_offset = Some(offset);
                     network_failures += 1;
                     if network_failures >= cfg.max_network_attempts {
+                        // A complete body is never discarded for a network failure. Keep it
+                        // paused at the full offset so a later resume can re-verify and
+                        // commit it instead of downloading it again.
+                        let complete = {
+                            let snapshot = self.job.snapshot();
+                            snapshot.durable_offset > 0
+                                && snapshot.expected_total_length == Some(snapshot.durable_offset)
+                        };
+                        if complete {
+                            // A failed checkpoint must not turn the complete body into a
+                            // terminal failure: the previous durable record still describes
+                            // it, and `run` would otherwise replace that record and delete
+                            // the bytes once a later terminal write succeeds.
+                            let paused = self.job.clone();
+                            return match self.checkpoint(cfg) {
+                                Ok(()) => Outcome::Paused,
+                                Err(outcome) => {
+                                    self.job = paused;
+                                    outcome
+                                }
+                            };
+                        }
                         return self.fail(FailureReason::NetworkExhausted);
                     }
                     if self.job.resume().is_err() {
@@ -713,8 +790,14 @@ impl Transfer {
                         temp = Some(file);
                         range_from = Some(offset);
                     }
-                    Err(FsError::Missing | FsError::LengthMismatch { .. }) => {
-                        // Partial file lost or damaged: send a full GET.
+                    Err(FsError::Missing) => {
+                        // Partial file lost: send a full GET.
+                        self.set_notice(Notice::LocalBytesLost);
+                    }
+                    Err(FsError::LengthMismatch { .. }) => {
+                        // Partial file damaged: the restart quarantines it instead of
+                        // silently deleting it.
+                        self.quarantine_restart = true;
                         self.set_notice(Notice::LocalBytesLost);
                     }
                     Err(_) => return Step::Done(self.fail(FailureReason::Storage)),
@@ -762,7 +845,12 @@ impl Transfer {
                         .content_length()
                         .or(self.job.snapshot().expected_total_length);
                     match self.stream_body(cfg, response, fresh).await {
-                        Step::Continue => continue,
+                        Step::Continue => {
+                            if let Err(error) = self.job.begin_negotiation() {
+                                return Step::Done(self.fail(FailureReason::Model(error)));
+                            }
+                            continue;
+                        }
                         step => return step,
                     }
                 }
@@ -787,6 +875,9 @@ impl Transfer {
                         Ok(RangeDecision::Append { .. }) => {
                             let file = match temp.take() {
                                 Some(file) => file,
+                                None if start > 0 => {
+                                    return Step::Done(self.fail(FailureReason::Storage));
+                                }
                                 None => match self.start_fresh(cfg) {
                                     Ok(file) => file,
                                     Err(outcome) => return Step::Done(outcome),
@@ -794,7 +885,12 @@ impl Transfer {
                             };
                             self.response_end = Some(end_inclusive.saturating_add(1));
                             match self.stream_body(cfg, response, file).await {
-                                Step::Continue => continue,
+                                Step::Continue => {
+                                    if let Err(error) = self.job.begin_negotiation() {
+                                        return Step::Done(self.fail(FailureReason::Model(error)));
+                                    }
+                                    continue;
+                                }
                                 step => return step,
                             }
                         }
@@ -874,13 +970,18 @@ impl Transfer {
             request = request.header(auth.name.clone(), auth.value.clone());
         }
         let mut send = Box::pin(request.send());
+        let mut stop_poll = Box::pin(tokio::time::sleep(IDLE_POLL_INTERVAL));
         let response = loop {
             tokio::select! {
+                biased;
                 result = &mut send => break result.map_err(|_| SendError::Network)?,
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                () = stop_poll.as_mut() => {
                     if self.stop.load(Ordering::SeqCst) {
                         return Err(SendError::Paused);
                     }
+                    stop_poll
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + IDLE_POLL_INTERVAL);
                 }
             }
         };
@@ -901,9 +1002,12 @@ impl Transfer {
     ) -> Step {
         let mut pending: Vec<u8> = Vec::new();
         let mut last_sync = Instant::now();
+        let mut idle_poll = Box::pin(tokio::time::sleep(IDLE_POLL_INTERVAL));
         loop {
             if self.stop.load(Ordering::SeqCst) {
-                if let Err(outcome) = self.persist_pending(&mut temp, &mut pending, cfg, true) {
+                // Flush and record the tail as data, then pause and write one Paused
+                // checkpoint instead of a Queued checkpoint followed by a Paused one.
+                if let Err(outcome) = self.flush_pending_batch(&mut temp, &mut pending) {
                     return Step::Done(outcome);
                 }
                 return match self.job.pause() {
@@ -915,14 +1019,23 @@ impl Transfer {
                 };
             }
             if !pending.is_empty() && last_sync.elapsed() >= cfg.sync_interval {
-                if let Err(outcome) = self.persist_pending(&mut temp, &mut pending, cfg, true) {
+                if let Err(outcome) = self.flush_pending_batch(&mut temp, &mut pending) {
+                    return Step::Done(outcome);
+                }
+                if let Err(outcome) = self.checkpoint(cfg) {
                     return Step::Done(outcome);
                 }
                 last_sync = Instant::now();
             }
             let next_chunk = tokio::select! {
+                biased;
                 result = response.chunk() => Some(result),
-                _ = tokio::time::sleep(Duration::from_millis(50)) => None,
+                () = idle_poll.as_mut() => {
+                    idle_poll
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + IDLE_POLL_INTERVAL);
+                    None
+                }
             };
             let Some(next_chunk) = next_chunk else {
                 // A pause request must be observed even when the server has stalled
@@ -932,9 +1045,13 @@ impl Transfer {
             match next_chunk {
                 Ok(Some(bytes)) => {
                     pending.extend_from_slice(&bytes);
-                    if pending.len() >= cfg.sync_chunk_bytes {
-                        if let Err(outcome) =
-                            self.persist_pending(&mut temp, &mut pending, cfg, false)
+                    let unit = next_sync_unit(
+                        self.job.snapshot().durable_offset,
+                        cfg.sync_chunk_bytes,
+                        cfg.sync_batch_bytes,
+                    );
+                    if u64::try_from(pending.len()).is_ok_and(|len| len >= unit) {
+                        if let Err(outcome) = self.persist_ready_units(&mut temp, &mut pending, cfg)
                         {
                             return Step::Done(outcome);
                         }
@@ -946,7 +1063,11 @@ impl Transfer {
                 Err(_) => return self.interrupted(),
             }
         }
-        if let Err(outcome) = self.persist_pending(&mut temp, &mut pending, cfg, true) {
+        let had_pending = !pending.is_empty();
+        if let Err(outcome) = self.flush_pending_batch(&mut temp, &mut pending) {
+            return Step::Done(outcome);
+        }
+        if had_pending && let Err(outcome) = self.checkpoint(cfg) {
             return Step::Done(outcome);
         }
         drop(temp);
@@ -998,12 +1119,22 @@ impl Transfer {
             return Step::Done(self.fail(FailureReason::Storage));
         };
         let path = cfg.store.dir().join(name);
-        match verify_file(&path, self.checksum.as_ref()) {
-            Ok(verification) => self.verification = Some(verification),
+        let expected_len = self.job.snapshot().durable_offset;
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.len() == expected_len => {}
+            _ => return Step::Done(self.fail(FailureReason::Storage)),
+        }
+        match verify_file_with_digest(&path, self.checksum.as_ref()) {
+            Ok(evidence) => {
+                self.verification = Some(evidence.verification);
+                self.content_digest = Some(evidence.content_digest);
+            }
             Err(VerifyError::Mismatch) => {
                 return Step::Done(self.fail(FailureReason::ChecksumMismatch));
             }
-            Err(VerifyError::Io(_)) => return Step::Done(self.fail(FailureReason::Storage)),
+            Err(VerifyError::InvalidDigest(_) | VerifyError::Io(_)) => {
+                return Step::Done(self.fail(FailureReason::Storage));
+            }
         }
         let mut committed = self.job.clone();
         if let Err(error) = committed.commit_verified() {
@@ -1022,18 +1153,30 @@ impl Transfer {
         Step::Done(Outcome::Committed)
     }
 
-    /// Writes and syncs pending bytes in 256 KiB pieces. `all` also writes a short tail.
-    fn persist_pending(
+    /// Persists complete durability units in `pending`: each unit is one write, one data
+    /// fsync, one durable-offset advance and one snapshot checkpoint. Any short tail stays
+    /// buffered for the next unit, timer, pause or completion flush.
+    fn persist_ready_units(
         &mut self,
         temp: &mut TempFile,
         pending: &mut Vec<u8>,
         cfg: &DriverConfig,
-        all: bool,
     ) -> Result<(), Outcome> {
-        let chunk = cfg.sync_chunk_bytes.max(1);
         let mut written = 0usize;
-        while written < pending.len() && (all || pending.len() - written >= chunk) {
-            let end = (written + chunk).min(pending.len());
+        loop {
+            let remaining = pending.len() - written;
+            let unit = next_sync_unit(
+                self.job.snapshot().durable_offset,
+                cfg.sync_chunk_bytes,
+                cfg.sync_batch_bytes,
+            );
+            let Ok(unit) = usize::try_from(unit) else {
+                break;
+            };
+            if remaining < unit {
+                break;
+            }
+            let end = written + unit;
             match persist_chunk(temp, &mut self.job, &pending[written..end]) {
                 Ok(()) => {
                     written = end;
@@ -1052,6 +1195,21 @@ impl Transfer {
         Ok(())
     }
 
+    /// Writes and syncs every pending byte as one batch. The caller checkpoints once at
+    /// the state that follows (Paused, Queued or terminal).
+    fn flush_pending_batch(
+        &mut self,
+        temp: &mut TempFile,
+        pending: &mut Vec<u8>,
+    ) -> Result<(), Outcome> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let result = persist_chunk(temp, &mut self.job, pending);
+        pending.clear();
+        result.map_err(|error| self.map_chunk_error(error))
+    }
+
     fn map_chunk_error(&mut self, error: ChunkError) -> Outcome {
         let reason = match error {
             ChunkError::Io(error) if error.kind() == std::io::ErrorKind::StorageFull => {
@@ -1063,12 +1221,21 @@ impl Transfer {
         self.fail(reason)
     }
 
-    /// Start a new empty temp file, discarding the previous one by name.
+    /// Start a new empty temp file. A previous file that was found damaged is
+    /// quarantined; any other previous file is discarded by name.
     fn start_fresh(&mut self, cfg: &DriverConfig) -> Result<TempFile, Outcome> {
-        if let Some(old) = self.temp_name.take()
-            && cfg.store.discard_named(&old).is_err()
-        {
-            return Err(self.fail(FailureReason::Storage));
+        if let Some(old) = self.temp_name.take() {
+            let damaged = std::mem::take(&mut self.quarantine_restart);
+            let quarantined = damaged
+                && cfg.quarantine.as_ref().is_some_and(|quarantine| {
+                    matches!(
+                        quarantine.quarantine(&cfg.store, &old),
+                        Ok(QuarantineOutcome::Kept(_) | QuarantineOutcome::Missing)
+                    )
+                });
+            if !quarantined && cfg.store.discard_named(&old).is_err() {
+                return Err(self.fail(FailureReason::Storage));
+            }
         }
         if cfg.store.ensure_dir().is_err() {
             return Err(self.fail(FailureReason::Storage));
@@ -1108,6 +1275,13 @@ impl Transfer {
         let Some(path) = cfg.snapshot_path.as_deref() else {
             return Ok(());
         };
+        if cfg
+            .checkpoint_fault
+            .as_deref()
+            .is_some_and(|fault| fault.checkpoint())
+        {
+            return Err(self.fail(FailureReason::Storage));
+        }
         let record = PersistedDownload::capture(self.job.snapshot(), self.temp_name.as_deref());
         match persist::save(path, &record) {
             Ok(()) => {
@@ -1143,6 +1317,19 @@ impl Transfer {
         }
     }
 
+    /// Copies the temp file of a known-corrupt download into quarantine. Returns whether
+    /// the bytes are handled (kept or already gone) and must not be deleted.
+    fn quarantine_corrupt(&self, cfg: &DriverConfig) -> bool {
+        let (Some(quarantine), Some(name)) = (cfg.quarantine.as_ref(), self.temp_name.as_deref())
+        else {
+            return false;
+        };
+        matches!(
+            quarantine.quarantine(&cfg.store, name),
+            Ok(QuarantineOutcome::Kept(_) | QuarantineOutcome::Missing)
+        )
+    }
+
     /// Moves the job to Failed (resuming first if paused) and returns the outcome.
     fn fail(&mut self, reason: FailureReason) -> Outcome {
         if self.job.snapshot().state == DownloadState::Paused {
@@ -1150,6 +1337,30 @@ impl Transfer {
         }
         let _ = self.job.fail();
         Outcome::Failed(reason)
+    }
+}
+
+/// Size of the next complete durability unit at `durable_offset`.
+///
+/// Early progress keeps the existing `sync_chunk_bytes` cadence up to
+/// [`SYNC_EARLY_BYTES`] so a new download becomes resumable quickly. Once past that,
+/// units end on `sync_batch_bytes` boundaries: one data fsync and one metadata snapshot
+/// cover the whole batch instead of repeating both for every small chunk.
+fn next_sync_unit(durable_offset: u64, sync_chunk_bytes: usize, sync_batch_bytes: usize) -> u64 {
+    let chunk = u64::try_from(sync_chunk_bytes.max(1)).unwrap_or(u64::MAX);
+    let batch = u64::try_from(sync_batch_bytes.max(1)).unwrap_or(u64::MAX);
+    if durable_offset < SYNC_EARLY_BYTES && batch > chunk {
+        let next_chunk = (durable_offset / chunk + 1).saturating_mul(chunk);
+        let target = next_chunk.min(SYNC_EARLY_BYTES);
+        if target > durable_offset {
+            return target - durable_offset;
+        }
+    }
+    let remainder = durable_offset % batch;
+    if remainder == 0 {
+        batch
+    } else {
+        batch - remainder
     }
 }
 
@@ -1536,6 +1747,58 @@ mod redirect_tests {
             &original,
             &url("http://media.example/Items/a/Download")
         ));
+    }
+}
+
+#[cfg(test)]
+mod durability_boundary_tests {
+    use super::{SYNC_BATCH_BYTES, SYNC_CHUNK_BYTES, SYNC_EARLY_BYTES, next_sync_unit};
+
+    #[test]
+    fn default_cadence_keeps_early_progress_then_batches_on_megabyte_boundaries() {
+        assert_eq!(
+            next_sync_unit(0, SYNC_CHUNK_BYTES, SYNC_BATCH_BYTES),
+            SYNC_CHUNK_BYTES as u64
+        );
+        assert_eq!(
+            next_sync_unit(SYNC_CHUNK_BYTES as u64, SYNC_CHUNK_BYTES, SYNC_BATCH_BYTES),
+            SYNC_CHUNK_BYTES as u64
+        );
+        assert_eq!(
+            next_sync_unit(SYNC_EARLY_BYTES, SYNC_CHUNK_BYTES, SYNC_BATCH_BYTES),
+            SYNC_BATCH_BYTES as u64 - SYNC_EARLY_BYTES
+        );
+        assert_eq!(
+            next_sync_unit(SYNC_BATCH_BYTES as u64, SYNC_CHUNK_BYTES, SYNC_BATCH_BYTES),
+            SYNC_BATCH_BYTES as u64
+        );
+        assert_eq!(
+            next_sync_unit(
+                SYNC_BATCH_BYTES as u64 + 1,
+                SYNC_CHUNK_BYTES,
+                SYNC_BATCH_BYTES
+            ),
+            SYNC_BATCH_BYTES as u64 - 1
+        );
+    }
+
+    #[test]
+    fn custom_smaller_chunk_keeps_early_units_and_custom_batch_afterwards() {
+        let chunk = 64 * 1024;
+        let batch = 1024 * 1024;
+        assert_eq!(next_sync_unit(0, chunk, batch), chunk as u64);
+        assert_eq!(next_sync_unit(448 * 1024, chunk, batch), chunk as u64);
+        assert_eq!(next_sync_unit(512 * 1024, chunk, batch), 512 * 1024);
+        assert_eq!(next_sync_unit(batch as u64, chunk, batch), batch as u64);
+    }
+
+    #[test]
+    fn batch_not_larger_than_chunk_uses_the_batch_boundary_from_zero() {
+        let chunk = 256 * 1024;
+        let batch = 128 * 1024;
+        assert_eq!(next_sync_unit(0, chunk, batch), batch as u64);
+        assert_eq!(next_sync_unit(64 * 1024, chunk, batch), 64 * 1024);
+        assert_eq!(next_sync_unit(0, 0, 0), 1);
     }
 }
 

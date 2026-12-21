@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use kattri_settings::{
     AspectMode, AudioOutput, CURRENT_SCHEMA_VERSION, ChannelLayout, DecodeMode, HdrPreference,
-    ImageFormat, InterfaceSize, LibraryArtworkSize, LibraryLayout, LoadWarning, LogDetail,
-    SeriesLanguageSetting, Settings, SettingsError, SyncMode, ThemePreset,
+    ImageFormat, InterfaceScale, InterfaceSize, LibraryArtworkSize, LibraryLayout, LoadWarning,
+    LogDetail, SeriesLanguageSetting, Settings, SettingsError, SyncMode, ThemePreset,
     TitleSubtitleStyleSetting, WindowGeometry, load, load_with_report, save, to_toml_string,
 };
 
@@ -535,6 +535,14 @@ fn previous_release_settings_upgrade_with_every_user_value_preserved() {
         );
         assert!(!saved.contains("hardware_decoding"), "{label}: {saved}");
         assert!(!saved.contains("skip_outro_delay_secs"), "{label}: {saved}");
+        assert!(
+            saved.contains("interface_size = \"ten-foot\""),
+            "{label}: the legacy size stays for older builds: {saved}"
+        );
+        assert!(
+            !saved.contains("interface_scale"),
+            "{label}: no continuous override is invented: {saved}"
+        );
         assert!(saved.contains("future_top_key = 1"), "{label}: {saved}");
         assert!(
             saved.contains("future_general_key = \"keep\""),
@@ -566,16 +574,133 @@ fn release_0_7_0_file_upgrades_in_place_through_the_store() {
     let loaded = load(&path).expect("0.7.0 settings load");
     assert_eq!(loaded, populated_0_7_0());
     assert_eq!(loaded.schema_version, 3);
+    assert_eq!(
+        loaded.general.effective_interface_scale(),
+        InterfaceScale::TEN_FOOT,
+        "the shipped 10-foot preset is preserved"
+    );
+    assert!(loaded.general.interface_scale.is_none());
 
     save(&path, &loaded).expect("upgrade in place");
     let rewritten = std::fs::read_to_string(&path).expect("read upgraded file");
     assert!(rewritten.contains("schema_version = 3"), "{rewritten}");
     assert!(!rewritten.contains("hardware_decoding"), "{rewritten}");
     assert!(!rewritten.contains("skip_outro_delay_secs"), "{rewritten}");
+    assert!(
+        rewritten.contains("interface_size = \"ten-foot\""),
+        "{rewritten}"
+    );
+    assert!(!rewritten.contains("interface_scale"), "{rewritten}");
     assert_eq!(
         load(&path).expect("reload upgraded in place"),
         populated_0_7_0()
     );
+}
+
+#[test]
+fn a_continuous_interface_scale_persists_next_to_the_legacy_preset() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("settings.toml");
+    let mut settings = Settings::default();
+    // The slider's value: not one of the shipped steps.
+    settings
+        .general
+        .set_interface_scale(InterfaceScale::new(1.31));
+    save(&path, &settings).expect("save the slider value");
+
+    let saved = std::fs::read_to_string(&path).expect("read saved file");
+    assert!(saved.contains("schema_version = 3"), "{saved}");
+    assert!(saved.contains("interface_size = \"large\""), "{saved}");
+    assert!(saved.contains("interface_scale = 1.31"), "{saved}");
+
+    let loaded = load(&path).expect("reload the slider value");
+    assert_eq!(
+        loaded.general.effective_interface_scale(),
+        InterfaceScale::new(1.31)
+    );
+    assert_eq!(loaded.general.interface_size, InterfaceSize::Large);
+}
+
+#[test]
+fn v3_home_item_suppressions_load_without_a_migration() {
+    let document = "schema_version = 3\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n[[home_hidden_items]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nitem_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, document).expect("write fixture");
+
+    let (loaded, warnings) =
+        load_with_report(&path).expect("v3 settings with both suppression tables load");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(loaded.home_hidden_series.len(), 1);
+    assert_eq!(loaded.home_hidden_items.len(), 1);
+    assert_eq!(
+        loaded.home_hidden_items[0].item_id,
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read fixture back"),
+        document,
+        "loading must not rewrite the file"
+    );
+
+    let saved_path = dir.path().join("saved.toml");
+    save(&saved_path, &loaded).expect("save");
+    let saved = std::fs::read_to_string(&saved_path).expect("read saved file");
+    assert!(saved.contains("[[home_hidden_items]]"), "{saved}");
+    assert_eq!(load(&saved_path).expect("reload saved file"), loaded);
+}
+
+#[test]
+fn v3_series_version_preferences_load_without_a_migration() {
+    let document = "schema_version = 3\n[[series_version_preferences]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nversion_name = \"4K HDR\"\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, document).expect("write fixture");
+
+    let (loaded, warnings) =
+        load_with_report(&path).expect("v3 settings with remembered versions load");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(loaded.series_version_preferences.len(), 1);
+    assert_eq!(loaded.series_version_preferences[0].version_name, "4K HDR");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read fixture back"),
+        document,
+        "loading must not rewrite the file"
+    );
+
+    let saved_path = dir.path().join("saved.toml");
+    save(&saved_path, &loaded).expect("save");
+    let saved = std::fs::read_to_string(&saved_path).expect("read saved file");
+    assert!(saved.contains("[[series_version_preferences]]"), "{saved}");
+    assert_eq!(load(&saved_path).expect("reload saved file"), loaded);
+}
+
+#[test]
+fn v3_series_skip_overrides_load_without_a_migration() {
+    let document = "schema_version = 3\n[[series_skip_overrides]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"kids\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nintro = \"skip\"\ncredits = \"ask\"\nintro_prompted = true\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, document).expect("write fixture");
+
+    let (loaded, warnings) = load_with_report(&path).expect("v3 settings with skip overrides load");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.schema_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(loaded.series_skip_overrides.len(), 1);
+    assert_eq!(loaded.series_skip_overrides[0].intro, "skip");
+    assert!(loaded.series_skip_overrides[0].intro_prompted);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read fixture back"),
+        document,
+        "loading must not rewrite the file"
+    );
+
+    let saved_path = dir.path().join("saved.toml");
+    save(&saved_path, &loaded).expect("save");
+    let saved = std::fs::read_to_string(&saved_path).expect("read saved file");
+    assert!(saved.contains("[[series_skip_overrides]]"), "{saved}");
+    assert_eq!(load(&saved_path).expect("reload saved file"), loaded);
 }
 
 #[test]

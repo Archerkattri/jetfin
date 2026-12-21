@@ -4,16 +4,16 @@
 //! placeholder). Only visible cards are painted; `RowResponse::visible` tells the caller
 //! which cards to lazy-load artwork for.
 
-use super::{ui_text, ui_text_args};
-use kattri_i18n::ids;
+use super::{direction, ui_text, ui_text_args};
+use kattri_i18n::{Direction, ids};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Galley, Mesh, Painter, Pos2, Rect, RichText, Role,
-    Sense, Shape, Stroke, Vec2, WidgetInfo, load::SizedTexture,
+    Align, Color32, CornerRadius, FontId, Galley, Mesh, Painter, Pos2, Rect, RichText, Role, Sense,
+    Shape, Stroke, Vec2, WidgetInfo, load::SizedTexture,
 };
 
 use super::anim::{self, EDGE_PADDING};
@@ -22,7 +22,7 @@ use crate::theme::{self, Palette};
 /// Poster height / width.
 const POSTER_ASPECT: f32 = 1.5;
 /// Corner radius of a poster.
-const POSTER_RADIUS: CornerRadius = CornerRadius::same(14);
+const POSTER_RADIUS: CornerRadius = CornerRadius::same(theme::RADIUS_CARD as u8);
 /// Vertical space reserved for the title and subtitle under each poster.
 const TEXT_BLOCK_H: f32 = 64.0;
 const TEXT_GAP: f32 = 8.0;
@@ -54,6 +54,9 @@ pub struct RowOptions {
     pub image_aspect: f32,
     pub gap: f32,
     pub palette: Palette,
+    /// Place items from the right edge and mirror pointer, drag and wheel input. The
+    /// default follows the interface language; tests set it explicitly.
+    pub direction: Direction,
 }
 
 impl Default for RowOptions {
@@ -63,6 +66,7 @@ impl Default for RowOptions {
             image_aspect: POSTER_ASPECT,
             gap: 22.0,
             palette: theme::palette(),
+            direction: direction::direction(),
         }
     }
 }
@@ -112,6 +116,8 @@ impl PosterRow {
         let card_w = opts.card_width.max(1.0);
         let gap = opts.gap.max(0.0);
         let step = card_w + gap;
+        let dir = opts.direction;
+        let rtl = dir.is_rtl();
         let poster_h = card_w * opts.image_aspect.clamp(0.5, 2.0);
         // Room above and below the poster for the focus scale to grow into.
         let pad_y = poster_h * anim::FOCUS_SCALE_MAX * 0.5;
@@ -128,8 +134,8 @@ impl PosterRow {
             let response = ui.allocate_rect(row_rect, Sense::hover());
             let rect = response.rect;
             ui.painter().text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
+                egui::pos2(direction::start_x(rect, 0.0), rect.center().y),
+                direction::start_anchor(),
                 ui_text(ids::ROW_EMPTY_NO_ITEMS),
                 FontId::proportional(16.0),
                 palette.muted,
@@ -162,7 +168,15 @@ impl PosterRow {
         if response.clicked() {
             response.request_focus();
             if let Some(pos) = response.interact_pointer_pos()
-                && let Some(index) = card_at(pos.x - rect.left(), self.offset, count, card_w, step)
+                && let Some(index) = direction::run_pointer_index_for(
+                    dir,
+                    rect,
+                    pos.x,
+                    self.offset,
+                    count,
+                    card_w,
+                    step,
+                )
             {
                 self.set_focus(index, card_w, gap, viewport_w);
                 activated = Some(index);
@@ -171,15 +185,25 @@ impl PosterRow {
         if response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.menu_card = card_at(pos.x - rect.left(), self.offset, count, card_w, step);
+            self.menu_card = direction::run_pointer_index_for(
+                dir,
+                rect,
+                pos.x,
+                self.offset,
+                count,
+                card_w,
+                step,
+            );
         }
         if response.dragged() {
-            self.offset = (self.offset - response.drag_delta().x).clamp(0.0, max_offset);
+            let delta = response.drag_delta().x;
+            self.offset = (self.offset + if rtl { delta } else { -delta }).clamp(0.0, max_offset);
             self.target = self.offset;
         }
         if response.hovered() {
             // Leave vertical wheel input to the containing page.
-            self.target -= ctx.input(|input| input.smooth_scroll_delta.x);
+            let wheel = ctx.input(|input| input.smooth_scroll_delta.x);
+            self.target += if rtl { wheel } else { -wheel };
         }
 
         // Kinetic scroll: ease the displayed offset toward the target.
@@ -213,34 +237,38 @@ impl PosterRow {
             );
             animating |= (t - goal).abs() > 1e-3;
 
-            let x = rect.left() + index as f32 * step - self.offset;
+            let x = direction::run_item_left_for(dir, rect, index, step, self.offset, card_w);
             let scale = anim::focus_scale(t);
             let poster = Rect::from_center_size(
                 Pos2::new(x + card_w / 2.0, base_y + poster_h / 2.0),
                 Vec2::new(card_w, poster_h) * scale,
             );
-            paint_poster(&painter, poster, card, t, palette);
+            paint_poster(&painter, poster, card, t, palette, rtl);
             visible_posters.push((index, poster));
 
-            let text_left = Pos2::new(x, text_y);
-            let title_galley = layout_text(
+            let halign = direction::text_align_for(dir);
+            let text_anchor = if rtl { x + card_w } else { x };
+            let text_left = Pos2::new(text_anchor, text_y);
+            let title_galley = layout_text_aligned(
                 &painter,
                 &card.title,
                 FontId::proportional(15.0),
                 palette.text,
                 card_w,
                 2,
+                halign,
             );
             let subtitle_y = title_galley.size().y + 3.0;
             painter.galley(text_left, title_galley, palette.text);
             if let Some(subtitle) = card.subtitle.as_deref() {
-                let galley = layout_text(
+                let galley = layout_text_aligned(
                     &painter,
                     subtitle,
                     FontId::proportional(12.5),
                     palette.muted,
                     card_w,
                     1,
+                    halign,
                 );
                 painter.galley(
                     text_left + Vec2::new(0.0, subtitle_y),
@@ -269,7 +297,10 @@ impl PosterRow {
         response.widget_info(move || WidgetInfo::labeled(Role::Label, true, label.clone()));
 
         let card_centers = (0..count)
-            .map(|index| rect.left() + index as f32 * step - self.offset + card_w / 2.0)
+            .map(|index| {
+                direction::run_item_left_for(dir, rect, index, step, self.offset, card_w)
+                    + card_w / 2.0
+            })
             .collect();
         RowResponse {
             activated,
@@ -292,18 +323,15 @@ impl PosterRow {
     }
 }
 
-/// Index of the card under `x` (relative to the row's left edge), given the displayed offset.
-fn card_at(x: f32, offset: f32, count: usize, card_w: f32, step: f32) -> Option<usize> {
-    let content = x + offset;
-    if content < 0.0 {
-        return None;
-    }
-    let index = (content / step).floor() as usize;
-    let within = content - index as f32 * step;
-    (index < count && within <= card_w).then_some(index)
-}
-
-fn paint_poster(painter: &Painter, rect: Rect, card: &RowCard, t: f32, palette: Palette) {
+/// Index of the card under `x` (relative to the row's start edge), given the displayed
+fn paint_poster(
+    painter: &Painter,
+    rect: Rect,
+    card: &RowCard,
+    t: f32,
+    palette: Palette,
+    rtl: bool,
+) {
     match card.image {
         Some(texture) => {
             let uv = cover_uv(texture.size, rect.size());
@@ -340,14 +368,22 @@ fn paint_poster(painter: &Painter, rect: Rect, card: &RowCard, t: f32, palette: 
         );
         let round = CornerRadius::same(2);
         painter.rect_filled(track, round, Color32::from_black_alpha(150));
-        let fill = Rect::from_min_size(track.min, Vec2::new(track.width() * progress, bar_h));
+        let fill_width = track.width() * progress;
+        let fill = if rtl {
+            Rect::from_min_size(
+                Pos2::new(track.right() - fill_width, track.top()),
+                Vec2::new(fill_width, bar_h),
+            )
+        } else {
+            Rect::from_min_size(track.min, Vec2::new(fill_width, bar_h))
+        };
         painter.rect_filled(fill, round, palette.accent);
     }
     if t > 0.05 {
         painter.rect_stroke(
             rect.expand(3.0 * t),
             CornerRadius::same(POSTER_RADIUS.nw + 3),
-            Stroke::new(2.0 * t, palette.focus),
+            Stroke::new(theme::FOCUS_RING_WIDTH * t, palette.focus),
             egui::StrokeKind::Outside,
         );
     }
@@ -406,7 +442,22 @@ pub(super) fn layout_text(
     width: f32,
     max_rows: usize,
 ) -> Arc<Galley> {
+    layout_text_aligned(painter, text, font, color, width, max_rows, Align::LEFT)
+}
+
+/// [`layout_text`] with an explicit paragraph alignment. Right-aligned text is anchored at
+/// its right edge: pass the right edge as the galley position.
+pub(super) fn layout_text_aligned(
+    painter: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+    max_rows: usize,
+    halign: Align,
+) -> Arc<Galley> {
     let mut job = LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.halign = halign;
     job.wrap.max_rows = max_rows.max(1);
     job.wrap.break_anywhere = max_rows <= 1;
     painter.layout_job(job)
@@ -484,18 +535,74 @@ mod tests {
     }
 
     #[test]
-    fn card_at_maps_pointer_to_slots_and_gaps() {
-        // card_w 200, gap 24 -> step 224; the content starts at the row's own left edge.
-        assert_eq!(card_at(10.0, 0.0, 5, 200.0, 224.0), Some(0));
-        assert_eq!(card_at(199.0, 0.0, 5, 200.0, 224.0), Some(0));
-        // In the gap between card 0 (ends at 200) and card 1 (starts at 224).
-        assert_eq!(card_at(210.0, 0.0, 5, 200.0, 224.0), None);
-        assert_eq!(card_at(215.0, 0.0, 5, 200.0, 224.0), None);
-        assert_eq!(card_at(224.0 + 5.0, 0.0, 5, 200.0, 224.0), Some(1));
-        // Offset shifts the hit test.
-        assert_eq!(card_at(10.0, 224.0, 5, 200.0, 224.0), Some(1));
-        assert_eq!(card_at(4.0 * 224.0 + 10.0, 0.0, 5, 200.0, 224.0), Some(4));
-        assert_eq!(card_at(5.0 * 224.0 + 10.0, 0.0, 5, 200.0, 224.0), None);
+    fn rtl_row_centers_descend_with_the_index() {
+        let ctx = egui::Context::default();
+        let cards: Vec<_> = (0..6)
+            .map(|n| RowCard {
+                id: n.to_string(),
+                title: "A deliberately long card title that wraps".to_owned(),
+                accessible_name: None,
+                subtitle: None,
+                progress: None,
+                image: None,
+            })
+            .collect();
+        let mut row = PosterRow::default();
+        let mut centers = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let response = row.show(
+                    ui,
+                    "RTL",
+                    &cards,
+                    &RowOptions {
+                        direction: Direction::Rtl,
+                        ..RowOptions::default()
+                    },
+                );
+                centers = response.card_centers;
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(centers.len(), cards.len());
+        assert!(
+            centers.windows(2).all(|pair| pair[0] > pair[1]),
+            "index order must run right to left: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn long_rtl_titles_stay_within_the_card_width() {
+        let ctx = egui::Context::default();
+        let long = "A very long pseudo-localized title ".repeat(6);
+        let mut width = f32::NAN;
+        let mut rows = 0;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let galley = layout_text_aligned(
+                    ui.painter(),
+                    &long,
+                    FontId::proportional(15.0),
+                    Color32::WHITE,
+                    190.0,
+                    2,
+                    Align::RIGHT,
+                );
+                width = galley.size().x;
+                rows = galley.rows.len();
+            },
+        );
+        output.textures_delta.clear();
+        assert!(width <= 190.5, "title must wrap inside the card: {width}");
+        assert!(rows <= 2, "title must elide after two rows: {rows}");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! The details page's Media info section: what one media source holds, in a few lines.
 //! Built from the PlaybackInfo the page already has. The file path is never shown.
 
-use jellyfin_api::{MediaSourceInfo, MediaStreamInfo};
+use jellyfin_api::{DeviceProfile, MediaSourceInfo, MediaStreamInfo, PlaybackInfoResponse};
+use kattri_client_core::playback_plan::{PlaybackSelection, playback_info_candidates_for_profile};
 
 /// One line for the source itself, then one per stream, in server order.
 pub(crate) fn summary_lines(source: &MediaSourceInfo) -> Vec<String> {
@@ -54,6 +55,68 @@ pub(crate) fn version_label(source: &MediaSourceInfo, index: usize) -> String {
     } else {
         parts.join(" ")
     }
+}
+
+/// Whether `candidate` names the wanted version: both trimmed, ASCII case-insensitive, and
+/// never matching an empty name.
+pub(crate) fn version_matches(candidate: &str, wanted: &str) -> bool {
+    let candidate = candidate.trim();
+    let wanted = wanted.trim();
+    !candidate.is_empty() && !wanted.is_empty() && candidate.eq_ignore_ascii_case(wanted)
+}
+
+/// A compact duration for the picker, using the details page's runtime format.
+fn format_duration_ticks(ticks: i64) -> Option<String> {
+    crate::ui::detail::format_runtime(Some(ticks))
+}
+
+/// Longest version name drawn in the picker, in characters. The stored name is never cut.
+const PICKER_NAME_MAX_CHARS: usize = 64;
+
+fn truncate_name(name: &str) -> String {
+    if name.chars().count() <= PICKER_NAME_MAX_CHARS {
+        return name.to_owned();
+    }
+    let mut truncated: String = name.chars().take(PICKER_NAME_MAX_CHARS - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// The picker text for one source: its version label plus duration and size when known.
+/// `fallback_run_time_ticks` is the item's runtime, used when the source has none.
+pub(crate) fn picker_label(
+    source: &MediaSourceInfo,
+    index: usize,
+    fallback_run_time_ticks: Option<i64>,
+) -> String {
+    let mut parts = vec![truncate_name(&version_label(source, index))];
+    if let Some(duration) = source
+        .run_time_ticks
+        .filter(|ticks| *ticks > 0)
+        .or(fallback_run_time_ticks)
+        .and_then(format_duration_ticks)
+    {
+        parts.push(duration);
+    }
+    if let Some(size) = source.size.filter(|size| *size > 0) {
+        parts.push(format_size(size as u64));
+    }
+    parts.join(" · ")
+}
+
+/// The first source this profile can play whose server name is `wanted`. Matching by name
+/// keeps the pick valid when the server reorders its sources.
+pub(crate) fn pick_named_source(
+    info: &PlaybackInfoResponse,
+    profile: &DeviceProfile,
+    wanted: &str,
+) -> Option<PlaybackSelection> {
+    playback_info_candidates_for_profile(info, profile).find(|selection| {
+        info.media_sources
+            .get(selection.source_index)
+            .and_then(|source| source.name.as_deref())
+            .is_some_and(|name| version_matches(name, wanted))
+    })
 }
 
 fn stream_line(stream: &MediaStreamInfo) -> Option<String> {
@@ -138,7 +201,100 @@ fn format_bitrate(bits_per_second: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::summary_lines;
+    use super::{pick_named_source, picker_label, summary_lines, version_matches};
+
+    fn source(json: serde_json::Value) -> jellyfin_api::MediaSourceInfo {
+        serde_json::from_value(json).expect("source fixture")
+    }
+
+    fn playable_source(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "Id": name, "Name": name, "Container": "mkv",
+            "SupportsTranscoding": true, "TranscodingUrl": "/encoded"
+        })
+    }
+
+    #[test]
+    fn picker_labels_add_duration_and_size_when_the_server_knows_them() {
+        let with_both = source(serde_json::json!({
+            "Id": "a", "Name": "4K HDR",
+            "RunTimeTicks": 45 * 60 * 10_000_000_i64,
+            "Size": 4_509_715_660_i64
+        }));
+        assert_eq!(picker_label(&with_both, 0, None), "4K HDR · 45m · 4.2 GB");
+
+        let without_size = source(serde_json::json!({
+            "Id": "b", "Name": "4K HDR", "RunTimeTicks": 45 * 60 * 10_000_000_i64
+        }));
+        assert_eq!(picker_label(&without_size, 0, None), "4K HDR · 45m");
+
+        let no_ticks = source(serde_json::json!({"Id": "c", "Name": "4K HDR"}));
+        assert_eq!(
+            picker_label(&no_ticks, 0, Some(90 * 60 * 10_000_000)),
+            "4K HDR · 1h 30m"
+        );
+        assert_eq!(picker_label(&no_ticks, 0, None), "4K HDR");
+    }
+
+    #[test]
+    fn long_version_names_are_truncated_for_display() {
+        let long_name = "V".repeat(100);
+        let long = source(serde_json::json!({"Id": "d", "Name": long_name}));
+        let label = picker_label(&long, 0, None);
+        assert_eq!(label.chars().count(), 64);
+        assert!(label.ends_with('…'), "{label}");
+    }
+
+    #[test]
+    fn version_matching_trims_case_but_never_matches_empty() {
+        assert!(version_matches(" 4K HDR ", "4k hdr"));
+        assert!(version_matches("4K HDR", "4K HDR"));
+        assert!(!version_matches("4K HDR", "4K"));
+        assert!(!version_matches("", "4K HDR"));
+        assert!(!version_matches("4K HDR", "  "));
+    }
+
+    #[test]
+    fn named_source_is_found_by_name_after_reordering() {
+        fn info(order: [serde_json::Value; 2]) -> jellyfin_api::PlaybackInfoResponse {
+            serde_json::from_value(serde_json::json!({ "MediaSources": order }))
+                .expect("options fixture")
+        }
+        let profile = jellyfin_api::DeviceProfile::default();
+        let theatrical = playable_source("Theatrical");
+        let extended = playable_source("Extended");
+
+        assert_eq!(
+            pick_named_source(
+                &info([theatrical.clone(), extended.clone()]),
+                &profile,
+                "extended"
+            )
+            .expect("match")
+            .source_index,
+            1
+        );
+        assert_eq!(
+            pick_named_source(&info([extended, theatrical]), &profile, "Extended")
+                .expect("match")
+                .source_index,
+            0
+        );
+    }
+
+    #[test]
+    fn named_source_skips_a_matching_but_unplayable_source() {
+        let info: jellyfin_api::PlaybackInfoResponse = serde_json::from_value(serde_json::json!({
+            "MediaSources": [
+                {"Id": "unplayable", "Name": "4K HDR"},
+                playable_source("4K HDR")
+            ]
+        }))
+        .expect("options fixture");
+        let selection = pick_named_source(&info, &jellyfin_api::DeviceProfile::default(), "4K HDR")
+            .expect("playable match");
+        assert_eq!(selection.source_index, 1);
+    }
 
     #[test]
     fn source_and_streams_read_as_short_lines_without_the_path() {

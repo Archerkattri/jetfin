@@ -14,12 +14,159 @@ use std::path::{Path, PathBuf};
 
 use kattri_updater::InstallState;
 use kattri_updater::apply::apply_verified_reader;
-use kattri_updater::apply::{ApplyError, InstallStore};
+use kattri_updater::apply::{ApplyError, InstallStore, LaunchOutcome};
 use kattri_updater::gate::{PlaybackState, UpdateGate, playback_gate};
 use kattri_updater::space::check_staging_space;
 use kattri_updater::verify::verify_artifact_reader;
 use kattri_updater::{Channel, Keyring, VerifiedManifest, open_envelope};
 use kattri_updater::{FsInstallStore, FsReplayStateStore};
+
+/// Folder name under the app's local-data directory that holds the update store.
+pub(crate) const UPDATE_STORE_FOLDER: &str = "update-store";
+
+/// The default per-user update store folder, when the platform provides a data directory.
+pub(crate) fn default_update_store_dir() -> Option<PathBuf> {
+    kattri_platform::app_dirs::AppDirs::get()
+        .map(|dirs| dirs.data_local_dir().join(UPDATE_STORE_FOLDER))
+}
+
+/// Result of reconciling the update journal at application startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartupUpdate {
+    None,
+    Staged {
+        target: String,
+        store_dir: PathBuf,
+    },
+    Abandoned {
+        target: String,
+    },
+    RollbackOffered {
+        target: String,
+        restore_to: String,
+        store_dir: PathBuf,
+    },
+    RollbackRecovered {
+        target: String,
+        restore_to: String,
+    },
+    HealthCheckPending {
+        target: String,
+        failed_launches: u32,
+        store_dir: PathBuf,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+/// Reconcile the update journal for `running_version`. Runs on the blocking pool.
+pub(crate) fn reconcile_startup_blocking(store_dir: &Path, running_version: &str) -> StartupUpdate {
+    if !store_dir.is_dir() {
+        return StartupUpdate::None;
+    }
+    let mut store = match FsInstallStore::open(store_dir) {
+        Ok(store) => store,
+        Err(error) => {
+            return StartupUpdate::Failed {
+                reason: error.to_string(),
+            };
+        }
+    };
+    let replay_store = FsReplayStateStore::new(store_dir.join("replay-state.json"));
+    let _lock = match replay_store.try_lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            return StartupUpdate::Failed {
+                reason: error.to_string(),
+            };
+        }
+    };
+    match kattri_updater::apply::on_launch(&mut store, running_version) {
+        Ok(LaunchOutcome::Settled) => StartupUpdate::None,
+        Ok(LaunchOutcome::AbandonedUpdate { target }) => StartupUpdate::Abandoned { target },
+        Ok(LaunchOutcome::RollbackRecovered { target, restore_to }) => {
+            StartupUpdate::RollbackRecovered { target, restore_to }
+        }
+        Ok(LaunchOutcome::Staged { target }) => StartupUpdate::Staged {
+            target,
+            store_dir: store_dir.to_path_buf(),
+        },
+        Ok(LaunchOutcome::HealthCheckPending {
+            target,
+            failed_launches,
+        }) => StartupUpdate::HealthCheckPending {
+            target,
+            failed_launches,
+            store_dir: store_dir.to_path_buf(),
+        },
+        Ok(LaunchOutcome::RollbackOffered { target, restore_to }) => {
+            StartupUpdate::RollbackOffered {
+                target,
+                restore_to,
+                store_dir: store_dir.to_path_buf(),
+            }
+        }
+        Err(error) => StartupUpdate::Failed {
+            reason: error.to_string(),
+        },
+    }
+}
+
+pub(crate) async fn run_reconcile_startup(
+    store_dir: PathBuf,
+    running_version: String,
+) -> StartupUpdate {
+    match tokio::task::spawn_blocking(move || {
+        reconcile_startup_blocking(&store_dir, &running_version)
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => StartupUpdate::Failed {
+            reason: "The update journal check stopped before it finished.".to_owned(),
+        },
+    }
+}
+
+/// Mark the running build healthy in the default update store. Called once after the main
+/// window has been visible for the health-check window.
+pub(crate) fn mark_healthy_blocking(
+    store_dir: &Path,
+    running_version: &str,
+) -> Result<bool, String> {
+    if !store_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut store = FsInstallStore::open(store_dir).map_err(|error| error.to_string())?;
+    let replay_store = FsReplayStateStore::new(store_dir.join("replay-state.json"));
+    let _lock = replay_store.try_lock().map_err(|error| error.to_string())?;
+    kattri_updater::apply::mark_healthy(&mut store, running_version)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn run_mark_healthy(store_dir: PathBuf, running_version: String) {
+    match tokio::task::spawn_blocking(move || mark_healthy_blocking(&store_dir, &running_version))
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => {
+            tracing::warn!(%reason, "could not mark the updated build healthy");
+        }
+        Err(_) => tracing::warn!("the healthy-marker task stopped before it finished"),
+    }
+}
+
+/// Record a clean shutdown so the next launch does not count this run as a failed health check.
+pub(crate) fn note_clean_shutdown_blocking(store_dir: &Path) -> Result<bool, String> {
+    if !store_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut store = FsInstallStore::open(store_dir).map_err(|error| error.to_string())?;
+    let replay_store = FsReplayStateStore::new(store_dir.join("replay-state.json"));
+    let _lock = replay_store.try_lock().map_err(|error| error.to_string())?;
+    kattri_updater::apply::note_clean_shutdown(&mut store).map_err(|error| error.to_string())
+}
 
 /// Bytes kept free beyond the staged build and the kept previous build (journal, filesystem
 /// overhead). The updater crate takes the margin from its caller, so the app picks it here.
@@ -104,6 +251,11 @@ pub enum UpdateStatus {
         version: String,
         store_dir: PathBuf,
     },
+    RollbackOffered {
+        version: String,
+        restore_to: String,
+        store_dir: PathBuf,
+    },
     RolledBack {
         version: String,
     },
@@ -112,10 +264,23 @@ pub enum UpdateStatus {
     },
 }
 
+/// Pending health check info retained after startup reconciliation.
+#[derive(Debug, Clone)]
+pub(crate) struct UpdateHealthCheck {
+    pub(crate) store_dir: PathBuf,
+    pub(crate) target: String,
+    pub(crate) since: std::time::Instant,
+}
+
 /// The app's update state. Only the UI thread changes it.
 #[derive(Debug, Default)]
 pub struct UpdateState {
     pub(crate) status: UpdateStatus,
+    pub(crate) request_id: u64,
+    pub(crate) health_check: Option<UpdateHealthCheck>,
+    pub(crate) health_marked: bool,
+    pub(crate) startup_reconcile_requested: bool,
+    pub(crate) startup_store_dir: Option<PathBuf>,
     pub(crate) release_check: ReleaseCheckStatus,
     pub(crate) release_request_id: u64,
     pub(crate) release_install: ReleaseInstallStatus,
@@ -133,6 +298,9 @@ pub(crate) enum ReleaseInstallStatus {
         version: String,
     },
     Launched {
+        version: String,
+    },
+    Opened {
         version: String,
     },
     Failed {
@@ -189,8 +357,14 @@ impl UpdateState {
                 if outcome.should_exit {
                     self.quit_requested = true;
                 }
-                self.release_install = ReleaseInstallStatus::Launched {
-                    version: outcome.version,
+                self.release_install = if outcome.launched_installer {
+                    ReleaseInstallStatus::Launched {
+                        version: outcome.version,
+                    }
+                } else {
+                    ReleaseInstallStatus::Opened {
+                        version: outcome.version,
+                    }
                 };
             }
             Err(error) => {
@@ -243,7 +417,15 @@ impl UpdateState {
         )
     }
 
-    pub(crate) fn finish(&mut self, outcome: UpdateOutcome) {
+    pub(crate) fn begin_update_request(&mut self) -> u64 {
+        self.request_id = self.request_id.wrapping_add(1);
+        self.request_id
+    }
+
+    pub(crate) fn finish(&mut self, request_id: u64, outcome: UpdateOutcome) {
+        if request_id != self.request_id || !self.is_busy() {
+            return;
+        }
         self.status = match outcome {
             UpdateOutcome::Staged { version } => match &self.status {
                 UpdateStatus::Applying { store_dir, .. } => UpdateStatus::Staged {
@@ -266,6 +448,55 @@ impl UpdateState {
             UpdateOutcome::RolledBack { version } => UpdateStatus::RolledBack { version },
             UpdateOutcome::RollbackFailed { reason } => UpdateStatus::RollbackFailed { reason },
         };
+        if !matches!(
+            self.status,
+            UpdateStatus::Applying { .. } | UpdateStatus::RollingBack { .. }
+        ) && matches!(
+            self.status,
+            UpdateStatus::Staged { .. } | UpdateStatus::RolledBack { .. }
+        ) {
+            self.health_check = None;
+        }
+    }
+
+    /// Apply one startup journal reconciliation result.
+    pub(crate) fn apply_startup_update(&mut self, outcome: StartupUpdate) {
+        match outcome {
+            StartupUpdate::None | StartupUpdate::Abandoned { .. } => {}
+            StartupUpdate::Staged { target, store_dir } => {
+                self.status = UpdateStatus::Staged {
+                    version: target,
+                    store_dir,
+                };
+            }
+            StartupUpdate::RollbackOffered {
+                target,
+                restore_to,
+                store_dir,
+            } => {
+                self.status = UpdateStatus::RollbackOffered {
+                    version: target,
+                    restore_to,
+                    store_dir,
+                };
+            }
+            StartupUpdate::RollbackRecovered { target, .. } => {
+                self.status = UpdateStatus::RolledBack { version: target };
+                self.health_check = None;
+            }
+            StartupUpdate::HealthCheckPending {
+                target, store_dir, ..
+            } => {
+                self.health_check = Some(UpdateHealthCheck {
+                    store_dir,
+                    target,
+                    since: std::time::Instant::now(),
+                });
+            }
+            StartupUpdate::Failed { reason } => {
+                self.status = UpdateStatus::RollbackFailed { reason };
+            }
+        }
     }
 }
 
@@ -961,7 +1192,7 @@ mod tests {
         let key = signer("app-deferred");
         let keys = keyring(&key);
         let envelope = envelope_signed_by(&key, NEW_VERSION, b"new");
-        let mut app = crate::app::KattriApp::new(egui::Context::default());
+        let mut app = crate::app::KattriApp::new_for_test(egui::Context::default());
 
         app.apply_update(request(&envelope, &keys, &scratch, PlaybackState::Playing));
 
@@ -984,10 +1215,14 @@ mod tests {
             store_dir: store_dir.clone(),
         };
         assert!(state.is_busy());
+        let request = state.begin_update_request();
 
-        state.finish(UpdateOutcome::Staged {
-            version: NEW_VERSION.to_owned(),
-        });
+        state.finish(
+            request,
+            UpdateOutcome::Staged {
+                version: NEW_VERSION.to_owned(),
+            },
+        );
         assert_eq!(
             state.status,
             UpdateStatus::Staged {
@@ -1001,9 +1236,13 @@ mod tests {
             version: NEW_VERSION.to_owned(),
             store_dir,
         };
-        state.finish(UpdateOutcome::RolledBack {
-            version: NEW_VERSION.to_owned(),
-        });
+        let request = state.begin_update_request();
+        state.finish(
+            request,
+            UpdateOutcome::RolledBack {
+                version: NEW_VERSION.to_owned(),
+            },
+        );
         assert_eq!(
             state.status,
             UpdateStatus::RolledBack {

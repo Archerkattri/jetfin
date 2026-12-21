@@ -23,7 +23,7 @@ use glutin::display::{Display, DisplayApiPreference, GetGlDisplay, GlDisplay};
 use glutin::prelude::GlSurface;
 use glutin::surface::{SwapInterval, WindowSurface};
 use jellyfin_egui_client::BurnInReplacementEnd;
-use jellyfin_egui_client::{KattriApp, RuntimeAbout};
+use jellyfin_egui_client::{KattriApp, Palette, RestartRequest, RuntimeAbout, active_palette};
 use kattri_client_core::PlaybackPhase;
 use kattri_client_core::controls::{OsdVisibility, PlaybackSpeed};
 use kattri_client_core::deep_link::DeepLinkIntent;
@@ -48,7 +48,7 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{Theme, Window, WindowAttributes, WindowId};
 
 mod blur;
 mod debug_validation;
@@ -67,6 +67,7 @@ mod player_controls;
 use launch_intent::parse_host_args;
 mod player_icons;
 mod report_handoff;
+mod skip_prompt;
 mod syncplay_bridge;
 mod video_target;
 mod window_hooks;
@@ -75,7 +76,9 @@ use player_controls::{
     ChapterChoice, GamepadPlayerAction, PlayerControlAction, PlayerControlsView,
     SecondarySubtitleChoice, SkipControls, screenshot_key_pressed,
 };
-use report_handoff::{CloseAdmission, ReportCloseGrace};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use report_handoff::ReportHandoff;
+use report_handoff::{CloseAdmission, ReportCloseGrace, ReportCounts};
 use video_target::VideoTarget;
 
 /// How long a status-bar notice (screenshot or PiP) stays on screen.
@@ -105,6 +108,9 @@ struct GlHost<'session> {
     mpv: MpvHost<'session>,
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     external_playback: Option<external_player::ExternalPlayback>,
+    /// Reports produced by the external player's IPC progress.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    external_reports: ReportHandoff,
     video_target: Option<VideoTarget>,
     /// A requested video-FBO size waiting for the window to stop moving, so a fullscreen toggle
     /// does not reallocate and clear the texture on every transition frame.
@@ -145,7 +151,9 @@ struct GlHost<'session> {
     // The screenshot command goes to the same session the MpvHost renders from.
     session: Option<&'session MpvSession>,
     pip: PipController,
-    browse_with_video: bool,
+    /// Queues a PiP toggle requested while the previous transition is still settling in the
+    /// OS, so a rapid second toggle is not dropped (PB-19).
+    pip_toggle_gate: window_hooks::PipToggleGate,
     // Name of a local media file, used for the `%f` template field. Jellyfin items use their id.
     local_stem: Option<String>,
     screenshot_count: u32,
@@ -160,12 +168,15 @@ struct GlHost<'session> {
     geometry_save: window_hooks::SaveDebounce,
     // Requested state is cached to avoid sending redundant window-level hints every frame.
     window_level_topmost: bool,
+    window_theme: Option<Theme>,
     last_brand_display: kattri_settings::BrandDisplay,
     /// Last time pointer or keyboard activity arrived, for the fullscreen cursor timer.
     cursor_idle_since: Instant,
     cursor_hidden: bool,
     /// Winit focus state. A defocused window always shows its cursor again.
     window_focused: bool,
+    /// Skips buffer swaps for redraws that would show exactly the pixels already on screen.
+    present: PresentThrottle,
     #[cfg(windows)]
     defocus_minimizer: window_hooks::DefocusMinimizer,
 }
@@ -299,6 +310,15 @@ fn dispatch_playback_event(
             None
         }
         mpv_host::PlaybackLifecycle::End(end) => {
+            // Record the local-playback boundary before the generic end cleanup. A future
+            // watched outbox consumes this; nothing is sent to the server here.
+            if let Some(generation) = end.generation {
+                app.on_local_playback_end(
+                    generation,
+                    end.position_ticks,
+                    end.was_loaded && end.reason == mpv_render_proof::EndFileReason::Eof,
+                );
+            }
             let result = app.on_playback_end(
                 end.generation,
                 end.was_loaded,
@@ -397,7 +417,7 @@ impl<'session> GlHost<'session> {
                 parts.display.get_proc_address(&name)
             })
         });
-        let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, false)?;
+        let mut painter = egui_glow::Painter::new(Arc::clone(&gl), "", None, true)?;
         let screen_framebuffer = unsafe { gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
         let egui = egui::Context::default();
         let repaint_proxy = proxy.clone();
@@ -439,6 +459,8 @@ impl<'session> GlHost<'session> {
             )
         };
         let driver_identity = unsafe { gl.get_parameter_string(glow::VERSION) };
+        #[cfg(target_os = "android")]
+        let renderer_started = Instant::now();
         let mut mpv = MpvHost::new(
             session,
             runtime_error,
@@ -451,14 +473,31 @@ impl<'session> GlHost<'session> {
         if stream_only_validation(std::env::var_os("KATTRI_DEBUG_STREAM_ONLY").as_deref()) {
             mpv.disable_reporting_for_validation()?;
         }
+        #[cfg(target_os = "android")]
+        tracing::info!(
+            elapsed_ms = renderer_started.elapsed().as_millis() as u64,
+            "Android player host created"
+        );
         // Same launch rules as the egui client: `--profile` picks the profile, a missing one
         // falls back with a notice, and the picker opens when several profiles exist.
         // The app draws the notice and the picker itself from `ui`.
+        #[cfg(target_os = "android")]
+        let client_started = Instant::now();
         let mut kattri_app = KattriApp::with_launch_profile(egui.clone(), profile);
         #[cfg(target_os = "android")]
         {
             kattri_app.tv_mode = true;
         }
+        #[cfg(target_os = "android")]
+        tracing::info!(
+            elapsed_ms = client_started.elapsed().as_millis() as u64,
+            "Android client created"
+        );
+        // The app applies the saved interface scale every frame, but egui activates a zoom
+        // change at the start of the next pass. Set it before the first pass so a saved 160%
+        // profile never flashes one frame at 100%. Android's host computes its own TV zoom.
+        #[cfg(not(target_os = "android"))]
+        egui.set_zoom_factor(kattri_app.interface_zoom());
         let resume_saved_sign_in =
             should_resume_saved_sign_in(&local_media, launch_intent.is_some());
         if let Some(intent) = launch_intent {
@@ -470,16 +509,27 @@ impl<'session> GlHost<'session> {
             }
         }
         // Load the local file after the app exists, so its hwdec comes from the launch profile.
-        mpv.load_local_media(
+        if let Err(error) = mpv.load_local_media(
             local_media,
+            None,
             kattri_app.video_settings(),
             kattri_app.subtitle_settings(),
-        );
+        ) {
+            report_warning(error);
+        }
         // The window is still hidden, so the restored placement is not seen as a jump (M2-14).
         let saved_window = window_hooks::saved_from_settings(kattri_app.window_settings());
         window_hooks::restore_at_startup(&window, event_loop, saved_window.as_ref());
+        if kattri_app.window_settings().fullscreen {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         let window_level_topmost = kattri_app.window_settings().always_on_top;
         window_hooks::apply_window_level(&window, window_level_topmost);
+        let window_theme = native_window_theme(
+            egui.options(|options| options.theme_preference),
+            active_palette(),
+        );
+        window.set_theme(window_theme);
         let last_brand_display = kattri_app.brand_display();
         window.set_title(brand_window_title(last_brand_display));
         // The restore may change the inner size after the surface was created. Resize it to match.
@@ -496,6 +546,8 @@ impl<'session> GlHost<'session> {
             mpv,
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             external_playback: None,
+            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+            external_reports: ReportHandoff::default(),
             video_target: Some(video_target),
             pending_video_target: None,
             painter: Some(painter),
@@ -529,7 +581,7 @@ impl<'session> GlHost<'session> {
             focus_before_player: None,
             session,
             pip: PipController::new(),
-            browse_with_video: false,
+            pip_toggle_gate: window_hooks::PipToggleGate::new(window_hooks::PIP_TOGGLE_SETTLE),
             local_stem,
             screenshot_count: 0,
             shell_notice: None,
@@ -540,10 +592,12 @@ impl<'session> GlHost<'session> {
             display_switch: display_switch::DisplaySwitch::new(),
             geometry_save: window_hooks::SaveDebounce::new(window_hooks::SAVE_DEBOUNCE),
             window_level_topmost,
+            window_theme,
             last_brand_display,
             cursor_idle_since: osd_clock,
             cursor_hidden: false,
             window_focused: true,
+            present: PresentThrottle::default(),
             #[cfg(windows)]
             defocus_minimizer: window_hooks::DefocusMinimizer::default(),
         })
@@ -560,7 +614,10 @@ impl<'session> GlHost<'session> {
     /// Save the window now, unless PiP is on: the PiP size is not the window memory (M2-14).
     /// The write is queued to the settings writer thread, so this does not wait for the disk.
     fn save_window_geometry(&mut self, event_loop: &ActiveEventLoop) {
-        if self.pip.is_pip() {
+        if self.pip.is_pip()
+            || self.window.fullscreen().is_some()
+            || self.window.is_minimized() == Some(true)
+        {
             return;
         }
         // A window that reports no position or monitor keeps the last saved geometry.
@@ -600,12 +657,35 @@ impl<'session> GlHost<'session> {
         }
     }
 
+    fn sync_window_theme(&mut self) {
+        let theme = native_window_theme(
+            self.egui.options(|options| options.theme_preference),
+            active_palette(),
+        );
+        if theme != self.window_theme {
+            self.window.set_theme(theme);
+            self.window_theme = theme;
+        }
+    }
+
+    fn handle_scale_factor_changed(&mut self) {
+        let size = self.window.inner_size();
+        self.resize(size);
+        self.touch_window_geometry();
+        self.window.request_redraw();
+    }
+
     fn apply_pip_transition(&mut self, transition: &PipTransition) {
+        // The window geometry or style changes outside the normal resize path.
+        self.present.note_window_invalidated();
         self.window_level_topmost = window_hooks::apply_transition(
             &self.window,
             transition,
             self.kattri_app.window_settings().always_on_top,
         );
+        // The OS applies the resize/fullscreen change over the next frames; arm the settle
+        // window so a toggle requested right away is queued instead of racing it (PB-19).
+        self.pip_toggle_gate.note_applied(Instant::now());
     }
 
     #[cfg(windows)]
@@ -625,6 +705,8 @@ impl<'session> GlHost<'session> {
             .defocus_minimizer
             .take_due(now, enabled, app_window_is_foreground)
             && self.window.is_minimized() != Some(true)
+            && !self.pip.is_pip()
+            && self.window.fullscreen().is_none()
         {
             self.window.set_minimized(true);
         }
@@ -632,6 +714,8 @@ impl<'session> GlHost<'session> {
 
     fn resize(&mut self, size: PhysicalSize<u32>) {
         self.physical_size = size;
+        // A resized surface's front buffer is not guaranteed to hold the old image.
+        self.present.note_window_invalidated();
         if let (Some(width), Some(height)) =
             (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
         {
@@ -681,6 +765,9 @@ impl<'session> GlHost<'session> {
         self.mpv
             .set_sync_play_speed_locked(self.kattri_app.sync_play_speed_locked());
         self.mpv.poll_events();
+        if self.pip_toggle_gate.take_due(Instant::now()) {
+            self.toggle_pip(event_loop);
+        }
         self.apply_pending_video_frame_size();
         self.poll_sync_play_status();
         #[cfg(debug_assertions)]
@@ -854,8 +941,11 @@ impl<'session> GlHost<'session> {
         #[cfg(debug_assertions)]
         debug_harness::inject(&mut input, &self.window, &self.egui);
         #[cfg(target_os = "android")]
-        self.tv_keyboard
-            .input(&mut input, self.egui.text_edit_focused());
+        self.tv_keyboard.input(
+            &mut input,
+            self.egui.text_edit_focused(),
+            self.egui.egui_wants_keyboard_input(),
+        );
         // The picker closes this window once the replacement process has started. egui-winit
         // reports that request as a viewport input event, not as a window event.
         if self.kattri_app.take_quit_for_update()
@@ -881,7 +971,20 @@ impl<'session> GlHost<'session> {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let external_active = false;
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if !external_active && self.external_playback.take().is_some() {
+        if external_active {
+            if let Some(external) = self.external_playback.as_mut() {
+                let actions = external.poll(self.osd_clock.elapsed());
+                self.external_reports.push_actions(actions);
+            }
+        } else if self.external_playback.is_some() {
+            if let Some(external) = self.external_playback.as_mut() {
+                let actions = external.finish(
+                    self.osd_clock.elapsed(),
+                    external_player::ExternalEndReason::Stopped,
+                );
+                self.external_reports.push_actions(actions);
+            }
+            self.external_playback.take();
             self.kattri_app.on_playback_stopped();
         }
         let mut stop_external = false;
@@ -894,8 +997,6 @@ impl<'session> GlHost<'session> {
             self.toggle_pip(event_loop);
         }
         let pip_active = self.pip.is_pip();
-        self.browse_with_video &= media_active && !pip_active;
-        let browse_with_video = self.browse_with_video;
         let browse_with_music = cfg!(any(
             target_os = "windows",
             target_os = "macos",
@@ -907,7 +1008,6 @@ impl<'session> GlHost<'session> {
         // A quality handoff keeps the outgoing media on screen; do not treat it as a fresh
         // playback preparation for surface/skeleton purposes.
         let player_surface_active = !browse_with_music
-            && !browse_with_video
             && player_surface_active_with_quality(
                 media_active,
                 playback_preparing,
@@ -1000,6 +1100,7 @@ impl<'session> GlHost<'session> {
             .then(|| player_controls::player_shortcut_action(&input.events))
             .flatten();
         let mut video_size_points = egui::vec2(640.0, 360.0);
+        let video_target_size = self.video_target.as_ref().map(VideoTarget::size);
         let video_texture_id = self.video_texture_id;
         let blur_texture_id = self.blur_texture_id;
         let playback_status = self.mpv.delivery_label().map_or_else(
@@ -1164,9 +1265,13 @@ impl<'session> GlHost<'session> {
             fbo_width: self.video_target.as_ref().map(|target| target.size()[0]),
             fbo_height: self.video_target.as_ref().map(|target| target.size()[1]),
         };
-        // Off when no skip switch is on or the outro delay is invalid (M2-08).
-        let skip_settings =
-            player_controls::skip_settings(self.kattri_app.playback_settings()).ok();
+        // Off when no skip switch is on or the outro delay is invalid (M2-08). The per-show
+        // override for the playing item is applied here, so the OSD and auto-skip agree; an
+        // item the app does not know (a direct stream address) keeps the global model.
+        let skip_settings = match playing_item_id.as_deref() {
+            Some(item_id) => self.kattri_app.skip_settings_for_item(item_id),
+            None => player_controls::skip_settings(self.kattri_app.playback_settings()).ok(),
+        };
         let media_info = self.mpv.media_info_view();
         let secondary_choices = if chrome_present {
             self.mpv.secondary_subtitle_choices()
@@ -1198,9 +1303,9 @@ impl<'session> GlHost<'session> {
         if let Some(action) = player_shortcut {
             self.apply_player_shortcut(action);
         }
-        let pip_available = renderer_available && media_active;
+        let pip_available =
+            renderer_available && media_active && self.mpv.has_video_track().unwrap_or(false);
         let mut pip_toggle_requested = false;
-        let mut browse_toggle_requested = false;
         let mut up_next_visible = false;
         let shell_notice = self.shell_notice.as_ref().and_then(|(text, shown_at)| {
             let age = osd_now.saturating_sub(*shown_at);
@@ -1267,11 +1372,12 @@ impl<'session> GlHost<'session> {
         // over the video instead of reserving a permanent side page.
         let activate_without_focus =
             append_gamepad_navigation_events(&mut input, &gamepad_actions, player_had_focus);
+        let input_seen = !input.events.is_empty();
         let mpv = &mut self.mpv;
         let kattri_app = &mut self.kattri_app;
         let mut output = self.egui.run_ui(input, |root| {
             #[cfg(target_os = "android")]
-            self.tv_keyboard.show(root.ctx());
+            self.tv_keyboard.reserve_space(root);
             if media_active && kattri_app.take_player_pause_shortcut(root.ctx()) {
                 if mpv.live_stream_active() {
                     mpv.stop_playback();
@@ -1424,7 +1530,8 @@ impl<'session> GlHost<'session> {
                         let area = ui.max_rect();
                         let size = fit_16_9(area.size());
                         video_size_points = size;
-                        let video_rect = egui::Rect::from_center_size(area.center(), size);
+                        let video_box = egui::Rect::from_center_size(area.center(), size);
+                        let video_rect = fit_video_aspect_rect(video_box, video_target_size);
                         ui.painter().image(
                             video_texture_id,
                             video_rect,
@@ -1577,16 +1684,6 @@ impl<'session> GlHost<'session> {
 
                                         player_controls::TopChromeAction::None => {}
                                     }
-                                    if cfg!(any(
-                                        target_os = "windows",
-                                        target_os = "macos",
-                                        target_os = "linux"
-                                    )) && !fullscreen
-                                        && mpv.has_video_track() == Some(true)
-                                        && ui.button("Browse while watching").clicked()
-                                    {
-                                        browse_toggle_requested = true;
-                                    }
                                 });
                         }
                         up_next_visible =
@@ -1643,21 +1740,33 @@ impl<'session> GlHost<'session> {
                                     );
                                 });
                         }
+                        // After the controls, so a Skip press shows the question this frame.
+                        skip_prompt::show(ui.ctx(), kattri_app, chrome_present, backdrop_blur);
                         let popup_open_end = egui::Popup::is_any_open(ui.ctx());
                         ui.ctx()
                             .data_mut(|d| d.insert_temp(popup_was_open_id, popup_open_end));
                     });
+                #[cfg(target_os = "android")]
+                self.tv_keyboard.show(root.ctx());
                 return;
             }
             if report_handoff_feedback.is_some() || shutdown_error.is_some() {
-                egui::Panel::top("native_playback_report_feedback").show(root, |ui| {
-                    if let Some(feedback) = &report_handoff_feedback {
-                        ui.colored_label(egui::Color32::LIGHT_RED, feedback);
-                    }
-                    if let Some(error) = &shutdown_error {
-                        ui.colored_label(egui::Color32::LIGHT_RED, error);
-                    }
-                });
+                let chrome = active_palette();
+                egui::Panel::top("native_playback_report_feedback")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(chrome.panel)
+                            .stroke(egui::Stroke::new(1.0, chrome.divider))
+                            .inner_margin(egui::Margin::symmetric(16, 6)),
+                    )
+                    .show(root, |ui| {
+                        if let Some(feedback) = &report_handoff_feedback {
+                            ui.colored_label(chrome.danger, feedback);
+                        }
+                        if let Some(error) = &shutdown_error {
+                            ui.colored_label(chrome.danger, error);
+                        }
+                    });
             }
             // The status bar appears only when it has something to say: media is loaded, the
             // player runtime is missing, or a notice is showing.
@@ -1673,16 +1782,17 @@ impl<'session> GlHost<'session> {
                 );
             }
             if status_bar_visible(
-                media_active && !browse_with_music && !browse_with_video,
+                media_active && !browse_with_music,
                 renderer_available,
                 shell_notice.is_some() || external_active,
             ) {
-                let chrome = jellyfin_egui_client::active_palette();
+                let chrome = active_palette();
                 egui::Panel::bottom("player_status_bar")
                     .exact_size(34.0)
                     .frame(
                         egui::Frame::new()
                             .fill(chrome.panel)
+                            .stroke(egui::Stroke::new(1.0, chrome.divider))
                             .inner_margin(egui::Margin::symmetric(16, 0)),
                     )
                     .show(root, |ui| {
@@ -1702,11 +1812,15 @@ impl<'session> GlHost<'session> {
                                 );
                             }
                             if external_active {
-                                ui.label("Playing in an external player");
-                                stop_external = ui.button("Stop").clicked();
+                                ui.label(
+                                    egui::RichText::new("Playing in an external player")
+                                        .color(chrome.text),
+                                );
+                                stop_external =
+                                    player_controls::overlay_button(ui, "Stop", true).clicked();
                                 ui.ctx().request_repaint_after(Duration::from_millis(500));
                             } else if let Some((text, _)) = &shell_notice {
-                                ui.label(text);
+                                ui.label(egui::RichText::new(text).color(chrome.text));
                             }
                         });
                     });
@@ -1715,17 +1829,6 @@ impl<'session> GlHost<'session> {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new())
                 .show(root, |ui| kattri_app.ui(ui));
-            if browse_with_video {
-                let width = (root.ctx().content_rect().width() * 0.35).clamp(184.0, 360.0);
-                video_size_points = egui::vec2(width, width * 9.0 / 16.0);
-                browse_toggle_requested = show_browsing_video(
-                    root.ctx(),
-                    mpv,
-                    video_texture_id,
-                    video_size_points,
-                    controls_paused,
-                );
-            }
             let was_media_info_open = mpv.media_info_open();
             if let Some(info) = &media_info {
                 let outcome = media_info_panel::show(root, info, runtime_diagnostics, None);
@@ -1740,6 +1843,8 @@ impl<'session> GlHost<'session> {
             if was_media_info_open != mpv.media_info_open() {
                 root.request_repaint();
             }
+            #[cfg(target_os = "android")]
+            self.tv_keyboard.show(root.ctx());
         });
         if let Some(generation) = self.kattri_app.take_terminal_burn_in_replacement_failure() {
             self.sync_play_bridge.end(Some(generation));
@@ -1766,14 +1871,16 @@ impl<'session> GlHost<'session> {
         if stop_external {
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             {
+                let now = self.osd_clock.elapsed();
+                if let Some(external) = self.external_playback.as_mut() {
+                    let actions = external.cancel(now);
+                    self.external_reports.push_actions(actions);
+                }
                 self.external_playback.take();
                 self.kattri_app.on_playback_stopped();
+                // Submit the stop report now; no later repaint is guaranteed.
+                self.flush_playback_reports();
             }
-        }
-        if browse_toggle_requested {
-            self.browse_with_video = !browse_with_video;
-            self.osd_visibility.on_input(osd_now);
-            self.window.request_redraw();
         }
         if pip_toggle_requested {
             self.toggle_pip(event_loop);
@@ -1791,6 +1898,7 @@ impl<'session> GlHost<'session> {
                     .is_none()
                     .then_some(winit::window::Fullscreen::Borderless(None));
                 self.window.set_fullscreen(next);
+                self.present.note_window_invalidated();
                 self.cursor_idle_since = Instant::now();
                 self.show_cursor();
                 self.window.request_redraw();
@@ -1798,6 +1906,10 @@ impl<'session> GlHost<'session> {
         }
         self.sync_window_level();
         self.sync_window_title();
+        self.sync_window_theme();
+        if let Some((generation, series_id)) = self.kattri_app.take_late_series_id() {
+            self.mpv.update_series_id(generation, series_id);
+        }
         // Track choices the viewer made this frame go to the per-series memory (M2-10).
         for (series_id, event) in self.mpv.take_track_memory_events() {
             let series = series_id.as_deref();
@@ -1866,6 +1978,7 @@ impl<'session> GlHost<'session> {
                         RelayLoadOptions {
                             generation: self.kattri_app.playback_start_generation(),
                             preserve_paused,
+                            preserve_report: quality_replacement,
                         },
                         load,
                     )
@@ -1935,6 +2048,32 @@ impl<'session> GlHost<'session> {
             self.egui.request_repaint();
         }
 
+        // A committed download the Downloads page resolved. It is a plain local file: no
+        // relay, no playback report metadata and no server address is involved.
+        if let Some(local) = self.kattri_app.take_local_playback() {
+            self.local_stem = Path::new(&local.path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned());
+            match local.path.to_str() {
+                Some(path) => {
+                    let video_settings = self.kattri_app.video_settings();
+                    let subtitle_settings = self.kattri_app.subtitle_settings();
+                    if let Err(error) = self.mpv.load_local_media(
+                        Ok(Some(path.to_owned())),
+                        Some(local.generation),
+                        video_settings,
+                        subtitle_settings,
+                    ) {
+                        self.kattri_app.playback_start_failed(error);
+                    }
+                }
+                None => self
+                    .kattri_app
+                    .playback_start_failed("The downloaded file path is not valid UTF-8."),
+            }
+            self.egui.request_repaint();
+        }
+
         // A fast segment response can arrive in the same frame as a prepared
         // item; stage that item first so its segments have a matching owner.
         if let Some((item_id, segments)) = self.kattri_app.take_media_segments() {
@@ -1948,6 +2087,8 @@ impl<'session> GlHost<'session> {
                     &subtitle.path,
                     subtitle.title.as_deref(),
                     subtitle.language.as_deref(),
+                    subtitle.select,
+                    subtitle.user_choice,
                 );
             }
         }
@@ -1977,39 +2118,46 @@ impl<'session> GlHost<'session> {
             output.pixels_per_point,
             self.max_texture_size,
         );
+        let video_target_size_before = self.video_target.as_ref().map(VideoTarget::size);
         if let Err(error) = self.apply_video_target_size(target_size) {
             report_warning(format!("could not resize the video FBO: {error}"));
         }
-        let decision = if let Some(target) = self.video_target.as_ref() {
-            match FboTarget::new(
-                target.framebuffer_id(),
-                target.size()[0],
-                target.size()[1],
-                Some(target.internal_format()),
-                // The video FBO texture is drawn with egui's top-left UV origin, and a GL
-                // texture's first row is its bottom row, so mpv must not flip again.
-                false,
-            ) {
-                Ok(fbo) => match self.mpv.render_if_due(fbo) {
-                    Ok(decision) => {
-                        if matches!(decision, FrameDecision::Rendered(_)) {
-                            self.mpv.mark_frame_rendered();
+        let video_target_resized =
+            self.video_target.as_ref().map(VideoTarget::size) != video_target_size_before;
+        let decision =
+            with_video_render_gate(self.mpv.has_renderer(), self.mpv.has_media(), || {
+                if let Some(target) = self.video_target.as_ref() {
+                    match FboTarget::new(
+                        target.framebuffer_id(),
+                        target.size()[0],
+                        target.size()[1],
+                        Some(target.internal_format()),
+                        // The video FBO texture is drawn with egui's top-left UV origin, and a GL
+                        // texture's first row is its bottom row, so mpv must not flip again.
+                        false,
+                    ) {
+                        Ok(fbo) => match self.mpv.render_if_due(fbo) {
+                            Ok(decision) => {
+                                if matches!(decision, FrameDecision::Rendered(_)) {
+                                    self.mpv.mark_frame_rendered();
+                                }
+                                decision
+                            }
+                            Err(error) => {
+                                report_warning(format!("libmpv OpenGL render failed: {error}"));
+                                FrameDecision::NoFrame
+                            }
+                        },
+                        Err(error) => {
+                            report_warning(format!("invalid libmpv FBO target: {error}"));
+                            FrameDecision::NoFrame
                         }
-                        decision
                     }
-                    Err(error) => {
-                        report_warning(format!("libmpv OpenGL render failed: {error}"));
-                        FrameDecision::NoFrame
-                    }
-                },
-                Err(error) => {
-                    report_warning(format!("invalid libmpv FBO target: {error}"));
+                } else {
                     FrameDecision::NoFrame
                 }
-            }
-        } else {
-            FrameDecision::NoFrame
-        };
+            })
+            .unwrap_or(FrameDecision::NoFrame);
         let blur_needed = theater
             && !pip_active
             && !theater_skeleton_visible_with_quality(
@@ -2020,6 +2168,7 @@ impl<'session> GlHost<'session> {
             && (media_info.is_some()
                 || up_next_visible
                 || (chrome_present && egui::Popup::is_any_open(&self.egui)));
+        let mut blur_updated = false;
         if blur_needed {
             if self.blur_target.is_none()
                 && !self.blur_unavailable
@@ -2046,7 +2195,10 @@ impl<'session> GlHost<'session> {
                     (self.video_target.as_ref(), self.blur_target.as_mut())
             {
                 match blur.update(target.texture(), target.size()) {
-                    Ok(()) => self.blur_dirty = false,
+                    Ok(()) => {
+                        self.blur_dirty = false;
+                        blur_updated = true;
+                    }
                     Err(error) => {
                         report_warning(format!("video backdrop blur failed: {error}"));
                         self.blur_target = None;
@@ -2079,6 +2231,36 @@ impl<'session> GlHost<'session> {
             ),
         );
         let primitives = self.egui.tessellate(output.shapes, output.pixels_per_point);
+        let frame_clear = clear_color(active_palette().background);
+        let fingerprint = frame_fingerprint(
+            &primitives,
+            output.pixels_per_point,
+            self.physical_size,
+            frame_clear,
+        );
+        let textures_changed =
+            !output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty();
+        // An immediate repaint is already queued; swapping keeps the existing vsync pacing
+        // instead of letting a burst of idle redraws spin the event loop.
+        let immediate_repaint = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .is_some_and(|viewport| viewport.repaint_delay.is_zero());
+        // Present only when the frame can show something new. An idle redraw that would draw
+        // exactly the pixels already on screen keeps the presented buffer and skips the vsync
+        // wait; libmpv's next-frame delay is still scheduled below.
+        let present = self.present.should_present(
+            fingerprint,
+            PresentNeeds {
+                input: input_seen || !gamepad_actions.is_empty() || activate_without_focus,
+                textures_changed,
+                video_changed: matches!(decision, FrameDecision::Rendered(_))
+                    || video_target_resized
+                    || blur_updated,
+                screenshot: screenshot_requested,
+                immediate_repaint,
+            },
+        );
         unsafe {
             self.gl.bind_framebuffer(
                 glow::FRAMEBUFFER,
@@ -2093,7 +2275,7 @@ impl<'session> GlHost<'session> {
         };
         painter.clear(
             [self.physical_size.width, self.physical_size.height],
-            [0.035, 0.047, 0.063, 1.0],
+            frame_clear,
         );
         painter.paint_and_update_textures(
             [self.physical_size.width, self.physical_size.height],
@@ -2128,30 +2310,40 @@ impl<'session> GlHost<'session> {
             self.physical_size.height,
             self.video_target.as_ref(),
         );
-        if let Some(Err(error)) = self
-            .parts
-            .with_surface(|surface| surface.swap_buffers(&self.parts.context))
-        {
-            report_warning(format!("swap_buffers failed: {error}"));
-            return Duration::MAX;
+        if present {
+            if let Some(Err(error)) = self
+                .parts
+                .with_surface(|surface| surface.swap_buffers(&self.parts.context))
+            {
+                report_warning(format!("swap_buffers failed: {error}"));
+                return Duration::MAX;
+            }
+            self.present.presented(fingerprint);
         }
 
         #[cfg(debug_assertions)]
-        {
+        if present {
             let finished = Instant::now();
-            qa_metrics::frame(qa_frame_started, finished);
+            qa_metrics::frame(
+                qa_frame_started,
+                finished,
+                matches!(decision, FrameDecision::WaitUntil { .. }),
+                matches!(decision, FrameDecision::Rendered(_)),
+            );
             if matches!(decision, FrameDecision::Rendered(_)) {
                 qa_metrics::video_presented(finished);
             }
         }
 
-        if matches!(decision, FrameDecision::Rendered(_))
+        if present
+            && matches!(decision, FrameDecision::Rendered(_))
             && let Err(error) = self.mpv.report_swap()
         {
             report_warning(format!("libmpv swap report failed: {error}"));
         }
 
-        if matches!(decision, FrameDecision::Rendered(_))
+        if present
+            && matches!(decision, FrameDecision::Rendered(_))
             && let Some(elapsed) = self.mpv.take_live_tune_elapsed()
         {
             tracing::info!(
@@ -2176,19 +2368,25 @@ impl<'session> GlHost<'session> {
         next_repaint
     }
 
-    /// The playback phase and video presence the PiP model reads. The host does not observe
-    /// loading states or the video track yet, so a loaded item reads as playing or paused, and
-    /// video is assumed once the renderer is ready. Audio-only files are not refused yet.
+    /// The playback phase and video presence the PiP model reads. A loaded item reads as
+    /// playing or paused; audio-only media has no video track and is refused.
     fn pip_playback(&self) -> (Option<PlaybackPhase>, bool) {
         let loaded = self.mpv.has_media() && self.mpv.has_renderer();
+        let has_video = loaded && self.mpv.has_video_track().unwrap_or(false);
         let phase = loaded.then(|| match self.mpv.controls_snapshot().paused {
             Some(true) => PlaybackPhase::Paused,
             _ => PlaybackPhase::Playing,
         });
-        (phase, loaded)
+        (phase, has_video)
     }
 
     fn toggle_pip(&mut self, event_loop: &ActiveEventLoop) {
+        // While the previous transition is still settling in the OS, queue this toggle (or
+        // cancel the queued one) instead of applying a second transition over it (PB-19).
+        // The queued toggle runs from `render` once the settle window elapses.
+        if !self.pip_toggle_gate.request(Instant::now()) {
+            return;
+        }
         if self.pip.is_pip() {
             let monitors = window_hooks::monitor_infos(event_loop);
             match self.pip.leave(&monitors) {
@@ -2645,6 +2843,13 @@ impl<'session> GlHost<'session> {
             .flush_report_actions(self.osd_clock.elapsed(), |action| {
                 app.report_playback_action(action)
             });
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            let now = self.osd_clock.elapsed();
+            let app = &mut self.kattri_app;
+            self.external_reports
+                .flush(now, |action| app.report_playback_action(action));
+        }
     }
 
     fn sync_report_connection(&mut self) {
@@ -2654,10 +2859,21 @@ impl<'session> GlHost<'session> {
         }
         self.report_connection_generation = generation;
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        self.external_playback.take();
+        let external_counts = {
+            self.external_playback.take();
+            self.external_reports.clear_for_connection_change()
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let external_counts = ReportCounts::default();
         self.sync_play_bridge.clear();
-        let had_context = self.mpv.has_reporting_context();
+        let had_context =
+            self.mpv.has_reporting_context() || external_counts != ReportCounts::default();
         let counts = self.mpv.clear_reporting_for_connection_change();
+        let counts = ReportCounts {
+            started: counts.started + external_counts.started,
+            progress: counts.progress + external_counts.progress,
+            stopped: counts.stopped + external_counts.stopped,
+        };
         self.report_connection_notice = had_context.then(|| {
             format!(
                 "Jellyfin connection changed. Reports from the previous sign-in were discarded (Start: {}, Progress: {}, Stop: {}). Current playback continues without session reporting.",
@@ -2671,39 +2887,70 @@ impl<'session> GlHost<'session> {
         &mut self,
         playback: jellyfin_egui_client::PreparedPlayback,
     ) -> Option<jellyfin_egui_client::PreparedPlayback> {
-        self.external_playback.take();
+        if let Some(mut previous) = self.external_playback.take() {
+            let actions = previous.cancel(self.osd_clock.elapsed());
+            self.external_reports.push_actions(actions);
+        }
         if !self.kattri_app.external_video_player_enabled() {
             return Some(playback);
         }
         let Some(start_ticks) = playback.external_resume_position() else {
             return Some(playback);
         };
-        let Some((mut child, name)) =
-            external_player::ExternalPlayback::launch(playback.url(), start_ticks)
-        else {
-            self.set_shell_notice("Could not open MPV or VLC. Using Jetfin's player.".to_owned());
-            return Some(playback);
+        let settings = self.kattri_app.playback_settings().clone();
+        let metadata = self
+            .mpv
+            .reporting_enabled()
+            .then(|| playback.report_metadata().clone());
+        let generation = self.kattri_app.playback_start_generation();
+        let mut external = match external_player::ExternalPlayback::launch(
+            &settings,
+            playback.url(),
+            start_ticks,
+            metadata,
+            generation,
+        ) {
+            Ok(external) => external,
+            Err(error) => {
+                self.set_shell_notice(format!("{error} Using Jetfin's player."));
+                return Some(playback);
+            }
         };
         let (_, relay, _, _) = playback.into_parts();
         let Some(relay) = relay else {
-            let _ = child.kill();
-            let _ = child.wait();
+            let actions = external.cancel(self.osd_clock.elapsed());
+            self.external_reports.push_actions(actions);
             self.kattri_app
                 .playback_start_failed("Playback relay handle is unavailable.");
             return None;
         };
+        external.attach_relay(relay);
         self.mpv.stop_playback();
-        self.external_playback = Some(external_player::ExternalPlayback::new(child, relay));
+        let label = external.label();
+        let progress = external.progress_supported();
+        self.external_playback = Some(external);
         self.kattri_app.playback_start_opening();
         self.kattri_app
             .playback_loaded(self.kattri_app.playback_start_generation());
-        self.set_shell_notice(format!("Opened in {name}"));
+        self.set_shell_notice(if progress {
+            format!("Opened in {label}")
+        } else {
+            format!("Opened in {label}. Progress sync is not available for this player.")
+        });
         self.egui.request_repaint();
         None
     }
 
     fn report_retry_delay(&self) -> Option<Duration> {
-        self.mpv.report_retry_delay(self.osd_clock.elapsed())
+        let now = self.osd_clock.elapsed();
+        let delay = self.mpv.report_retry_delay(now);
+        // A final external Stop can still need a retry after the player exits.
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        let delay = delay
+            .into_iter()
+            .chain(self.external_reports.retry_delay(now))
+            .min();
+        delay
     }
 
     fn poll_sync_play_status(&mut self) {
@@ -2763,7 +3010,16 @@ impl<'session> GlHost<'session> {
 
     fn begin_close(&mut self) {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        self.external_playback.take();
+        {
+            if let Some(external) = self.external_playback.as_mut() {
+                let actions = external.finish(
+                    self.osd_clock.elapsed(),
+                    external_player::ExternalEndReason::Stopped,
+                );
+                self.external_reports.push_actions(actions);
+            }
+            self.external_playback.take();
+        }
         if self.mpv.has_media() {
             self.mpv.stop_playback();
         }
@@ -2774,26 +3030,48 @@ impl<'session> GlHost<'session> {
     }
 
     fn advance_close(&mut self) -> bool {
+        matches!(self.advance_close_state(), CloseAdmission::Ready)
+    }
+
+    /// One close step, keeping the admission so a restart can tell a retry from
+    /// a timeout. `Ready` means the host was destroyed.
+    fn advance_close_state(&mut self) -> CloseAdmission {
         self.flush_playback_reports();
-        match self
-            .report_close_grace
-            .advance(self.osd_clock.elapsed(), self.mpv.has_pending_reports())
-        {
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        let external_pending = self.external_reports.has_pending();
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let external_pending = false;
+        match self.report_close_grace.advance(
+            self.osd_clock.elapsed(),
+            self.mpv.has_pending_reports() || external_pending,
+        ) {
             CloseAdmission::Ready => {
                 self.shutdown_error = None;
-                self.destroy()
+                if self.destroy() {
+                    CloseAdmission::Ready
+                } else {
+                    CloseAdmission::Retry
+                }
             }
-            CloseAdmission::Retry => false,
-            CloseAdmission::Idle => false,
             CloseAdmission::TimedOut => {
                 let counts = self.mpv.pending_report_counts();
+                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+                let counts = {
+                    let external = self.external_reports.counts();
+                    ReportCounts {
+                        started: counts.started + external.started,
+                        progress: counts.progress + external.progress,
+                        stopped: counts.stopped + external.stopped,
+                    }
+                };
                 self.shutdown_error = Some(format!(
                     "Close delayed: playback reports have not been accepted (Start: {}, Progress: {}, Stop: {}). They remain retained. Retry closing after the network queue recovers.",
                     counts.started, counts.progress, counts.stopped,
                 ));
                 self.window.request_redraw();
-                false
+                CloseAdmission::TimedOut
             }
+            admission => admission,
         }
     }
 }
@@ -2841,16 +3119,18 @@ fn show_music_transport(
     elapsed: Duration,
     paused: Option<bool>,
 ) {
-    let palette = jellyfin_egui_client::active_palette();
+    let palette = active_palette();
     egui::Panel::bottom("music_transport")
         .frame(
             egui::Frame::new()
                 .fill(palette.panel)
+                .stroke(egui::Stroke::new(1.0, palette.divider))
                 .inner_margin(egui::Margin::symmetric(16, 6)),
         )
         .show(root, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Previous track").clicked() && app.on_music_previous(item_id, elapsed)
+                if player_controls::overlay_button(ui, "Previous track", false).clicked()
+                    && app.on_music_previous(item_id, elapsed)
                 {
                     mpv.seek_absolute(Duration::ZERO);
                 }
@@ -2859,69 +3139,20 @@ fn show_music_transport(
                 } else {
                     "Pause"
                 };
-                if ui
-                    .add_enabled(paused.is_some(), egui::Button::new(label))
+                if player_controls::overlay_button_styled(ui, label, true, paused.is_some(), 1.0)
                     .clicked()
                 {
                     mpv.toggle_paused();
                 }
-                if ui.button("Next track").clicked() {
+                if player_controls::overlay_button(ui, "Next track", false).clicked() {
                     app.on_music_next(item_id);
                 }
-                if ui.button("Stop").clicked() {
+                if player_controls::overlay_button(ui, "Stop", false).clicked() {
                     mpv.stop_playback();
                 }
-                ui.add(egui::Label::new(title).truncate());
+                ui.add(egui::Label::new(egui::RichText::new(title).color(palette.text)).truncate());
             });
         });
-}
-
-fn show_browsing_video(
-    ctx: &egui::Context,
-    mpv: &mut MpvHost<'_>,
-    texture: egui::TextureId,
-    size: egui::Vec2,
-    paused: Option<bool>,
-) -> bool {
-    let palette = jellyfin_egui_client::active_palette();
-    egui::Area::new(egui::Id::unique("browsing-video"))
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(palette.panel)
-                .stroke(egui::Stroke::new(1.0, palette.muted))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                        texture, size,
-                    )));
-                    ui.horizontal(|ui| {
-                        let label = if paused == Some(true) {
-                            "Play"
-                        } else {
-                            "Pause"
-                        };
-                        if ui
-                            .add_enabled(
-                                paused.is_some() && !mpv.live_stream_active(),
-                                egui::Button::new(label),
-                            )
-                            .clicked()
-                        {
-                            mpv.toggle_paused();
-                        }
-                        if ui.button("Stop").clicked() {
-                            mpv.stop_playback();
-                        }
-                        ui.button("Expand").clicked()
-                    })
-                    .inner
-                })
-                .inner
-        })
-        .inner
 }
 
 /// How long before the end of an episode the Up Next card appears.
@@ -2959,32 +3190,32 @@ fn up_next_card(
         return false;
     };
     let remaining = duration.saturating_sub(osd.position).as_secs();
+    let palette = active_palette();
     egui::Area::new(egui::Id::unique("up_next_card"))
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-28.0, -150.0))
         .show(ctx, |ui| {
-            blur::show_frosted_glass_frame(ui, backdrop, 1.0, egui::Margin::same(16), |ui| {
+            blur::show_frosted_glass_frame(ui, backdrop, 1.0, blur::overlay_margin(), |ui| {
                 ui.set_max_width(340.0);
                 ui.label(
                     egui::RichText::new("Up next")
                         .size(13.0)
-                        .color(egui::Color32::from_gray(190)),
+                        .color(palette.muted),
                 );
                 ui.label(
                     egui::RichText::new(&label)
                         .size(17.0)
                         .strong()
-                        .color(egui::Color32::WHITE),
+                        .color(palette.text),
                 );
                 ui.label(
-                    egui::RichText::new(format!("Starts in {remaining} s"))
-                        .color(egui::Color32::from_gray(190)),
+                    egui::RichText::new(format!("Starts in {remaining} s")).color(palette.muted),
                 );
                 ui.horizontal(|ui| {
-                    if ui.button("Play now").clicked() {
+                    if player_controls::overlay_button(ui, "Play now", true).clicked() {
                         kattri_app.on_episode_next(&playing);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if player_controls::overlay_button(ui, "Cancel", false).clicked() {
                         kattri_app.cancel_up_next(&playing);
                     }
                 });
@@ -3003,6 +3234,7 @@ fn osd_controls(
     fullscreen_toggle_requested: &mut bool,
     backdrop: Option<blur::BackdropBlur>,
 ) {
+    let palette = active_palette();
     let live_stream_active = mpv.live_stream_active();
     // Reads happen before the skipper takes a mutable borrow of the host for the draw.
     let subtitle_selected = mpv.subtitle_track_selected();
@@ -3064,10 +3296,10 @@ fn osd_controls(
                 egui::RichText::new("Subtitle sync")
                     .size(11.0)
                     .strong()
-                    .color(player_controls::OSD_MUTED),
+                    .color(palette.muted),
             );
             if let Some(feedback) = osd.burn_in_subtitle_feedback.or(osd.track_feedback) {
-                ui.small(feedback);
+                ui.label(egui::RichText::new(feedback).color(palette.muted));
             }
             let delay_text = subtitle_delay_seconds.map_or_else(
                 || "Delay: --".to_owned(),
@@ -3076,13 +3308,13 @@ fn osd_controls(
             ui.label(
                 egui::RichText::new(delay_text)
                     .size(12.0)
-                    .color(player_controls::OSD_MUTED),
+                    .color(palette.muted),
             );
             let sync_color = match sync_feedback_tone {
-                mpv_host::SyncFeedbackTone::Error => egui::Color32::LIGHT_RED,
-                mpv_host::SyncFeedbackTone::Success => egui::Color32::from_rgb(130, 220, 150),
+                mpv_host::SyncFeedbackTone::Error => palette.danger,
+                mpv_host::SyncFeedbackTone::Success => palette.accent,
                 mpv_host::SyncFeedbackTone::Guidance | mpv_host::SyncFeedbackTone::Pending => {
-                    player_controls::OSD_MUTED
+                    palette.muted
                 }
             };
             ui.add(
@@ -3111,29 +3343,49 @@ fn osd_controls(
                 }
             });
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(subtitle_selected, egui::Button::new("-100ms"))
-                    .clicked()
+                if player_controls::overlay_button_styled(
+                    ui,
+                    "-100ms",
+                    false,
+                    subtitle_selected,
+                    osd.opacity,
+                )
+                .clicked()
                 {
                     delay_nudge = Some(-0.1);
                 }
-                if ui
-                    .add_enabled(subtitle_selected, egui::Button::new("+100ms"))
-                    .clicked()
+                if player_controls::overlay_button_styled(
+                    ui,
+                    "+100ms",
+                    false,
+                    subtitle_selected,
+                    osd.opacity,
+                )
+                .clicked()
                 {
                     delay_nudge = Some(0.1);
                 }
-                if ui
-                    .add_enabled(subtitle_selected, egui::Button::new("Reset"))
-                    .clicked()
+                if player_controls::overlay_button_styled(
+                    ui,
+                    "Reset",
+                    false,
+                    subtitle_selected,
+                    osd.opacity,
+                )
+                .clicked()
                 {
                     reset_delay = true;
                 }
             });
             if subtitle_search_available
-                && ui
-                    .button(jellyfin_egui_client::search_subtitles_label())
-                    .clicked()
+                && player_controls::overlay_button_styled(
+                    ui,
+                    jellyfin_egui_client::search_subtitles_label(),
+                    true,
+                    true,
+                    osd.opacity,
+                )
+                .clicked()
             {
                 search_subtitles = true;
                 ui.close();
@@ -3165,6 +3417,12 @@ fn osd_controls(
         match action {
             PlayerControlAction::SeekRelative(delta) => mpv.seek_relative(delta),
             PlayerControlAction::SeekAbsolute(target) => mpv.seek_absolute(target),
+            PlayerControlAction::SegmentSkipped(kind) => {
+                if let Some(item_id) = playing_item_id.as_deref() {
+                    let now = ui.input(|input| input.time);
+                    kattri_app.on_manual_segment_skip(item_id, kind, now);
+                }
+            }
             PlayerControlAction::TogglePause if live_stream_active => mpv.stop_playback(),
             PlayerControlAction::TogglePause => mpv.toggle_paused(),
             PlayerControlAction::PreviousTrack => {
@@ -3264,32 +3522,27 @@ fn osd_controls(
             .interactable(false)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
             .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_black_alpha(205))
-                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(36)))
-                    .corner_radius(egui::CornerRadius::same(16))
-                    .inner_margin(egui::Margin::symmetric(14, 7))
-                    .show(ui, |ui| {
-                        if let Some(feedback) = osd.feedback {
-                            let color = if feedback.is_error {
-                                egui::Color32::LIGHT_RED
-                            } else {
-                                egui::Color32::WHITE
-                            };
-                            ui.label(
-                                egui::RichText::new(&feedback.message)
-                                    .size(13.0)
-                                    .color(color),
-                            );
-                        }
-                        if let Some(feedback) = osd.quality_feedback {
-                            ui.label(
-                                egui::RichText::new(feedback)
-                                    .size(13.0)
-                                    .color(egui::Color32::from_gray(225)),
-                            );
-                        }
-                    });
+                blur::show_frosted_glass_frame(ui, None, 1.0, blur::overlay_margin(), |ui| {
+                    if let Some(feedback) = osd.feedback {
+                        let color = if feedback.is_error {
+                            palette.danger
+                        } else {
+                            palette.text
+                        };
+                        ui.label(
+                            egui::RichText::new(&feedback.message)
+                                .size(13.0)
+                                .color(color),
+                        );
+                    }
+                    if let Some(feedback) = osd.quality_feedback {
+                        ui.label(
+                            egui::RichText::new(feedback)
+                                .size(13.0)
+                                .color(palette.muted),
+                        );
+                    }
+                });
             });
     }
 }
@@ -3386,6 +3639,192 @@ fn handle_winit_media_key(
     }
 }
 
+fn window_theme_for_palette(palette: Palette) -> Theme {
+    let background = palette.background;
+    let luminance = 0.2126 * f32::from(background.r())
+        + 0.7152 * f32::from(background.g())
+        + 0.0722 * f32::from(background.b());
+    if luminance > 127.5 {
+        Theme::Light
+    } else {
+        Theme::Dark
+    }
+}
+
+/// Native window chrome for the current theme preference.
+///
+/// In `System` mode the OS owns the chrome (`None`), which also keeps
+/// `WindowEvent::ThemeChanged` flowing on platforms that stop reporting it
+/// once the window appearance is pinned. Explicit app themes pin the window to
+/// the palette's variant.
+fn native_window_theme(preference: egui::ThemePreference, palette: Palette) -> Option<Theme> {
+    match preference {
+        egui::ThemePreference::System => None,
+        egui::ThemePreference::Dark | egui::ThemePreference::Light => {
+            Some(window_theme_for_palette(palette))
+        }
+    }
+}
+
+fn clear_color(background: egui::Color32) -> [f32; 4] {
+    [
+        f32::from(background.r()) / 255.0,
+        f32::from(background.g()) / 255.0,
+        f32::from(background.b()) / 255.0,
+        1.0,
+    ]
+}
+
+/// FNV-1a 64-bit constants for the frame fingerprint.
+const FINGERPRINT_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FINGERPRINT_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fingerprint_u32(hash: u64, value: u32) -> u64 {
+    (hash ^ u64::from(value)).wrapping_mul(FINGERPRINT_PRIME)
+}
+
+fn fingerprint_u64(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(FINGERPRINT_PRIME)
+}
+
+fn fingerprint_f32(hash: u64, value: f32) -> u64 {
+    fingerprint_u32(hash, value.to_bits())
+}
+
+fn fingerprint_texture(hash: u64, texture: egui::TextureId) -> u64 {
+    match texture {
+        egui::TextureId::Managed(id) => fingerprint_u64(fingerprint_u64(hash, 0), id),
+        egui::TextureId::User(id) => fingerprint_u64(fingerprint_u64(hash, 1), id),
+    }
+}
+
+/// Fingerprint of everything that determines the pixels egui draws into the window for one
+/// frame: the surface, the clear color and every tessellated vertex and index. Equal
+/// fingerprints (with an unchanged video texture) mean the frame would present exactly what is
+/// already on screen. `None` means the frame contains a paint callback whose output cannot be
+/// compared, so the caller must present.
+fn frame_fingerprint(
+    primitives: &[egui::epaint::ClippedPrimitive],
+    pixels_per_point: f32,
+    size: PhysicalSize<u32>,
+    clear: [f32; 4],
+) -> Option<u64> {
+    let mut hash = FINGERPRINT_OFFSET;
+    hash = fingerprint_f32(hash, pixels_per_point);
+    hash = fingerprint_u32(hash, size.width);
+    hash = fingerprint_u32(hash, size.height);
+    for channel in clear {
+        hash = fingerprint_f32(hash, channel);
+    }
+    hash = fingerprint_u64(hash, primitives.len() as u64);
+    for clipped in primitives {
+        hash = fingerprint_f32(hash, clipped.clip_rect.min.x);
+        hash = fingerprint_f32(hash, clipped.clip_rect.min.y);
+        hash = fingerprint_f32(hash, clipped.clip_rect.max.x);
+        hash = fingerprint_f32(hash, clipped.clip_rect.max.y);
+        match &clipped.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                hash = fingerprint_texture(hash, mesh.texture_id);
+                hash = fingerprint_u64(hash, mesh.vertices.len() as u64);
+                for vertex in &mesh.vertices {
+                    hash = fingerprint_f32(hash, vertex.pos.x);
+                    hash = fingerprint_f32(hash, vertex.pos.y);
+                    hash = fingerprint_f32(hash, vertex.uv.x);
+                    hash = fingerprint_f32(hash, vertex.uv.y);
+                    hash = fingerprint_u32(hash, u32::from_le_bytes(vertex.color.to_array()));
+                }
+                hash = fingerprint_u64(hash, mesh.indices.len() as u64);
+                for &index in &mesh.indices {
+                    hash = fingerprint_u32(hash, index);
+                }
+            }
+            egui::epaint::Primitive::Callback(_) => return None,
+        }
+    }
+    Some(hash)
+}
+
+/// Why a redraw must present even when its tessellated output matches the last presented frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PresentNeeds {
+    /// Pointer, keyboard, touch or gamepad activity arrived this frame.
+    input: bool,
+    /// egui uploaded or freed a texture, so the image can change without new vertices.
+    textures_changed: bool,
+    /// libmpv or the backdrop blur rewrote the video texture.
+    video_changed: bool,
+    /// A screenshot was requested from this frame.
+    screenshot: bool,
+    /// The next repaint is due immediately; presenting keeps the vsync throttle.
+    immediate_repaint: bool,
+}
+
+impl PresentNeeds {
+    fn any(self) -> bool {
+        self.input
+            || self.textures_changed
+            || self.video_changed
+            || self.screenshot
+            || self.immediate_repaint
+    }
+}
+
+/// Decides which redraws need a buffer swap. A redraw whose tessellated output matches the last
+/// presented frame, with no input, texture, video or window change behind it, would show exactly
+/// the pixels already on screen, so the swap (and its vsync wait) is skipped.
+#[derive(Default)]
+struct PresentThrottle {
+    /// Fingerprint of the last frame that reached the window.
+    last_presented: Option<u64>,
+    /// A window event invalidated the presented image; the next redraw must present.
+    window_invalidated: bool,
+}
+
+impl PresentThrottle {
+    /// A resize, scale change, expose or occlusion change can leave the front buffer stale even
+    /// when the next frame draws the same content.
+    fn note_window_invalidated(&mut self) {
+        self.window_invalidated = true;
+    }
+
+    fn should_present(&self, fingerprint: Option<u64>, needs: PresentNeeds) -> bool {
+        self.window_invalidated
+            || needs.any()
+            || match (fingerprint, self.last_presented) {
+                (Some(current), Some(last)) => current != last,
+                _ => true,
+            }
+    }
+
+    /// Records a completed swap. Only call it after the buffer swap succeeded.
+    fn presented(&mut self, fingerprint: Option<u64>) {
+        self.last_presented = fingerprint;
+        self.window_invalidated = false;
+    }
+}
+
+/// Fit the current video texture inside the new theater box without changing its aspect ratio
+/// while a newly requested FBO size is still settling.
+fn fit_video_aspect_rect(container: egui::Rect, texture_size: Option<[u32; 2]>) -> egui::Rect {
+    let Some([width, height]) = texture_size else {
+        return container;
+    };
+    if width == 0 || height == 0 || container.width() <= 0.0 || container.height() <= 0.0 {
+        return container;
+    }
+    let texture_aspect = width as f32 / height as f32;
+    let container_aspect = container.width() / container.height();
+    if (texture_aspect - container_aspect).abs() < 1e-4 {
+        return container;
+    }
+    let size = if texture_aspect > container_aspect {
+        egui::vec2(container.width(), container.width() / texture_aspect)
+    } else {
+        egui::vec2(container.height() * texture_aspect, container.height())
+    };
+    egui::Rect::from_center_size(container.center(), size)
+}
+
 fn host_shortcut_action(events: &[egui::Event]) -> Option<HostShortcutAction> {
     events.iter().find_map(|event| {
         let egui::Event::Key {
@@ -3398,23 +3837,26 @@ fn host_shortcut_action(events: &[egui::Event]) -> Option<HostShortcutAction> {
         else {
             return None;
         };
-        if modifiers.mac_cmd {
-            return None;
-        }
+        let primary = modifiers.ctrl || modifiers.command || modifiers.mac_cmd;
         match key {
-            egui::Key::F11 if !modifiers.ctrl && !modifiers.shift && !modifiers.alt => {
+            egui::Key::F11 if !primary && !modifiers.shift && !modifiers.alt => {
                 Some(HostShortcutAction::ToggleFullscreen)
             }
-            egui::Key::Enter if modifiers.alt && !modifiers.ctrl && !modifiers.shift => {
+            egui::Key::Enter if modifiers.alt && !primary && !modifiers.shift => {
                 Some(HostShortcutAction::ToggleFullscreen)
             }
-            egui::Key::M if modifiers.ctrl && !modifiers.shift && !modifiers.alt => {
+            egui::Key::F
+                if modifiers.ctrl && modifiers.mac_cmd && !modifiers.shift && !modifiers.alt =>
+            {
+                Some(HostShortcutAction::ToggleFullscreen)
+            }
+            egui::Key::M if primary && !modifiers.shift && !modifiers.alt => {
                 Some(HostShortcutAction::Minimize)
             }
-            egui::Key::A if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+            egui::Key::A if primary && modifiers.shift && !modifiers.alt => {
                 Some(HostShortcutAction::ToggleAlwaysOnTop)
             }
-            egui::Key::W if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+            egui::Key::W if primary && modifiers.shift && !modifiers.alt => {
                 Some(HostShortcutAction::ToggleTvMode)
             }
             _ => None,
@@ -3605,6 +4047,21 @@ fn theater_skeleton_visible_with_quality(
 
 fn should_use_theater_view(renderer_available: bool, player_surface_active: bool) -> bool {
     renderer_available && player_surface_active
+}
+
+/// Only enter libmpv's render/GL-state guard when a renderer exists and libmpv has media.
+///
+/// The host keeps a renderer and video FBO alive from startup, so repaints while browsing would
+/// otherwise make the GL context current and snapshot/restore egui's GL state just to learn that
+/// libmpv has no frame. `MpvHost::has_media` stays true while loading, for loaded video and
+/// audio-only media, during replacements, in PiP and for paused target redraws; the load request
+/// handled earlier in this frame is already visible to the gate.
+fn with_video_render_gate<T>(
+    renderer_available: bool,
+    media_active: bool,
+    render: impl FnOnce() -> T,
+) -> Option<T> {
+    (renderer_available && media_active).then(render)
 }
 
 /// Dim player-bar skeleton shown while stream negotiation is in flight so the theater frame
@@ -3809,7 +4266,13 @@ struct MpvRuntime {
 
 impl MpvRuntime {
     fn load() -> Result<Self, String> {
-        let library = MpvLibrary::load().map_err(|error| error.to_string())?;
+        // A signature-verified managed engine must never fall back silently to an
+        // unmanaged libmpv: About would still report the managed engine as verified.
+        let library = match jellyfin_egui_client::verified_media_engine() {
+            Some(path) => MpvLibrary::load_from_path(path)
+                .map_err(|error| format!("managed media engine failed to load: {error}"))?,
+            None => MpvLibrary::load().map_err(|error| error.to_string())?,
+        };
         let session = MpvSession::new(&library).map_err(|error| error.to_string())?;
         Ok(Self {
             _library: library,
@@ -3839,6 +4302,11 @@ struct HostApp<'session> {
     presence: Option<PresenceBinding<IpcTransport>>,
     /// Monotonic origin for the presence clock, which the binding's `shutdown` takes.
     started: Instant,
+    /// A restart the app requested. It runs after the event loop stops and the
+    /// app is dropped, so every queued write has finished.
+    restart: Option<RestartRequest>,
+    /// The close for `restart` has started, so it is not begun twice.
+    restart_closing: bool,
 }
 
 impl<'session> HostApp<'session> {
@@ -3868,6 +4336,8 @@ impl<'session> HostApp<'session> {
             failure_message: None,
             presence: None,
             started: Instant::now(),
+            restart: None,
+            restart_closing: false,
         }
     }
 }
@@ -3904,6 +4374,7 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
         if let Some(mut host) = self.suspended_host.take() {
             match android::restore_surface(&mut host) {
                 Ok(()) => {
+                    host.present.note_window_invalidated();
                     host.window.request_redraw();
                     self.host = Some(host);
                     return;
@@ -3970,6 +4441,10 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
 
         match event {
             WindowEvent::CloseRequested => {
+                // An explicit close cancels a requested restart: the user asked
+                // to stop, not to reopen.
+                self.restart = None;
+                self.restart_closing = false;
                 host.save_window_geometry(event_loop);
                 host.begin_close();
                 if host.advance_close() {
@@ -3989,6 +4464,7 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                 host.touch_window_geometry();
                 host.window.request_redraw();
             }
+            WindowEvent::ScaleFactorChanged { .. } => host.handle_scale_factor_changed(),
             WindowEvent::Moved(_) => host.touch_window_geometry(),
             WindowEvent::KeyboardInput {
                 event: key_event, ..
@@ -4010,11 +4486,51 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                 host.window_focused = focused;
                 host.cursor_idle_since = Instant::now();
                 host.show_cursor();
+                if focused {
+                    // The window may have been covered while it was away.
+                    host.present.note_window_invalidated();
+                }
                 #[cfg(windows)]
                 host.on_window_focus_changed(focused, Instant::now());
             }
+            WindowEvent::Occluded(_) => {
+                // The platform can discard the front buffer while the window is hidden.
+                host.present.note_window_invalidated();
+            }
+            WindowEvent::ThemeChanged(_) => {
+                // egui-winit already stored the new OS theme for the next
+                // frame; repaint so the per-frame theme apply picks it up.
+                host.present.note_window_invalidated();
+                host.window.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
                 let delay = host.render(event_loop);
+                if self.restart.is_none()
+                    && let Some(request) = host.kattri_app.restart_request().cloned()
+                {
+                    self.restart = Some(request);
+                }
+                if self.restart.is_some() {
+                    if !self.restart_closing {
+                        host.save_window_geometry(event_loop);
+                        host.begin_close();
+                        self.restart_closing = true;
+                    }
+                    // Keep the window until playback reports are admitted.
+                    match host.advance_close_state() {
+                        CloseAdmission::Ready => event_loop.exit(),
+                        CloseAdmission::Retry => host.window.request_redraw(),
+                        CloseAdmission::Idle | CloseAdmission::TimedOut => {
+                            // The shutdown error is on screen. Drop the request
+                            // and let the page offer the restart again.
+                            host.kattri_app.cancel_restart_request();
+                            self.restart = None;
+                            self.restart_closing = false;
+                        }
+                    }
+                    self.redraw_at = None;
+                    return;
+                }
                 self.redraw_at = if delay.is_zero() {
                     host.window.request_redraw();
                     None
@@ -4175,6 +4691,24 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                         .map_or(deadline, |current| current.min(deadline)),
                 );
             }
+            if let Some(deadline) = host.display_switch.restore_deadline() {
+                self.redraw_at = Some(
+                    self.redraw_at
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
+            if let Some(deadline) = host.mpv.resume_deadline() {
+                self.redraw_at = Some(
+                    self.redraw_at
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
+            if let Some(deadline) = host.pip_toggle_gate.deadline() {
+                self.redraw_at = Some(
+                    self.redraw_at
+                        .map_or(deadline, |current| current.min(deadline)),
+                );
+            }
             #[cfg(debug_assertions)]
             if let Some(dir) = std::env::var_os("KATTRI_DEBUG_DIR").map(std::path::PathBuf::from) {
                 if dir.join("commands.txt").exists() || dir.join("screenshot.request").exists() {
@@ -4268,11 +4802,6 @@ fn duration_from_seconds(seconds: f64) -> Option<Duration> {
 /// Starts the production log file and the panic log. A failure (no data folder, read-only disk,
 /// a subscriber already installed) leaves the app running without a log file.
 fn init_logging() -> Option<kattri_logging::LogGuard> {
-    #[cfg(target_os = "android")]
-    let dir = kattri_platform::app_dirs::AppDirs::get()?
-        .data_local_dir()
-        .join("logs");
-    #[cfg(not(target_os = "android"))]
     let dir = kattri_logging::log_directory()?;
     let level = kattri_logging::resolve_level(
         None,
@@ -4379,10 +4908,31 @@ mod tv_keyboard;
 
 #[cfg(not(target_os = "android"))]
 fn main() -> Result<(), Box<dyn Error>> {
+    // First statement, before the event loop is built or any thread, logging runtime, or
+    // argument handling runs: `ensure_loopback_proxy_bypass` mutates the process environment
+    // and is only sound while this process is still single-threaded (PB-13). Both the smoke
+    // path and `run_host` are reached from here, so neither builds its event loop first.
+    MpvSession::ensure_loopback_proxy_bypass();
     if std::env::args_os().any(|argument| argument == "--window-smoke") {
         return run_window_smoke();
     }
     run_host(EventLoop::<HostEvent>::with_user_event().build()?)
+}
+
+/// The command that starts a replacement process. Kept separate from the
+/// spawn so a test can check that every argument stays one value.
+fn restart_command(executable: &Path, request: &RestartRequest) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    command.args(request.args());
+    command
+}
+
+/// Start the replacement process for a restart request. No shell parses the
+/// profile name, and only `--profile <name>` is passed on.
+fn relaunch(request: &RestartRequest) -> std::io::Result<()> {
+    let executable = std::env::current_exe()?;
+    restart_command(&executable, request).spawn()?;
+    Ok(())
 }
 
 fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
@@ -4412,7 +4962,15 @@ fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    #[cfg(target_os = "android")]
+    let runtime_started = Instant::now();
     let runtime = MpvRuntime::load();
+    #[cfg(target_os = "android")]
+    tracing::info!(
+        elapsed_ms = runtime_started.elapsed().as_millis() as u64,
+        ready = runtime.is_ok(),
+        "Android player runtime initialization returned"
+    );
     let runtime_error = runtime.as_ref().err().cloned();
     if let Some(error) = &runtime_error {
         report_warning(format!("libmpv runtime unavailable: {error}"));
@@ -4430,10 +4988,18 @@ fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
         proxy,
     );
     event_loop.run_app(&mut app)?;
+    let restart = app.restart.take();
+    let failure = app.failure_message.take();
+    // Drop the host first: the settings and saved-server writers flush in their
+    // Drop, so the replacement process never reads a half-written record.
+    drop(app);
     // A failed window/GL setup previously exited 0, which made installers and CI treat a dead
     // app as a successful launch. Report it as an error instead.
-    if let Some(message) = app.failure_message.take() {
+    if let Some(message) = failure {
         return Err(message.into());
+    }
+    if let Some(request) = restart {
+        relaunch(&request)?;
     }
     Ok(())
 }
@@ -4467,15 +5033,18 @@ fn should_resume_saved_sign_in(
 #[cfg(test)]
 mod tests {
     use super::{
-        CURSOR_HIDE_AFTER, HostShortcutAction, TheaterEscapeAction,
-        append_gamepad_navigation_events, cursor_should_hide, duration_from_seconds,
-        has_user_activity, host_shortcut_action, label_video_surface, playback_shortcuts_enabled,
+        CURSOR_HIDE_AFTER, HostShortcutAction, PresentNeeds, PresentThrottle, TheaterEscapeAction,
+        active_palette, append_gamepad_navigation_events, clear_color, cursor_should_hide,
+        duration_from_seconds, fit_video_aspect_rect, frame_fingerprint, has_user_activity,
+        host_shortcut_action, label_video_surface, native_window_theme, playback_shortcuts_enabled,
         player_surface_active, player_surface_active_with_quality, should_resume_saved_sign_in,
         should_use_theater_view, theater_escape_action, theater_skeleton_visible,
-        theater_skeleton_visible_with_quality, video_click_toggles,
+        theater_skeleton_visible_with_quality, video_click_toggles, window_theme_for_palette,
+        with_video_render_gate,
     };
     use egui::{Event, Key, Modifiers};
     use std::time::Duration;
+    use winit::dpi::PhysicalSize;
 
     #[test]
     fn same_generation_handoff_dispatches_end_before_loaded_in_both_frame_shapes() {
@@ -4486,7 +5055,7 @@ mod tests {
         use jellyfin_egui_client::{BurnInReplacementEnd, KattriApp};
         use mpv_render_proof::EndFileReason;
         for batched in [false, true] {
-            let mut app = KattriApp::new(egui::Context::default());
+            let mut app = KattriApp::new_for_test(egui::Context::default());
             app.setup_subtitle_handoff_test();
             let mut events = std::collections::VecDeque::new();
             events.push_back(PlaybackLifecycle::End(PlaybackEnd {
@@ -4530,7 +5099,7 @@ mod tests {
         use jellyfin_egui_client::{BurnInReplacementEnd, KattriApp};
         use mpv_render_proof::EndFileReason;
         for batched in [false, true] {
-            let mut app = KattriApp::new(egui::Context::default());
+            let mut app = KattriApp::new_for_test(egui::Context::default());
             let current = app.playback_start_generation();
             let old = current.wrapping_add(1);
             let mut queue = std::collections::VecDeque::new();
@@ -4671,6 +5240,114 @@ mod tests {
             None,
             "repeat"
         );
+        for command in [Modifiers::COMMAND, Modifiers::MAC_CMD] {
+            assert_eq!(
+                host_shortcut_action(&[key(Key::M, true, false, command)]),
+                Some(HostShortcutAction::Minimize),
+                "Cmd+M minimizes on macOS"
+            );
+            assert_eq!(
+                host_shortcut_action(&[key(Key::A, true, false, command | Modifiers::SHIFT)]),
+                Some(HostShortcutAction::ToggleAlwaysOnTop)
+            );
+            assert_eq!(
+                host_shortcut_action(&[key(Key::W, true, false, command | Modifiers::SHIFT)]),
+                Some(HostShortcutAction::ToggleTvMode)
+            );
+        }
+        assert_eq!(
+            host_shortcut_action(&[key(
+                Key::F,
+                true,
+                false,
+                Modifiers::CTRL | Modifiers::COMMAND
+            )]),
+            None,
+            "Ctrl+F on Windows/Linux must not toggle fullscreen"
+        );
+        assert_eq!(
+            host_shortcut_action(&[key(
+                Key::F,
+                true,
+                false,
+                Modifiers::CTRL | Modifiers::MAC_CMD
+            )]),
+            Some(HostShortcutAction::ToggleFullscreen),
+            "Ctrl+Cmd+F toggles fullscreen on macOS"
+        );
+        assert_eq!(
+            host_shortcut_action(&[key(Key::F, true, false, Modifiers::MAC_CMD)]),
+            None,
+            "Cmd+F alone is not fullscreen"
+        );
+    }
+
+    #[test]
+    fn native_window_theme_follows_the_os_only_in_system_mode() {
+        let palette = |background| {
+            let mut palette = active_palette();
+            palette.background = background;
+            palette
+        };
+        let dark = palette(egui::Color32::from_rgb(10, 10, 12));
+        let light = palette(egui::Color32::from_rgb(232, 236, 242));
+        // System leaves the chrome to the OS, so ThemeChanged keeps arriving.
+        assert_eq!(
+            native_window_theme(egui::ThemePreference::System, dark),
+            None
+        );
+        assert_eq!(
+            native_window_theme(egui::ThemePreference::System, light),
+            None
+        );
+        // Explicit app themes pin the chrome to their own palette.
+        assert_eq!(
+            native_window_theme(egui::ThemePreference::Dark, dark),
+            Some(winit::window::Theme::Dark)
+        );
+        assert_eq!(
+            native_window_theme(egui::ThemePreference::Light, light),
+            Some(winit::window::Theme::Light)
+        );
+    }
+
+    #[test]
+    fn native_window_theme_and_gl_clear_color_follow_the_palette() {
+        let palette = |background| {
+            let mut palette = active_palette();
+            palette.background = background;
+            palette
+        };
+        assert_eq!(
+            window_theme_for_palette(palette(egui::Color32::from_rgb(10, 10, 12))),
+            winit::window::Theme::Dark
+        );
+        assert_eq!(
+            window_theme_for_palette(palette(egui::Color32::from_rgb(232, 236, 242))),
+            winit::window::Theme::Light
+        );
+        assert_eq!(
+            clear_color(egui::Color32::from_rgb(232, 236, 242)),
+            [232.0 / 255.0, 236.0 / 255.0, 242.0 / 255.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn settling_video_keeps_its_aspect_inside_the_new_box() {
+        let box_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        assert_eq!(fit_video_aspect_rect(box_rect, Some([1600, 900])), box_rect);
+        let square = fit_video_aspect_rect(box_rect, Some([800, 600]));
+        assert!((square.width() - 1200.0).abs() < 0.01);
+        assert!((square.height() - 900.0).abs() < 0.01);
+        assert_eq!(square.center(), box_rect.center());
+        let wide = fit_video_aspect_rect(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 900.0)),
+            Some([1600, 900]),
+        );
+        assert!((wide.width() - 1200.0).abs() < 0.01);
+        assert!((wide.height() - 675.0).abs() < 0.01);
+        assert_eq!(wide.center(), egui::pos2(600.0, 450.0));
+        assert_eq!(fit_video_aspect_rect(box_rect, None), box_rect);
     }
 
     #[test]
@@ -5201,6 +5878,61 @@ mod tests {
         assert!(should_resume_saved_sign_in(&no_file, false));
     }
 
+    fn guarded_render_entries(
+        renderer_available: bool,
+        media_active: bool,
+        repaints: usize,
+    ) -> usize {
+        let mut entries = 0_usize;
+        for _ in 0..repaints {
+            let _ = with_video_render_gate(renderer_available, media_active, || {
+                entries += 1;
+            });
+        }
+        entries
+    }
+
+    #[test]
+    fn video_render_gate_skips_idle_guard_entries_but_keeps_active_playback_paths() {
+        const IDLE_REPAINTS: usize = 121;
+        assert_eq!(
+            guarded_render_entries(true, false, IDLE_REPAINTS),
+            0,
+            "browsing with a renderer but no media must not enter the GL guard"
+        );
+        assert_eq!(guarded_render_entries(false, false, IDLE_REPAINTS), 0);
+        assert_eq!(
+            guarded_render_entries(false, true, 1),
+            0,
+            "missing renderer cannot draw"
+        );
+        assert_eq!(
+            guarded_render_entries(true, true, IDLE_REPAINTS),
+            IDLE_REPAINTS,
+            "active playback keeps entering the guard on every repaint"
+        );
+        // These host states all keep MpvHost::has_media() true (file loaded/loading or pending
+        // report metadata) and the renderer present. Once stopped cleanup clears both, the gate
+        // closes again for idle browsing.
+        let states = [
+            ("first frame/loading", true, true, 1),
+            ("warm video", true, true, 1),
+            ("paused resize/redraw", true, true, 1),
+            ("quality replacement", true, true, 1),
+            ("audio-only", true, true, 1),
+            ("PiP", true, true, 1),
+            ("mobile surface resume", true, true, 1),
+            ("stopped cleanup", true, false, 0),
+        ];
+        for (name, renderer_available, media_active, expected) in states {
+            assert_eq!(
+                guarded_render_entries(renderer_available, media_active, 1),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn active_media_uses_the_theater_player_surface() {
         assert!(should_use_theater_view(true, true));
@@ -5318,6 +6050,124 @@ mod tests {
         assert_eq!(duration_from_seconds(f64::NAN), None);
         assert_eq!(duration_from_seconds(-1.0), None);
     }
+
+    fn test_primitive(color: egui::Color32) -> egui::epaint::ClippedPrimitive {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(4.0, 5.0),
+            uv: egui::pos2(0.0, 0.0),
+            color,
+        });
+        mesh.indices.push(0);
+        egui::epaint::ClippedPrimitive {
+            clip_rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(8.0, 9.0)),
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }
+    }
+
+    #[test]
+    fn frame_fingerprint_is_stable_for_identical_frames_and_sensitive_to_visible_changes() {
+        let size = PhysicalSize::new(1280, 720);
+        let clear = [0.1, 0.2, 0.3, 1.0];
+        let base = [test_primitive(egui::Color32::RED)];
+        let fingerprint = frame_fingerprint(&base, 1.0, size, clear);
+        assert!(fingerprint.is_some());
+        assert_eq!(fingerprint, frame_fingerprint(&base, 1.0, size, clear));
+        assert_ne!(
+            fingerprint,
+            frame_fingerprint(&[test_primitive(egui::Color32::BLUE)], 1.0, size, clear),
+            "vertex color"
+        );
+        assert_ne!(
+            fingerprint,
+            frame_fingerprint(&base, 1.5, size, clear),
+            "pixels per point"
+        );
+        assert_ne!(
+            fingerprint,
+            frame_fingerprint(&base, 1.0, PhysicalSize::new(1281, 720), clear),
+            "surface size"
+        );
+        assert_ne!(
+            fingerprint,
+            frame_fingerprint(&base, 1.0, size, [0.1, 0.2, 0.4, 1.0]),
+            "clear color"
+        );
+        assert_ne!(
+            fingerprint,
+            frame_fingerprint(&[], 1.0, size, clear),
+            "primitive count"
+        );
+    }
+
+    #[test]
+    fn idle_redraws_keep_the_presented_buffer_until_something_changes() {
+        let mut present = PresentThrottle::default();
+        // The first frame must always reach the window.
+        assert!(present.should_present(Some(7), PresentNeeds::default()));
+        present.presented(Some(7));
+        // Same pixels and nothing else pending: no swap.
+        assert!(!present.should_present(Some(7), PresentNeeds::default()));
+        // A new tessellation presents and becomes the new baseline.
+        assert!(present.should_present(Some(8), PresentNeeds::default()));
+        present.presented(Some(8));
+        assert!(!present.should_present(Some(8), PresentNeeds::default()));
+        // Returning to the old image is a change, not a match against the first frame.
+        assert!(present.should_present(Some(7), PresentNeeds::default()));
+    }
+
+    #[test]
+    fn every_present_need_forces_a_swap_of_an_otherwise_identical_frame() {
+        let needs = [
+            PresentNeeds {
+                input: true,
+                ..Default::default()
+            },
+            PresentNeeds {
+                textures_changed: true,
+                ..Default::default()
+            },
+            PresentNeeds {
+                video_changed: true,
+                ..Default::default()
+            },
+            PresentNeeds {
+                screenshot: true,
+                ..Default::default()
+            },
+            PresentNeeds {
+                immediate_repaint: true,
+                ..Default::default()
+            },
+        ];
+        for need in needs {
+            let mut present = PresentThrottle::default();
+            present.presented(Some(3));
+            assert!(present.should_present(Some(3), need), "{need:?}");
+        }
+    }
+
+    #[test]
+    fn window_invalidation_forces_exactly_one_more_swap() {
+        let mut present = PresentThrottle::default();
+        present.presented(Some(1));
+        present.note_window_invalidated();
+        assert!(present.should_present(Some(1), PresentNeeds::default()));
+        // The requirement stays pending until the swap actually happens.
+        assert!(present.should_present(Some(1), PresentNeeds::default()));
+        present.presented(Some(1));
+        assert!(!present.should_present(Some(1), PresentNeeds::default()));
+    }
+
+    #[test]
+    fn unfingerprintable_frames_always_present() {
+        let mut present = PresentThrottle::default();
+        assert!(present.should_present(None, PresentNeeds::default()));
+        present.presented(None);
+        assert!(present.should_present(None, PresentNeeds::default()));
+        // A later fingerprintable frame is still compared conservatively.
+        assert!(present.should_present(Some(1), PresentNeeds::default()));
+    }
 }
 
 #[cfg(test)]
@@ -5358,5 +6208,24 @@ mod up_next_tests {
             episode,
             Some(late_credits)
         ));
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restart_command;
+    use jellyfin_egui_client::RestartRequest;
+    use std::path::Path;
+
+    #[test]
+    fn a_restart_passes_the_profile_as_one_argument() {
+        let request = RestartRequest::for_profile("kids").expect("a profile makes a request");
+        let command = restart_command(Path::new("jetfin.exe"), &request);
+        assert_eq!(command.get_program().to_string_lossy(), "jetfin.exe");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--profile", "kids"]);
     }
 }

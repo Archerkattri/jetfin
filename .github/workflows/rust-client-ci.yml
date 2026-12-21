@@ -84,6 +84,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test_qa_clickthrough.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/package_smoke.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging/roku/package_roku.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # Real libmpv runtime: the pinned, SHA-256-verified LGPL libmpv-2.dll from
   # packaging/libmpv/manifest.toml, a software decoder and the null audio/video outputs. It

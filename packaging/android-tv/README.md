@@ -16,10 +16,20 @@ rustup target add aarch64-linux-android
 python packaging/android-tv/build.py --sdk "$ANDROID_HOME" --java-home "$JAVA_HOME"
 ```
 
-The output in `target/android-tv/` is debug-signed for sideloading and targets
+The default output in `target/android-tv/` is debug-signed for sideloading and targets
 64-bit ARM TVs running Android 9 (API 28) or newer. The build caches its downloads
 in that same directory and checks their SHA-256 digests before using them.
 The libmpv archive carries its license notices in the APK.
+
+For an owner-signed production APK, pass `--signing release --profile release` with
+a keystore outside the checkout, key alias and password environment variables; see
+[the distribution runbook](DISTRIBUTION.md) for signing inputs, versioning, GitHub
+APK/checksum configuration, sideloading and store blockers and feasibility notes.
+
+The same ARM64 APK runs on Fire TV (Fire OS 7, 8, and 14) devices with API 28+,
+the Leanback launcher, OpenGL ES 3.0, and 64-bit ARM. It is not for Vega OS Fire TV
+devices, which cannot install Android APKs. See the distribution runbook for Fire TV
+installation and compatibility checks.
 
 For a UI build on an x86-64 emulator, install `x86_64-linux-android` with rustup
 and pass `--abi x86_64`. The x86-64 build omits libmpv and cannot play media.

@@ -68,6 +68,53 @@ const MAX_CHAPTER_TITLE_BYTES: usize = 1024;
 const MAX_CHAPTER_KEY_BYTES: usize = 64;
 /// Playback rates offered by the M1 controls.
 pub const PLAYBACK_SPEED_CHOICES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Loopback hosts that must never be routed through an environment HTTP proxy. The host serves
+/// its authenticated relay on 127.0.0.1; a proxy would break playback and see the capability URL.
+#[cfg(any(not(target_os = "android"), test))]
+const LOOPBACK_NO_PROXY_ENTRIES: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
+
+/// Merge the `NO_PROXY`/`no_proxy` values read as [OS strings](std::ffi::OsStr). A value that is
+/// not valid UTF-8 is read lossily instead of being dropped whole (the previous `var().ok()`
+/// behaviour): its ASCII entries still survive, only the undecodable bytes become U+FFFD, which
+/// cannot match a real host name. The loopback entries are always present in the result.
+#[cfg(any(not(target_os = "android"), test))]
+fn merged_no_proxy_values(
+    upper: Option<&std::ffi::OsStr>,
+    lower: Option<&std::ffi::OsStr>,
+) -> String {
+    let upper = upper.map(|value| value.to_string_lossy().into_owned());
+    let lower = lower.map(|value| value.to_string_lossy().into_owned());
+    merge_no_proxy(&[upper.as_deref(), lower.as_deref()])
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn merge_no_proxy(existing: &[Option<&str>]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    for source in existing.iter().flatten() {
+        for entry in source
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if !entries
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(entry))
+            {
+                entries.push(entry.to_owned());
+            }
+        }
+    }
+    for loopback in LOOPBACK_NO_PROXY_ENTRIES {
+        if !entries
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(loopback))
+        {
+            entries.push(loopback.to_owned());
+        }
+    }
+    entries.join(",")
+}
 static NEXT_OBSERVATION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ASYNC_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -510,6 +557,37 @@ pub struct MpvSession {
 }
 
 impl MpvSession {
+    /// Keep libmpv/libcurl loopback relay requests off any process-wide HTTP proxy. Existing
+    /// `NO_PROXY`/`no_proxy` entries are preserved (a non-UTF-8 value is merged lossily, see
+    /// `merged_no_proxy_values`). Call during single-threaded process startup, before any
+    /// event loop, logging runtime, or worker thread is created: the desktop `main` entry point
+    /// calls this as its first statement.
+    ///
+    /// Android `android_main` deliberately does not call this: NativeActivity is hosted by a
+    /// multi-threaded JVM, so the single-threaded precondition does not hold (PB-13). Android
+    /// app processes do not carry libcurl's process-wide proxy environment, and the relay is
+    /// loopback-only.
+    #[cfg(not(target_os = "android"))]
+    pub fn ensure_loopback_proxy_bypass() {
+        let upper = std::env::var_os("NO_PROXY");
+        let lower = std::env::var_os("no_proxy");
+        let merged = merged_no_proxy_values(upper.as_deref(), lower.as_deref());
+        let upper_current = upper.map(|value| value.to_string_lossy().into_owned());
+        let lower_current = lower.map(|value| value.to_string_lossy().into_owned());
+        if upper_current.as_deref() == Some(merged.as_str())
+            && lower_current.as_deref() == Some(merged.as_str())
+        {
+            return;
+        }
+        // SAFETY: the documented caller contract is single-threaded startup before the event
+        // loop or any worker/logging thread is created, so no other thread can concurrently
+        // access the process environment on the platforms this entry point runs on.
+        unsafe {
+            std::env::set_var("NO_PROXY", &merged);
+            std::env::set_var("no_proxy", &merged);
+        }
+    }
+
     pub fn new(library: &MpvLibrary) -> Result<Self, MpvError> {
         Self::new_with_mode(library, SessionMode::Render)
     }
@@ -982,6 +1060,51 @@ fn secondary_position_command_arguments(
         option.name.to_owned(),
         option.value,
     ]))
+}
+
+#[cfg(test)]
+mod proxy_bypass_tests {
+    use super::{merge_no_proxy, merged_no_proxy_values};
+
+    #[test]
+    fn loopback_proxy_bypass_preserves_existing_entries_and_adds_loopbacks() {
+        let merged = merge_no_proxy(&[Some("example.test, 127.0.0.1"), None]);
+        assert_eq!(merged, "example.test,127.0.0.1,localhost,::1");
+        let merged = merge_no_proxy(&[Some("LOCALHOST"), Some("corp.test")]);
+        assert_eq!(merged, "LOCALHOST,corp.test,127.0.0.1,::1");
+        assert_eq!(merge_no_proxy(&[None, None]), "127.0.0.1,localhost,::1");
+    }
+
+    #[test]
+    fn non_utf8_no_proxy_values_keep_their_ascii_entries() {
+        // Build a value that `std::env::var` would reject, without touching the process
+        // environment: 0xFF is never valid UTF-8 on Unix; an unpaired surrogate is the
+        // Windows equivalent.
+        #[cfg(unix)]
+        let bogus = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(b"corp.test,\xffbogus,example.test".to_vec())
+        };
+        #[cfg(windows)]
+        let bogus = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide = b"corp.test,"
+                .iter()
+                .map(|byte| u16::from(*byte))
+                .collect::<Vec<_>>();
+            wide.push(0xD800);
+            wide.extend(b"bogus,example.test".iter().map(|byte| u16::from(*byte)));
+            std::ffi::OsString::from_wide(&wide)
+        };
+        #[cfg(any(unix, windows))]
+        {
+            let merged = merged_no_proxy_values(Some(&bogus), None);
+            assert!(merged.starts_with("corp.test,"), "{merged}");
+            assert!(merged.contains(",example.test"), "{merged}");
+            assert!(merged.ends_with(",127.0.0.1,localhost,::1"), "{merged}");
+            assert!(!merged.contains('\0'), "{merged}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1551,7 +1674,6 @@ fn worker_main(
             (c"config", c"no"),
             (c"load-scripts", c"no"),
             (c"vo", c"libmpv"),
-            (c"alang", c"eng,en"),
             // High-precision render defaults since `config=no` disables user mpv.conf.
             (c"scale", c"spline36"),
             (c"cscale", c"spline36"),
@@ -1672,9 +1794,10 @@ fn worker_main(
     let mut observations = HashMap::new();
     let mut pending_reads = HashMap::new();
     let mut pending_track_inventories = HashMap::new();
-    loop {
-        match worker_rx.recv() {
-            Ok(WorkerMessage::Wake) => drain_events(
+
+    macro_rules! drain_queued_events {
+        () => {
+            drain_events(
                 &api,
                 handle,
                 &event_tx,
@@ -1682,7 +1805,13 @@ fn worker_main(
                 &observations,
                 &mut pending_reads,
                 &mut pending_track_inventories,
-            ),
+            )
+        };
+    }
+
+    loop {
+        match worker_rx.recv() {
+            Ok(WorkerMessage::Wake) => drain_queued_events!(),
             Ok(WorkerMessage::Command { id, arguments }) => {
                 let mut pointers: Vec<*const std::ffi::c_char> =
                     arguments.iter().map(|argument| argument.as_ptr()).collect();
@@ -1698,15 +1827,7 @@ fn worker_main(
                         error: result,
                     });
                 }
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::GetPropertyAsync { id, property }) => {
                 // SAFETY: This uses the current client.h signature on the
@@ -1736,28 +1857,12 @@ fn worker_main(
                 } else {
                     pending_reads.insert(id, PendingRead::Playback(property));
                 }
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::GetTrackInventory { id, session_id }) => {
                 // Flush already-queued track-list invalidations before taking
                 // the generation stamped onto this asynchronous snapshot.
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
                 if pending_track_inventories.len() >= MAX_PENDING_TRACK_INVENTORIES {
                     send_track_inventory_result(
                         &event_tx,
@@ -1808,15 +1913,7 @@ fn worker_main(
                 } else {
                     pending_reads.insert(read_id, PendingRead::TrackCount { inventory_id: id });
                 }
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::GetCapabilitySnapshot { id }) => {
                 let snapshot = CapabilitySnapshot::probe(&api, handle);
@@ -1870,15 +1967,7 @@ fn worker_main(
                 } else {
                     pending_reads.insert(id, PendingRead::ChapterList);
                 }
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::SelectTrack {
                 request_id,
@@ -1886,15 +1975,7 @@ fn worker_main(
                 kind,
                 value,
             }) => {
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
                 let result = if !core.track_list_observed.load(Ordering::Acquire) {
                     Err(TrackSelectionError::TrackListObservationUnavailable)
                 } else if core.track_generation.load(Ordering::Acquire) != generation {
@@ -1945,15 +2026,7 @@ fn worker_main(
                         },
                     });
                 }
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::ObserveProperty {
                 id,
@@ -1985,15 +2058,7 @@ fn worker_main(
                     })
                 };
                 let _ = response.send(result);
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::UnobserveProperty { id, response }) => {
                 let result = if observations.contains_key(&id) {
@@ -2013,15 +2078,7 @@ fn worker_main(
                     Err(MpvError::UnknownObservation(id.get()))
                 };
                 let _ = response.send(result);
-                drain_events(
-                    &api,
-                    handle,
-                    &event_tx,
-                    &core,
-                    &observations,
-                    &mut pending_reads,
-                    &mut pending_track_inventories,
-                );
+                drain_queued_events!();
             }
             Ok(WorkerMessage::Shutdown) | Err(_) => break,
         }
@@ -2036,15 +2093,7 @@ fn worker_main(
     if let Some(context) = lock(&core.wakeup_context).as_ref() {
         context.gate.close_and_wait();
     }
-    drain_events(
-        &api,
-        handle,
-        &event_tx,
-        &core,
-        &observations,
-        &mut pending_reads,
-        &mut pending_track_inventories,
-    );
+    drain_queued_events!();
     if core.destruction_safe.load(Ordering::Acquire) {
         // SAFETY: the render context was closed before MpvSession::drop, or no
         // renderer was created. This is the final owner-thread API call.
@@ -2990,6 +3039,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    fn flag_property_reply(name: &'static std::ffi::CStr, flag: &mut i32) -> MpvEventProperty {
+        MpvEventProperty {
+            _name: name.as_ptr(),
+            format: MPV_FORMAT_FLAG,
+            data: (flag as *mut i32).cast(),
+        }
+    }
+
     #[test]
     fn secondary_track_read_decodes_selected_and_off() {
         for (text, expected) in [
@@ -3035,11 +3092,7 @@ mod tests {
             (1_i32, PlaybackPropertyValue::Paused(Some(true))),
             (2_i32, PlaybackPropertyValue::InvalidFlagValue(2)),
         ] {
-            let mut reply = MpvEventProperty {
-                _name: c"pause".as_ptr(),
-                format: MPV_FORMAT_FLAG,
-                data: (&mut flag as *mut i32).cast(),
-            };
+            let mut reply = flag_property_reply(c"pause", &mut flag);
             assert_eq!(
                 decode_property_read_value(
                     PlaybackProperty::Paused,
@@ -3070,15 +3123,11 @@ mod tests {
             (1_i32, PlaybackPropertyValue::CachePaused(Some(true))),
             (2_i32, PlaybackPropertyValue::InvalidFlagValue(2)),
         ] {
-            let mut property_event = MpvEventProperty {
-                _name: c"paused-for-cache".as_ptr(),
-                format: MPV_FORMAT_FLAG,
-                data: (&mut flag as *mut i32).cast(),
-            };
+            let mut reply = flag_property_reply(c"paused-for-cache", &mut flag);
             assert_eq!(
                 decode_property_value(
                     PlaybackProperty::CachePaused,
-                    (&mut property_event as *mut MpvEventProperty).cast(),
+                    (&mut reply as *mut MpvEventProperty).cast(),
                 ),
                 expected,
             );
@@ -3106,16 +3155,12 @@ mod tests {
             (1_i32, PlaybackPropertyValue::CachePaused(Some(true))),
             (2_i32, PlaybackPropertyValue::InvalidFlagValue(2)),
         ] {
-            let mut property_event = MpvEventProperty {
-                _name: c"paused-for-cache".as_ptr(),
-                format: MPV_FORMAT_FLAG,
-                data: (&mut flag as *mut i32).cast(),
-            };
+            let mut reply = flag_property_reply(c"paused-for-cache", &mut flag);
             assert_eq!(
                 decode_property_read_value(
                     PlaybackProperty::CachePaused,
                     0,
-                    (&mut property_event as *mut MpvEventProperty).cast(),
+                    (&mut reply as *mut MpvEventProperty).cast(),
                 ),
                 expected,
             );
@@ -3284,23 +3329,13 @@ mod tests {
             values: ptr::null_mut(),
             keys: ptr::null_mut(),
         });
-        let oversized_root = MpvNode {
-            value: MpvNodeValue {
-                list: (&*oversized_list as *const MpvNodeList).cast_mut(),
-            },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
+        let oversized_root = array_root((&*oversized_list as *const MpvNodeList).cast_mut());
         assert_eq!(
             unsafe { parse_chapter_list(&oversized_root) },
             Err(ChapterListError::LimitExceeded)
         );
 
-        let null_list = MpvNode {
-            value: MpvNodeValue {
-                list: ptr::null_mut(),
-            },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
+        let null_list = array_root(ptr::null_mut());
         assert_eq!(
             unsafe { parse_chapter_list(&null_list) },
             Err(ChapterListError::InvalidNode)
@@ -3311,12 +3346,7 @@ mod tests {
             values: ptr::null_mut(),
             keys: ptr::null_mut(),
         });
-        let missing_values_root = MpvNode {
-            value: MpvNodeValue {
-                list: (&*missing_values as *const MpvNodeList).cast_mut(),
-            },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
+        let missing_values_root = array_root((&*missing_values as *const MpvNodeList).cast_mut());
         assert_eq!(
             unsafe { parse_chapter_list(&missing_values_root) },
             Err(ChapterListError::InvalidNode)
@@ -3466,12 +3496,7 @@ mod tests {
             values: root_values.as_mut_ptr(),
             keys: ptr::null_mut(),
         });
-        let root = MpvNode {
-            value: MpvNodeValue {
-                list: (&*root_list as *const MpvNodeList).cast_mut(),
-            },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
+        let root = array_root((&*root_list as *const MpvNodeList).cast_mut());
         ChapterMapFixture {
             _keys: keys,
             _key_pointers: key_pointers,
@@ -3496,12 +3521,7 @@ mod tests {
             values: root_values.as_mut_ptr(),
             keys: ptr::null_mut(),
         });
-        let root = MpvNode {
-            value: MpvNodeValue {
-                list: (&*root_list as *const MpvNodeList).cast_mut(),
-            },
-            format: MPV_FORMAT_NODE_ARRAY,
-        };
+        let root = array_root((&*root_list as *const MpvNodeList).cast_mut());
         ChapterMapFixture {
             _keys: Vec::new(),
             _key_pointers: Vec::new(),
@@ -3520,6 +3540,13 @@ mod tests {
             _root_list: root_list,
             root,
             _children: entries,
+        }
+    }
+
+    fn array_root(list: *mut MpvNodeList) -> MpvNode {
+        MpvNode {
+            value: MpvNodeValue { list },
+            format: MPV_FORMAT_NODE_ARRAY,
         }
     }
 

@@ -20,7 +20,7 @@ pub const TICKS_PER_SECOND: i64 = 10_000_000;
 /// Serialization is the raw signed 64-bit integer expected by Jellyfin, not a
 /// floating-point number of seconds. Use [`JellyfinTicks::from_duration`]
 /// when converting a Rust [`Duration`].
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct JellyfinTicks(i64);
 

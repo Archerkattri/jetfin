@@ -111,10 +111,15 @@ fn decodes_thirty_seconds_with_software_and_null_outputs() {
         .command(&["loadfile", &media_path, "replace"])
         .expect("queue local sample");
 
+    // Playback is realtime, so the clip must be about 30 s (the retained fixture
+    // software-decode-32s.ts is 32.0 s). A clip longer than the deadline can never
+    // reach EndFile here; the diagnostic below prints the observed duration.
     let deadline = started + Duration::from_secs(60);
     let mut file_loaded = false;
     let mut playback_restarted = false;
     let mut end_seen = false;
+    let mut end_reason = None;
+    let mut end_error = None;
     let mut capability_request = None;
     let mut duration_request = None;
     let mut capabilities: Option<CapabilitySnapshot> = None;
@@ -128,7 +133,11 @@ fn decodes_thirty_seconds_with_software_and_null_outputs() {
                     file_loaded = true;
                 }
                 EventKind::PlaybackRestart => playback_restarted = true,
-                EventKind::EndFile { .. } => end_seen = true,
+                EventKind::EndFile { reason, .. } => {
+                    end_seen = true;
+                    end_reason = Some(reason);
+                    end_error = Some(event.error);
+                }
                 EventKind::CapabilitySnapshotReady
                     if Some(event.request_id) == capability_request =>
                 {
@@ -172,7 +181,16 @@ fn decodes_thirty_seconds_with_software_and_null_outputs() {
     );
     assert!(
         end_seen,
-        "software decode did not reach the 30-second end point"
+        "software decode did not reach the 30-second end point: \
+         file_loaded={file_loaded} playback_restarted={playback_restarted} \
+         decode_started={decode_started} duration={duration:?} \
+         end_reason={end_reason:?} end_error={end_error:?} elapsed={:.3}s",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(
+        end_reason,
+        Some(EndFileReason::Eof),
+        "software decode ended for a non-EOF reason (error={end_error:?})"
     );
     let duration = duration.expect("libmpv reported media duration");
     assert!(

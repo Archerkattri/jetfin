@@ -9,10 +9,27 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
+
+/// A save that has not completed within this window is reported as failed and the writer is
+/// detached so a blocked filesystem call cannot hang the UI or application shutdown.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What happened to a settings snapshot handed to the writer. A caller that needs to know
+/// whether its own change reached disk keeps this and asks [`SettingsState::save_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveTicket {
+    /// The values already matched the snapshot; nothing was queued.
+    Unchanged,
+    /// Queued as this writer revision.
+    Queued(u64),
+    /// The writer refused it; the settings page shows the notice.
+    Failed,
+}
 
 use kattri_client_core::{
     queue::Queue,
@@ -64,6 +81,8 @@ struct SettingsWriter {
     /// snapshot reached disk.
     latest: Option<(u64, Result<(), String>)>,
     persisted_revision: u64,
+    pending_since: Option<Instant>,
+    abandoned: bool,
 }
 
 #[derive(Default)]
@@ -116,6 +135,8 @@ impl SettingsWriter {
             next_revision: 0,
             latest: None,
             persisted_revision: 0,
+            pending_since: None,
+            abandoned: false,
         })
     }
 
@@ -125,7 +146,7 @@ impl SettingsWriter {
             .checked_add(1)
             .ok_or("Settings save revision limit reached.")?;
         self.next_revision = revision;
-        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+        if self.abandoned || self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
             return Err("Settings writer is unavailable.");
         }
         let (queue_lock, changed) = &*self.queue;
@@ -133,17 +154,61 @@ impl SettingsWriter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.pending = Some(SaveRequest { revision, settings });
+        if self.pending_since.is_none() {
+            self.pending_since = Some(Instant::now());
+        }
         changed.notify_one();
         Ok(revision)
     }
 
     fn drain_results(&mut self) -> Vec<(u64, Result<(), String>)> {
         let mut results = Vec::new();
-        while let Ok(result) = self.results.try_recv() {
-            results.push(result);
+        let mut disconnected = false;
+        loop {
+            match self.results.try_recv() {
+                Ok(result) => results.push(result),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
         for (revision, result) in &results {
             self.record_result(*revision, result.clone());
+        }
+        if results
+            .iter()
+            .any(|(revision, _)| *revision >= self.next_revision)
+        {
+            self.pending_since = None;
+        }
+        let writer_finished = self.thread.as_ref().is_some_and(JoinHandle::is_finished);
+        if self.in_flight()
+            && (disconnected
+                || writer_finished
+                || self
+                    .pending_since
+                    .is_some_and(|since| since.elapsed() >= SAVE_TIMEOUT))
+        {
+            let revision = self.next_revision;
+            let reason = if writer_finished || disconnected {
+                "The settings writer stopped before the save finished."
+            } else {
+                "Saving settings took too long and was stopped."
+            };
+            let result = Err(reason.to_owned());
+            self.record_result(revision, result.clone());
+            self.pending_since = None;
+            results.push((revision, result));
+            if !self.abandoned {
+                self.abandoned = true;
+                // A hung worker may still be inside a blocking filesystem call; detach it so
+                // shutdown cannot block waiting to join it. A panic exits on its own.
+                if !writer_finished {
+                    self.thread.take();
+                }
+            }
         }
         results
     }
@@ -175,6 +240,10 @@ impl Drop for SettingsWriter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .shutting_down = true;
         changed.notify_one();
+        if self.abandoned {
+            // The worker was reported hung and detached; do not block shutdown joining it.
+            return;
+        }
         if let Some(worker) = self.thread.take()
             && worker.join().is_err()
         {
@@ -426,40 +495,64 @@ impl SettingsState {
 
     /// Save only when the values differ from `before`, the copy taken before the controls
     /// were drawn. Disk I/O is queued to the dedicated writer thread.
-    pub(crate) fn save_if_changed(&mut self, before: &Settings) {
+    pub(crate) fn save_if_changed(&mut self, before: &Settings) -> SaveTicket {
         if self.settings == *before {
-            return;
+            return SaveTicket::Unchanged;
         }
         self.dirty = true;
-        self.retry_save();
+        self.queue_save()
     }
 
     pub(crate) fn retry_save(&mut self) {
         if !self.dirty {
             return;
         }
+        let _ = self.queue_save();
+    }
+
+    fn queue_save(&mut self) -> SaveTicket {
         if self.load_failed {
             self.notice = Some(
                 "Settings are not saved because the file on disk could not be read. Fix or reset the file first."
                     .to_owned(),
             );
-            return;
+            return SaveTicket::Failed;
         }
         let Some(writer) = self.writer.as_mut() else {
             self.save_failed = true;
             self.notice = Some(
                 "Settings could not be saved. Check the settings folder and try again.".to_owned(),
             );
-            return;
+            return SaveTicket::Failed;
         };
         match writer.enqueue(self.settings.clone()) {
-            Ok(_) => {}
+            Ok(revision) => SaveTicket::Queued(revision),
             Err(_) => {
                 self.save_failed = true;
                 self.notice = Some(
                     "Settings could not be saved. Check the settings folder and try again."
                         .to_owned(),
-                )
+                );
+                SaveTicket::Failed
+            }
+        }
+    }
+
+    /// The outcome of one queued snapshot: `Some(true)` reached disk, `Some(false)` failed,
+    /// `None` is still pending. Uses the writer's revision state, not the page notice.
+    pub(crate) fn save_outcome(&self, ticket: SaveTicket) -> Option<bool> {
+        match ticket {
+            SaveTicket::Unchanged => Some(true),
+            SaveTicket::Failed => Some(false),
+            SaveTicket::Queued(revision) => {
+                let writer = self.writer.as_ref()?;
+                if writer.persisted_revision >= revision {
+                    return Some(true);
+                }
+                match &writer.latest {
+                    Some((latest, Err(_))) if *latest >= revision => Some(false),
+                    _ => None,
+                }
             }
         }
     }
@@ -527,7 +620,7 @@ impl SettingsState {
 
 #[cfg(test)]
 mod tests {
-    use super::SettingsState;
+    use super::{SaveTicket, SettingsState};
     use jellyfin_api::session_reporting::{QueueItem, RepeatMode};
     use kattri_client_core::{queue::Queue, queue_store::StoredLoadOutcome};
     use kattri_settings::{ProfileStore, Settings};
@@ -720,6 +813,34 @@ mod tests {
         assert_eq!(reopened.settings().audio.normalize, !before.audio.normalize);
         reopened.settings_mut().audio.normalize = before.audio.normalize;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_ticket_reports_its_own_revision() {
+        let (dir, mut state) = temp_profile_store("save-ticket");
+        let before = state.settings().clone();
+        assert_eq!(state.save_if_changed(&before), SaveTicket::Unchanged);
+
+        state.settings_mut().audio.normalize = !before.audio.normalize;
+        let ticket = state.save_if_changed(&before);
+        assert_eq!(ticket, SaveTicket::Queued(1));
+        assert_eq!(state.save_outcome(ticket), None, "not acknowledged yet");
+
+        state.wait_for_pending_save();
+        assert_eq!(state.save_outcome(ticket), Some(true));
+
+        let mut missing = SettingsState::open(None, None);
+        let snapshot = missing.settings().clone();
+        missing.settings_mut().audio.normalize = !snapshot.audio.normalize;
+        assert_eq!(
+            missing.save_if_changed(&snapshot),
+            SaveTicket::Failed,
+            "no writer means an immediate failure"
+        );
+        assert_eq!(missing.save_outcome(SaveTicket::Failed), Some(false));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -148,6 +148,42 @@ pub fn load_from_str_with_report(
     Ok((settings, warnings))
 }
 
+/// Keys `[general]` knows in this build. `interface_scale` and the two height percentages are
+/// additive: an older build's list is exactly this one without them, which the older-writer
+/// tests rely on.
+const GENERAL_KNOWN_FIELDS: &[&str] = &[
+    "reduce_motion",
+    "brand_display",
+    "theme_preset",
+    "custom_theme_enabled",
+    "custom_accent",
+    "custom_background",
+    "custom_surface",
+    "contrast",
+    "library_layout",
+    "library_artwork_size",
+    "backdrop",
+    "custom_backdrop_path",
+    "custom_ca_path",
+    "client_cert_path",
+    "client_key_path",
+    "interface_size",
+    "interface_scale",
+    "interface_locale",
+    "home_continue_watching",
+    "home_next_up",
+    "home_combine_continue_next_up",
+    "home_latest",
+    "home_my_media",
+    "home_collections",
+    "home_section_order",
+    "screensaver_idle_seconds",
+    "home_hero_auto_rotate",
+    "home_hero_rotation_seconds",
+    "home_hero_height_pct",
+    "details_backdrop_height_pct",
+];
+
 fn preserve_unknown_fields(table: &mut toml::Table) {
     move_unknown_fields(
         table,
@@ -165,41 +201,17 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
             "diagnostics",
             "parental",
             "admin",
+            "sync",
             "series_languages",
             "home_hidden_series",
+            "home_hidden_items",
+            "series_version_preferences",
+            "series_skip_overrides",
+            "play_on_devices",
         ],
     );
     for (section, known) in [
-        (
-            "general",
-            &[
-                "reduce_motion",
-                "brand_display",
-                "theme_preset",
-                "custom_theme_enabled",
-                "custom_accent",
-                "custom_background",
-                "custom_surface",
-                "library_layout",
-                "library_artwork_size",
-                "backdrop",
-                "custom_backdrop_path",
-                "custom_ca_path",
-                "client_cert_path",
-                "client_key_path",
-                "interface_size",
-                "home_continue_watching",
-                "home_next_up",
-                "home_combine_continue_next_up",
-                "home_latest",
-                "home_my_media",
-                "home_collections",
-                "home_section_order",
-                "screensaver_idle_seconds",
-                "home_hero_auto_rotate",
-                "home_hero_rotation_seconds",
-            ][..],
-        ),
+        ("general", GENERAL_KNOWN_FIELDS),
         (
             "playback",
             &[
@@ -219,6 +231,8 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
                 "resume_rewind_seconds",
                 "auto_play_next_episode",
                 "external_player",
+                "external_player_kind",
+                "external_player_path",
                 "max_streaming_bitrate",
                 "theme_media",
             ][..],
@@ -301,6 +315,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
         ("updates", &["check_for_updates"][..]),
         ("diagnostics", &["crash_reporting", "log_level"][..]),
         ("parental", &["pin_record", "max_rating"][..]),
+        ("sync", &["watched", "favorites"][..]),
     ] {
         if let Some(toml::Value::Table(section_table)) = table.get_mut(section) {
             move_unknown_fields(section_table, known);
@@ -444,7 +459,9 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), SettingsError> {
         let _ = fs::remove_file(&tmp);
         return Err(SettingsError::Io(err));
     }
-    sync_parent(path)?;
+    // The rename already committed the new file; directory fsync failures are durability-only
+    // warnings and must not make callers treat a committed write as failed.
+    let _ = sync_parent(path);
     Ok(())
 }
 
@@ -485,10 +502,11 @@ mod tests {
     use crate::schema::LogDetail;
     use crate::schema::{
         AspectMode, AudioOutput, BACKBUFFER_MB_MAX, CACHE_MB_MAX, CACHE_MB_MIN,
-        CURRENT_SCHEMA_VERSION, ChannelLayout, DecodeMode, HomeSeriesSuppressionSetting,
-        MAX_TITLE_STYLE_ENTRIES, MAX_TITLE_STYLE_ITEM_ID_CHARS, READAHEAD_SECS_MAX,
-        SCREENSAVER_IDLE_SECONDS_MAX, SeriesLanguageSetting, SyncMode, TitleSubtitleStyleSetting,
-        WindowGeometry,
+        CURRENT_SCHEMA_VERSION, ChannelLayout, DecodeMode, HomeItemSuppressionSetting,
+        HomeSeriesSuppressionSetting, MAX_PLAY_ON_DEVICE_ID_CHARS, MAX_TITLE_STYLE_ENTRIES,
+        MAX_TITLE_STYLE_ITEM_ID_CHARS, PlayOnDeviceSetting, READAHEAD_SECS_MAX,
+        SCREENSAVER_IDLE_SECONDS_MAX, SeriesLanguageSetting, SeriesSkipOverrideSetting,
+        SeriesVersionPreferenceSetting, SyncMode, TitleSubtitleStyleSetting, WindowGeometry,
     };
     use std::path::PathBuf;
 
@@ -509,6 +527,8 @@ mod tests {
         s.playback.auto_skip_outro = true;
         s.playback.outro_delay_ms = 10_000;
         s.playback.external_player = true;
+        s.playback.external_player_kind = crate::schema::ExternalPlayerKind::Custom;
+        s.playback.external_player_path = Some(PathBuf::from("C:/tools/player.exe"));
         s.playback.max_streaming_bitrate = 20_000_000;
         s.playback.theme_media = false;
         s.video.decode_mode = DecodeMode::Vaapi;
@@ -609,6 +629,11 @@ mod tests {
             server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
             profile: "default".to_owned(),
             series_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned(),
+        }];
+        s.home_hidden_items = vec![HomeItemSuppressionSetting {
+            server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            profile: "default".to_owned(),
+            item_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned(),
         }];
         s
     }
@@ -1044,29 +1069,134 @@ bold = true
     }
 
     #[test]
-    fn the_interface_size_round_trips_and_defaults_to_standard() {
-        use crate::InterfaceSize;
+    fn the_interface_scale_round_trips_and_a_preset_stays_in_the_legacy_field() {
+        use crate::{InterfaceScale, InterfaceSize};
+        for scale in [
+            InterfaceScale::MIN,
+            InterfaceScale::new(0.9),
+            InterfaceScale::STANDARD,
+            InterfaceScale::new(1.31),
+            InterfaceScale::MAX,
+        ] {
+            let mut settings = Settings::default();
+            settings.general.set_interface_scale(scale);
+            let text = to_toml_string(&settings).unwrap();
+            assert_eq!(
+                load_from_str(&text)
+                    .unwrap()
+                    .general
+                    .effective_interface_scale(),
+                scale,
+                "{text}"
+            );
+        }
+
+        let mut settings = Settings::default();
+        settings.general.set_interface_scale(InterfaceScale::LARGE);
+        let text = to_toml_string(&settings).unwrap();
+        assert!(text.contains("interface_size = \"large\""), "{text}");
+        assert!(!text.contains("interface_scale"), "{text}");
+
+        settings
+            .general
+            .set_interface_scale(InterfaceScale::new(0.9));
+        let text = to_toml_string(&settings).unwrap();
+        assert!(text.contains("interface_size = \"standard\""), "{text}");
+        assert!(text.contains("interface_scale = 0.9"), "{text}");
+        assert_eq!(
+            load_from_str(&text)
+                .unwrap()
+                .general
+                .effective_interface_scale(),
+            InterfaceScale::new(0.9)
+        );
         assert_eq!(
             Settings::default().general.interface_size,
             InterfaceSize::Standard
         );
-        for size in InterfaceSize::ALL {
-            let mut settings = Settings::default();
-            settings.general.interface_size = size;
-            let text = to_toml_string(&settings).unwrap();
+    }
+
+    #[test]
+    fn a_version_three_document_keeps_its_preset_without_a_migration() {
+        for (spelling, expected) in [("standard", 1.0), ("large", 1.25), ("ten-foot", 1.6)] {
+            let text = format!("schema_version = 3\n[general]\ninterface_size = \"{spelling}\"\n");
+            let loaded = load_from_str(&text).expect("v3 document loads");
+            assert_eq!(loaded.schema_version, 3, "{spelling}");
+            assert!(
+                loaded.general.interface_scale.is_none(),
+                "{spelling}: no override is invented"
+            );
             assert_eq!(
-                load_from_str(&text).unwrap().general.interface_size,
-                size,
-                "{text}"
+                loaded.general.effective_interface_scale().get(),
+                expected,
+                "{spelling}"
             );
         }
-        let text = to_toml_string(&Settings::default()).unwrap().replace(
-            "interface_size = \"standard\"",
-            "interface_size = \"ten-foot\"",
+    }
+
+    #[test]
+    fn an_older_writer_keeps_the_scale_in_unknown_and_the_reader_falls_back() {
+        use crate::{InterfaceScale, InterfaceSize};
+
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderGeneral {
+            interface_size: InterfaceSize,
+            #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+            unknown: toml::Table,
+        }
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderDocument {
+            schema_version: u32,
+            general: OlderGeneral,
+        }
+
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_interface_scale(InterfaceScale::new(1.31));
+        let text = to_toml_string(&settings).unwrap();
+        let mut table: toml::Table = text.parse().unwrap();
+        // The version 3 build's `[general]` known-key list is the current one without the
+        // additive key, so this is exactly what its loader does to a newer document.
+        let older_known: Vec<&str> = GENERAL_KNOWN_FIELDS
+            .iter()
+            .copied()
+            .filter(|key| *key != "interface_scale")
+            .collect();
+        move_unknown_fields(
+            table.get_mut("general").unwrap().as_table_mut().unwrap(),
+            &older_known,
+        );
+        let older: OlderDocument = Value::Table(table)
+            .try_into()
+            .expect("the older build reads the newer document");
+        assert_eq!(older.general.interface_size, InterfaceSize::Large);
+        assert_eq!(
+            older
+                .general
+                .unknown
+                .get("interface_scale")
+                .and_then(Value::as_float),
+            Some(1.31)
+        );
+
+        // The older writer saves its preset and carries the continuous key in `_unknown`.
+        let rewritten = toml::to_string(&older).expect("the older build writes");
+        let reloaded =
+            load_from_str(&rewritten).expect("the new build reads the old writer's file");
+        assert_eq!(
+            reloaded.general.effective_interface_scale(),
+            InterfaceScale::LARGE,
+            "older writer loss: the continuous value is no longer applied"
         );
         assert_eq!(
-            load_from_str(&text).unwrap().general.interface_size,
-            InterfaceSize::TenFoot
+            reloaded
+                .general
+                .unknown
+                .get("interface_scale")
+                .and_then(Value::as_float),
+            Some(1.31),
+            "the raw value survives in [general._unknown]"
         );
     }
 
@@ -1087,9 +1217,370 @@ bold = true
     }
 
     #[test]
+    fn the_layout_height_percentages_round_trip_and_clear_at_default() {
+        use crate::LayoutHeightPercent;
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_home_hero_height_percent(LayoutHeightPercent::new(80));
+        settings
+            .general
+            .set_details_backdrop_height_percent(LayoutHeightPercent::new(45));
+        let text = to_toml_string(&settings).unwrap();
+        assert!(text.contains("home_hero_height_pct = 80"), "{text}");
+        assert!(text.contains("details_backdrop_height_pct = 45"), "{text}");
+
+        let loaded = load_from_str(&text).unwrap();
+        assert_eq!(loaded.general.home_hero_height_percent().get(), 80);
+        assert_eq!(loaded.general.details_backdrop_height_percent().get(), 45);
+
+        settings
+            .general
+            .set_home_hero_height_percent(LayoutHeightPercent::DEFAULT);
+        let text = to_toml_string(&settings).unwrap();
+        assert!(!text.contains("home_hero_height_pct"), "{text}");
+        assert!(text.contains("details_backdrop_height_pct = 45"), "{text}");
+    }
+
+    #[test]
+    fn out_of_range_height_percentages_clamp_on_load() {
+        // An integer below the range, and a float above it (TOML floats are accepted too).
+        let text = "schema_version = 3\n[general]\nhome_hero_height_pct = 5\ndetails_backdrop_height_pct = 250.0\n";
+        let loaded = load_from_str(text).expect("out-of-range percentages clamp");
+        assert_eq!(loaded.general.home_hero_height_percent().get(), 45);
+        assert_eq!(loaded.general.details_backdrop_height_percent().get(), 100);
+    }
+
+    #[test]
+    fn a_version_three_document_keeps_the_shipped_layout_heights() {
+        use crate::LayoutHeightPercent;
+        let text = "schema_version = 3\n[general]\ninterface_size = \"large\"\n";
+        let loaded = load_from_str(text).expect("v3 document loads");
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.general.home_hero_height_pct, None);
+        assert_eq!(loaded.general.details_backdrop_height_pct, None);
+        assert_eq!(
+            loaded.general.home_hero_height_percent(),
+            LayoutHeightPercent::DEFAULT
+        );
+        assert_eq!(
+            loaded.general.details_backdrop_height_percent(),
+            LayoutHeightPercent::DEFAULT
+        );
+    }
+
+    #[test]
+    fn an_older_writer_keeps_the_heights_in_unknown_and_the_reader_falls_back() {
+        use crate::{InterfaceSize, LayoutHeightPercent};
+
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderGeneral {
+            interface_size: InterfaceSize,
+            #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+            unknown: toml::Table,
+        }
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderDocument {
+            schema_version: u32,
+            general: OlderGeneral,
+        }
+
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_home_hero_height_percent(LayoutHeightPercent::new(80));
+        settings
+            .general
+            .set_details_backdrop_height_percent(LayoutHeightPercent::new(45));
+        let text = to_toml_string(&settings).unwrap();
+        let mut table: toml::Table = text.parse().unwrap();
+        // The version 3 build's `[general]` known-key list is the current one without the
+        // two additive height keys, so this is exactly what its loader does to a newer document.
+        let older_known: Vec<&str> = GENERAL_KNOWN_FIELDS
+            .iter()
+            .copied()
+            .filter(|key| !matches!(*key, "home_hero_height_pct" | "details_backdrop_height_pct"))
+            .collect();
+        move_unknown_fields(
+            table.get_mut("general").unwrap().as_table_mut().unwrap(),
+            &older_known,
+        );
+        let older: OlderDocument = Value::Table(table)
+            .try_into()
+            .expect("the older build reads the newer document");
+        assert_eq!(older.general.interface_size, InterfaceSize::Standard);
+        assert_eq!(
+            older
+                .general
+                .unknown
+                .get("home_hero_height_pct")
+                .and_then(Value::as_integer),
+            Some(80)
+        );
+
+        // The older writer saves its preset and carries the height keys in `_unknown`.
+        let rewritten = toml::to_string(&older).expect("the older build writes");
+        let reloaded =
+            load_from_str(&rewritten).expect("the new build reads the old writer's file");
+        assert_eq!(
+            reloaded.general.home_hero_height_percent(),
+            LayoutHeightPercent::DEFAULT,
+            "older writer loss: the saved hero height is no longer applied"
+        );
+        assert_eq!(
+            reloaded
+                .general
+                .unknown
+                .get("details_backdrop_height_pct")
+                .and_then(Value::as_integer),
+            Some(45),
+            "the raw value survives in [general._unknown]"
+        );
+    }
+
+    #[test]
+    fn the_contrast_level_round_trips_and_clears_at_default() {
+        use crate::ContrastLevel;
+        let mut settings = Settings::default();
+        let text = to_toml_string(&settings).unwrap();
+        assert!(!text.contains("contrast"), "{text}");
+
+        settings
+            .general
+            .set_contrast_level(ContrastLevel::from_percent(35));
+        let text = to_toml_string(&settings).unwrap();
+        assert!(text.contains("contrast = 0.35"), "{text}");
+        let loaded = load_from_str(&text).unwrap();
+        assert_eq!(loaded.general.contrast_level().percent(), 35);
+
+        settings.general.set_contrast_level(ContrastLevel::MAX);
+        let loaded = load_from_str(&to_toml_string(&settings).unwrap()).unwrap();
+        assert_eq!(loaded.general.contrast_level(), ContrastLevel::MAX);
+
+        settings.general.set_contrast_level(ContrastLevel::DEFAULT);
+        assert!(!to_toml_string(&settings).unwrap().contains("contrast"));
+    }
+
+    #[test]
+    fn out_of_range_contrast_clamps_on_load() {
+        use crate::ContrastLevel;
+        let low = load_from_str("schema_version = 3\n[general]\ncontrast = -2\n").unwrap();
+        assert_eq!(low.general.contrast_level(), ContrastLevel::MIN);
+        let high = load_from_str("schema_version = 3\n[general]\ncontrast = 12.5\n").unwrap();
+        assert_eq!(high.general.contrast_level(), ContrastLevel::MAX);
+    }
+
+    #[test]
+    fn a_version_three_document_keeps_the_shipped_contrast() {
+        use crate::ContrastLevel;
+        let text = "schema_version = 3\n[general]\ninterface_size = \"large\"\n";
+        let loaded = load_from_str(text).expect("v3 document loads");
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.general.contrast, None);
+        assert_eq!(loaded.general.contrast_level(), ContrastLevel::DEFAULT);
+    }
+
+    #[test]
+    fn an_older_writer_keeps_the_contrast_in_unknown_and_the_reader_falls_back() {
+        use crate::{ContrastLevel, InterfaceSize};
+
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderGeneral {
+            interface_size: InterfaceSize,
+            #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+            unknown: toml::Table,
+        }
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderDocument {
+            schema_version: u32,
+            general: OlderGeneral,
+        }
+
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_contrast_level(ContrastLevel::from_percent(80));
+        let text = to_toml_string(&settings).unwrap();
+        let mut table: toml::Table = text.parse().unwrap();
+        // The version 3 build's `[general]` known-key list is the current one without the
+        // additive contrast key, so this is exactly what its loader does to a newer document.
+        let older_known: Vec<&str> = GENERAL_KNOWN_FIELDS
+            .iter()
+            .copied()
+            .filter(|key| *key != "contrast")
+            .collect();
+        move_unknown_fields(
+            table.get_mut("general").unwrap().as_table_mut().unwrap(),
+            &older_known,
+        );
+        let older: OlderDocument = Value::Table(table)
+            .try_into()
+            .expect("the older build reads the newer document");
+        assert_eq!(older.general.interface_size, InterfaceSize::Standard);
+        assert_eq!(
+            older
+                .general
+                .unknown
+                .get("contrast")
+                .and_then(Value::as_float),
+            Some(0.8)
+        );
+
+        // The older writer saves its preset and carries the contrast in `_unknown`.
+        let rewritten = toml::to_string(&older).expect("the older build writes");
+        let reloaded =
+            load_from_str(&rewritten).expect("the new build reads the old writer's file");
+        assert_eq!(
+            reloaded.general.contrast_level(),
+            ContrastLevel::DEFAULT,
+            "older writer loss: the saved contrast is no longer applied"
+        );
+        assert_eq!(
+            reloaded
+                .general
+                .unknown
+                .get("contrast")
+                .and_then(Value::as_float),
+            Some(0.8),
+            "the raw value survives in [general._unknown]"
+        );
+    }
+
+    #[test]
+    fn the_interface_locale_round_trips_and_the_default_writes_no_key() {
+        use crate::InterfaceLocale;
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_interface_locale(InterfaceLocale::parse("de-DE").expect("valid tag"));
+        let text = to_toml_string(&settings).unwrap();
+        assert!(text.contains("interface_locale = \"de-DE\""), "{text}");
+        assert_eq!(
+            load_from_str(&text)
+                .unwrap()
+                .general
+                .interface_locale()
+                .as_str(),
+            "de-DE"
+        );
+
+        settings
+            .general
+            .set_interface_locale(InterfaceLocale::default());
+        let text = to_toml_string(&settings).unwrap();
+        assert!(!text.contains("interface_locale"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_but_valid_locale_tag_loads_and_an_invalid_one_is_refused() {
+        // The settings crate validates the tag shape only; kattri-i18n decides whether a
+        // catalog exists and otherwise falls back through the chain to English.
+        let loaded =
+            load_from_str("schema_version = 3\n[general]\ninterface_locale = \"fr-CA\"\n").unwrap();
+        assert_eq!(loaded.general.interface_locale().as_str(), "fr-CA");
+        assert!(
+            load_from_str("schema_version = 3\n[general]\ninterface_locale = \"not a tag\"\n")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_older_writer_keeps_the_locale_in_unknown_and_the_reader_returns_to_english() {
+        use crate::{InterfaceLocale, InterfaceSize};
+
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderGeneral {
+            interface_size: InterfaceSize,
+            #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+            unknown: toml::Table,
+        }
+        #[derive(serde::Deserialize, serde::Serialize)]
+        struct OlderDocument {
+            schema_version: u32,
+            general: OlderGeneral,
+        }
+
+        let mut settings = Settings::default();
+        settings
+            .general
+            .set_interface_locale(InterfaceLocale::parse("de-DE").expect("valid tag"));
+        let text = to_toml_string(&settings).unwrap();
+        let mut table: toml::Table = text.parse().unwrap();
+        // The version 3 build's `[general]` known-key list is the current one without the
+        // additive locale key, so this is exactly what its loader does to a newer document.
+        let older_known: Vec<&str> = GENERAL_KNOWN_FIELDS
+            .iter()
+            .copied()
+            .filter(|key| *key != "interface_locale")
+            .collect();
+        move_unknown_fields(
+            table.get_mut("general").unwrap().as_table_mut().unwrap(),
+            &older_known,
+        );
+        let older: OlderDocument = Value::Table(table)
+            .try_into()
+            .expect("the older build reads the newer document");
+        assert_eq!(
+            older
+                .general
+                .unknown
+                .get("interface_locale")
+                .and_then(Value::as_str),
+            Some("de-DE")
+        );
+
+        // The older writer saves its fields and carries the locale in `_unknown`.
+        let rewritten = toml::to_string(&older).expect("the older build writes");
+        let reloaded =
+            load_from_str(&rewritten).expect("the new build reads the old writer's file");
+        assert_eq!(
+            reloaded.general.interface_locale().as_str(),
+            "en-US",
+            "older writer loss: the saved locale is no longer applied"
+        );
+        assert_eq!(
+            reloaded
+                .general
+                .unknown
+                .get("interface_locale")
+                .and_then(Value::as_str),
+            Some("de-DE"),
+            "the raw value survives in [general._unknown]"
+        );
+    }
+
+    #[test]
     fn populated_settings_round_trip_through_toml() {
         let text = to_toml_string(&populated()).unwrap();
         assert_eq!(load_from_str(&text).unwrap(), populated());
+    }
+
+    #[test]
+    fn external_player_choice_defaults_to_mpv_and_a_custom_path_round_trips() {
+        let legacy = load_from_str("[playback]\nexternal_player = true\n").unwrap();
+        assert!(legacy.playback.external_player);
+        assert_eq!(
+            legacy.playback.external_player_kind,
+            crate::schema::ExternalPlayerKind::Mpv,
+            "an old bool-only file keeps the mpv default"
+        );
+        assert_eq!(legacy.playback.external_player_path, None);
+
+        let mut custom = Settings::default();
+        custom.playback.external_player = true;
+        custom.playback.external_player_kind = crate::schema::ExternalPlayerKind::Custom;
+        custom.playback.external_player_path = Some(PathBuf::from("C:/tools/player.exe"));
+        let loaded = load_from_str(&to_toml_string(&custom).unwrap()).unwrap();
+        assert_eq!(
+            loaded.playback.external_player_kind,
+            crate::schema::ExternalPlayerKind::Custom
+        );
+        assert_eq!(
+            loaded.playback.external_player_path,
+            Some(PathBuf::from("C:/tools/player.exe"))
+        );
+        // Known keys stay out of the forward-compatibility table.
+        assert!(loaded.playback.unknown.is_empty());
     }
 
     #[test]
@@ -1180,6 +1671,438 @@ bold = true
             load_from_str(&text).expect("reload scoped suppression"),
             settings
         );
+    }
+
+    #[test]
+    fn home_item_suppressions_round_trip_only_scoped_identifiers() {
+        let settings = Settings {
+            home_hidden_items: vec![HomeItemSuppressionSetting {
+                server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                profile: "kids".to_owned(),
+                item_id: "cccccccccccc4ccc8ccccccccccccccc".to_owned(),
+            }],
+            ..Settings::default()
+        };
+        let text = to_toml_string(&settings).expect("serialize scoped item suppression");
+        let document: toml::Table = text.parse().expect("serialized settings document");
+        let record = document["home_hidden_items"][0]
+            .as_table()
+            .expect("item suppression record");
+        let mut keys: Vec<_> = record.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["item_id", "profile", "server_id"]);
+        assert_eq!(
+            load_from_str(&text).expect("reload scoped item suppression"),
+            settings
+        );
+    }
+
+    #[test]
+    fn home_item_suppressions_require_bounded_unique_guid_scopes() {
+        let valid = HomeItemSuppressionSetting {
+            server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            profile: "default".to_owned(),
+            item_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned(),
+        };
+
+        for (records, field) in [
+            (
+                vec![
+                    valid.clone(),
+                    HomeItemSuppressionSetting {
+                        server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                        ..valid.clone()
+                    },
+                ],
+                "home_hidden_items",
+            ),
+            (
+                vec![HomeItemSuppressionSetting {
+                    server_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "home_hidden_items.server_id",
+            ),
+            (
+                vec![HomeItemSuppressionSetting {
+                    profile: "profile/name".to_owned(),
+                    ..valid.clone()
+                }],
+                "home_hidden_items.profile",
+            ),
+            (
+                vec![HomeItemSuppressionSetting {
+                    item_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "home_hidden_items.item_id",
+            ),
+        ] {
+            let settings = Settings {
+                home_hidden_items: records,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                settings.validate(),
+                Err(SettingsError::Invalid { field: found, .. }) if found == field
+            ));
+        }
+
+        let settings = Settings {
+            home_hidden_items: vec![valid; crate::schema::MAX_HOME_ITEM_SUPPRESSIONS + 1],
+            ..Settings::default()
+        };
+        assert!(matches!(
+            settings.validate(),
+            Err(SettingsError::Invalid {
+                field: "home_hidden_items",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn play_on_devices_round_trip_only_scoped_identifiers() {
+        let settings = Settings {
+            play_on_devices: vec![PlayOnDeviceSetting {
+                server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                profile: "kids".to_owned(),
+                device_id: "session-one".to_owned(),
+            }],
+            ..Settings::default()
+        };
+        let text = to_toml_string(&settings).expect("serialize play on device");
+        let document: toml::Table = text.parse().expect("serialized settings document");
+        let record = document["play_on_devices"][0]
+            .as_table()
+            .expect("play on device record");
+        let mut keys: Vec<_> = record.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["device_id", "profile", "server_id"]);
+        assert_eq!(
+            load_from_str(&text).expect("reload play on device"),
+            settings
+        );
+    }
+
+    #[test]
+    fn play_on_devices_require_bounded_unique_scopes() {
+        let valid = PlayOnDeviceSetting {
+            server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            profile: "default".to_owned(),
+            device_id: "device-one".to_owned(),
+        };
+        for (records, field) in [
+            (
+                vec![
+                    valid.clone(),
+                    PlayOnDeviceSetting {
+                        device_id: "device-two".to_owned(),
+                        ..valid.clone()
+                    },
+                ],
+                "play_on_devices",
+            ),
+            (
+                vec![PlayOnDeviceSetting {
+                    server_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "play_on_devices.server_id",
+            ),
+            (
+                vec![PlayOnDeviceSetting {
+                    profile: "Profile/name".to_owned(),
+                    ..valid.clone()
+                }],
+                "play_on_devices.profile",
+            ),
+            (
+                vec![PlayOnDeviceSetting {
+                    device_id: String::new(),
+                    ..valid.clone()
+                }],
+                "play_on_devices.device_id",
+            ),
+            (
+                vec![PlayOnDeviceSetting {
+                    device_id: "x".repeat(MAX_PLAY_ON_DEVICE_ID_CHARS + 1),
+                    ..valid.clone()
+                }],
+                "play_on_devices.device_id",
+            ),
+        ] {
+            let settings = Settings {
+                play_on_devices: records,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                settings.validate(),
+                Err(SettingsError::Invalid { field: found, .. }) if found == field
+            ));
+        }
+    }
+
+    #[test]
+    fn series_version_preferences_round_trip_only_scoped_identifiers_and_a_name() {
+        let settings = Settings {
+            series_version_preferences: vec![SeriesVersionPreferenceSetting {
+                server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                profile: "kids".to_owned(),
+                series_id: "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb".to_owned(),
+                version_name: "4K HDR".to_owned(),
+            }],
+            ..Settings::default()
+        };
+        let text = to_toml_string(&settings).expect("serialize remembered version");
+        let document: toml::Table = text.parse().expect("serialized settings document");
+        let record = document["series_version_preferences"][0]
+            .as_table()
+            .expect("remembered version record");
+        let mut keys: Vec<_> = record.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["profile", "series_id", "server_id", "version_name"]);
+        assert_eq!(
+            load_from_str(&text).expect("reload remembered version"),
+            settings
+        );
+    }
+
+    #[test]
+    fn series_version_preferences_require_bounded_unique_guid_scopes_and_trimmed_names() {
+        let valid = SeriesVersionPreferenceSetting {
+            server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            profile: "default".to_owned(),
+            series_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned(),
+            version_name: "4K HDR".to_owned(),
+        };
+
+        for (records, field) in [
+            (
+                vec![
+                    valid.clone(),
+                    SeriesVersionPreferenceSetting {
+                        server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                        ..valid.clone()
+                    },
+                ],
+                "series_version_preferences",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    server_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.server_id",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    profile: "profile/name".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.profile",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    series_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.series_id",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    version_name: " 4K HDR".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.version_name",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    version_name: String::new(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.version_name",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    version_name: "line\nbreak".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.version_name",
+            ),
+            (
+                vec![SeriesVersionPreferenceSetting {
+                    version_name: "x".repeat(129),
+                    ..valid.clone()
+                }],
+                "series_version_preferences.version_name",
+            ),
+        ] {
+            let settings = Settings {
+                series_version_preferences: records,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                settings.validate(),
+                Err(SettingsError::Invalid { field: found, .. }) if found == field
+            ));
+        }
+
+        let settings = Settings {
+            series_version_preferences: vec![
+                valid;
+                crate::schema::MAX_SERIES_VERSION_PREFERENCES + 1
+            ],
+            ..Settings::default()
+        };
+        assert!(matches!(
+            settings.validate(),
+            Err(SettingsError::Invalid {
+                field: "series_version_preferences",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn series_skip_overrides_round_trip_scoped_choices_and_prompt_flags() {
+        let settings = Settings {
+            series_skip_overrides: vec![SeriesSkipOverrideSetting {
+                server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                profile: "kids".to_owned(),
+                series_id: "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb".to_owned(),
+                intro: "skip".to_owned(),
+                credits: "futureword".to_owned(),
+                intro_prompted: true,
+                credits_prompted: false,
+            }],
+            ..Settings::default()
+        };
+        let text = to_toml_string(&settings).expect("serialize skip override");
+        let document: toml::Table = text.parse().expect("serialized settings document");
+        let record = document["series_skip_overrides"][0]
+            .as_table()
+            .expect("skip override record");
+        let mut keys: Vec<_> = record.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "credits",
+                "credits_prompted",
+                "intro",
+                "intro_prompted",
+                "profile",
+                "series_id",
+                "server_id"
+            ]
+        );
+        assert_eq!(
+            load_from_str(&text).expect("reload skip override"),
+            settings
+        );
+    }
+
+    #[test]
+    fn a_default_skip_override_asks_for_both_kinds() {
+        let record = SeriesSkipOverrideSetting::default();
+        assert_eq!(record.intro, "ask");
+        assert_eq!(record.credits, "ask");
+        assert!(!record.intro_prompted);
+        assert!(!record.credits_prompted);
+    }
+
+    #[test]
+    fn series_skip_overrides_require_bounded_unique_guid_scopes_and_choice_words() {
+        let valid = SeriesSkipOverrideSetting {
+            server_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            profile: "default".to_owned(),
+            series_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_owned(),
+            ..SeriesSkipOverrideSetting::default()
+        };
+
+        for (records, field) in [
+            (
+                vec![
+                    valid.clone(),
+                    SeriesSkipOverrideSetting {
+                        server_id: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA".to_owned(),
+                        ..valid.clone()
+                    },
+                ],
+                "series_skip_overrides",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    server_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.server_id",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    profile: "profile/name".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.profile",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    series_id: "not-a-guid".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.series_id",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    intro: String::new(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.intro",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    intro: "Skip".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.intro",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    credits: "x".repeat(crate::schema::MAX_SKIP_CHOICE_CHARS + 1),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.credits",
+            ),
+            (
+                vec![SeriesSkipOverrideSetting {
+                    credits: "never!".to_owned(),
+                    ..valid.clone()
+                }],
+                "series_skip_overrides.credits",
+            ),
+        ] {
+            let settings = Settings {
+                series_skip_overrides: records,
+                ..Settings::default()
+            };
+            assert!(matches!(
+                settings.validate(),
+                Err(SettingsError::Invalid { field: found, .. }) if found == field
+            ));
+        }
+
+        let settings = Settings {
+            series_skip_overrides: vec![valid; crate::schema::MAX_SERIES_SKIP_OVERRIDES + 1],
+            ..Settings::default()
+        };
+        assert!(matches!(
+            settings.validate(),
+            Err(SettingsError::Invalid {
+                field: "series_skip_overrides",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1290,11 +2213,14 @@ bold = true
     #[test]
     fn unknown_keys_are_preserved_for_forward_compatibility() {
         let s = load_from_str(
-            "future_top = 1\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"default\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n[playback]\nfuture_flag = true\nskip_intro = true\n",
+            "future_top = 1\n[[home_hidden_series]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"default\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n[[home_hidden_items]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"default\"\nitem_id = \"cccccccc-cccc-4ccc-8ccc-cccccccccccc\"\n[[series_version_preferences]]\nserver_id = \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\"\nprofile = \"default\"\nseries_id = \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\nversion_name = \"4K HDR\"\n[playback]\nfuture_flag = true\nskip_intro = true\n",
         )
         .unwrap();
         assert!(s.playback.skip_intro);
         assert_eq!(s.home_hidden_series.len(), 1);
+        assert_eq!(s.home_hidden_items.len(), 1);
+        assert_eq!(s.series_version_preferences.len(), 1);
+        assert_eq!(s.series_version_preferences[0].version_name, "4K HDR");
         assert_eq!(s.unknown.get("future_top"), Some(&toml::Value::Integer(1)));
         assert_eq!(
             s.playback.unknown.get("future_flag"),

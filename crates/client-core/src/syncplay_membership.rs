@@ -250,6 +250,13 @@ impl SyncPlayMembershipMachine {
                 vec![F::ActionFailed],
             ),
 
+            (
+                S::Leaving {
+                    group_id: leaving, ..
+                },
+                E::GroupEnteredFromServer { group_id },
+            ) if *leaving == group_id => (self.state.clone(), Vec::new()),
+
             (_, E::GroupEnteredFromServer { group_id }) => {
                 // A pending join names its target, but only the previous group was confirmed.
                 let confirmed = match &self.state {
