@@ -455,8 +455,26 @@ fn provenance_reports_verified_source_or_fails_closed() {
     let mut store = open(&dir);
     let key = test_key("provenance");
     let ring = keyring(&key);
-    install(&mut store, &key, "1.0.0", &library_bytes("1.0.0"));
-    install(&mut store, &key, "2.0.0", &library_bytes("2.0.0"));
+    let host = EngineHost::current().expect("supported CI host");
+    let file_name = if host.platform == "windows" {
+        LIBRARY
+    } else if host.platform == "macos" {
+        "libmpv.2.dylib"
+    } else {
+        "libmpv.so.2"
+    };
+    for version in ["1.0.0", "2.0.0"] {
+        let bytes = library_bytes(version);
+        let mut m = manifest(version, &bytes);
+        m["platform"] = json!(host.platform);
+        m["arch"] = json!(host.arch);
+        m["file_name"] = json!(file_name);
+        let env = envelope(&key, &m);
+        store
+            .stage(&ring, &env, host, bytes.as_slice())
+            .expect("stage engine");
+        store.activate(&ring, host).expect("activate engine");
+    }
 
     let provenance = store.provenance(&ring);
     assert_eq!(
@@ -481,7 +499,7 @@ fn provenance_reports_verified_source_or_fails_closed() {
         EngineVerification::NoTrustedKeys
     );
 
-    let active = dir.path().join("engine/active").join(LIBRARY);
+    let active = dir.path().join("engine/active").join(file_name);
     fs::write(&active, b"local tamper").expect("tamper active payload");
     let provenance = store.provenance(&ring);
     assert!(matches!(

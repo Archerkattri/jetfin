@@ -893,7 +893,11 @@ mod tests {
 
     #[test]
     fn custom_path_validation_reports_each_failure() {
-        let file = Path::new("C:/players/mpv.exe");
+        let file = if cfg!(windows) {
+            Path::new("C:/players/mpv.exe")
+        } else {
+            Path::new("/players/mpv")
+        };
         assert_eq!(
             validate_custom_executable(Path::new(""), always, always),
             Err(ExternalPlayerError::CustomPathRequired)
@@ -915,7 +919,12 @@ mod tests {
 
     #[test]
     fn custom_kind_never_falls_back_to_a_player_on_path() {
-        let path = std::env::join_paths([Path::new("C:/tools")]).unwrap();
+        let dir = if cfg!(windows) {
+            Path::new("C:/tools")
+        } else {
+            Path::new("/tools")
+        };
+        let path = std::env::join_paths([dir]).unwrap();
         let resolved = resolve_executable(
             PlayerKind::Custom,
             None,
@@ -928,32 +937,36 @@ mod tests {
 
     #[test]
     fn path_search_skips_relative_entries_and_returns_the_first_file() {
-        let path = std::env::join_paths([Path::new("relative"), Path::new("C:/tools")]).unwrap();
+        let dir = if cfg!(windows) {
+            Path::new("C:/tools")
+        } else {
+            Path::new("/tools")
+        };
+        let path = std::env::join_paths([Path::new("relative"), dir]).unwrap();
         let name = executable_name(PlayerKind::Mpv, cfg!(windows));
         let resolved = resolve_executable(
             PlayerKind::Mpv,
             None,
             &search(Some(&path), &[]),
             always,
-            |candidate| candidate == Path::new("C:/tools").join(name),
+            |candidate| candidate == dir.join(name),
         );
-        assert_eq!(resolved, Ok(Path::new("C:/tools").join(name)));
+        assert_eq!(resolved, Ok(dir.join(name)));
     }
 
     #[test]
     fn platform_candidates_are_tried_after_path_and_only_when_absolute() {
-        let extra = [
-            PathBuf::from("relative/vlc.exe"),
-            PathBuf::from("C:/Program Files/VideoLAN/VLC/vlc.exe"),
-        ];
+        let candidate = if cfg!(windows) {
+            PathBuf::from("C:/Program Files/VideoLAN/VLC/vlc.exe")
+        } else {
+            PathBuf::from("/usr/bin/vlc")
+        };
+        let extra = [PathBuf::from("relative/vlc.exe"), candidate.clone()];
         let resolved =
             resolve_executable(PlayerKind::Vlc, None, &search(None, &extra), always, |p| {
-                p == Path::new("C:/Program Files/VideoLAN/VLC/vlc.exe")
+                p == candidate.as_path()
             });
-        assert_eq!(
-            resolved,
-            Ok(PathBuf::from("C:/Program Files/VideoLAN/VLC/vlc.exe"))
-        );
+        assert_eq!(resolved, Ok(candidate));
     }
 
     #[test]
