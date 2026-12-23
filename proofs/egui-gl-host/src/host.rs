@@ -27,11 +27,15 @@ use jellyfin_egui_client::{KattriApp, Palette, RestartRequest, RuntimeAbout, act
 use kattri_client_core::PlaybackPhase;
 use kattri_client_core::controls::{OsdVisibility, PlaybackSpeed};
 use kattri_client_core::deep_link::DeepLinkIntent;
-use kattri_client_core::pip::{PipController, PipError, PipSize, PipTransition, can_show_video};
+use kattri_client_core::pip::{
+    PipController, PipError, PipPlacement, PipSize, PipTransition, can_show_video,
+};
 use kattri_client_core::screenshot::{
     ScreenshotContext, ScreenshotFormat, screenshot_stem, unique_file_name,
 };
-use kattri_client_core::window_state::SavedWindow;
+use kattri_client_core::volume;
+use kattri_client_core::window_state::{MonitorInfo, SavedWindow};
+use kattri_platform::media_controls::MediaControlEvent;
 use kattri_platform::{PowerGuard, PowerInhibitor, PowerStatus, default_power_inhibitor};
 use kattri_plugins::discord::{IpcTransport, PresenceBinding};
 use mpv_host::{
@@ -44,7 +48,7 @@ use mpv_render_proof::{
 };
 use std::path::{Path, PathBuf};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -63,6 +67,7 @@ mod launch_intent;
 mod macos_links;
 mod media_info_panel;
 mod mpv_host;
+mod os_media_controls;
 mod player_controls;
 use launch_intent::parse_host_args;
 mod player_icons;
@@ -89,6 +94,9 @@ const CURSOR_HIDE_AFTER: Duration = Duration::from_secs(2);
 pub(crate) enum HostEvent {
     EguiRepaint(Duration),
     MpvRepaint,
+    /// Wake from an OS callback, for example SMTC, MPRIS, or Now Playing transport buttons.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    PlatformRepaint,
     AccessKit(egui_winit::accesskit_winit::Event),
     #[cfg(target_os = "android")]
     AndroidDestroy,
@@ -142,6 +150,12 @@ struct GlHost<'session> {
     syncplay_status_opt_in: bool,
     osd_visibility: OsdVisibility,
     osd_clock: Instant,
+    /// Anchor for pointer-move jitter filtering. It moves only on real travel.
+    pointer_anchor: Option<egui::Pos2>,
+    /// Accumulates fractional trackpad wheel travel so small deltas do not jump 5% each.
+    wheel_volume_accumulator: volume::WheelAccumulator,
+    /// Short-lived OSD message for keyboard and wheel actions that must not open the bar.
+    osd_toast: Option<player_controls::OsdToast>,
     /// Fade of the player chrome, driven by the OSD timer but stepped smoothly so the row and the
     /// top overlay appear and disappear together.
     chrome_opacity: f32,
@@ -154,6 +168,11 @@ struct GlHost<'session> {
     /// Queues a PiP toggle requested while the previous transition is still settling in the
     /// OS, so a rapid second toggle is not dropped (PB-19).
     pip_toggle_gate: window_hooks::PipToggleGate,
+    /// PiP geometry remembered for this run: restored on the next enter, refreshed on exit.
+    pip_remembered: Option<PipPlacement>,
+    /// Whether the PiP window is pinned above other windows. Comes from the remembered
+    /// placement, not the normal window's always-on-top preference.
+    pip_pin: bool,
     // Name of a local media file, used for the `%f` template field. Jellyfin items use their id.
     local_stem: Option<String>,
     screenshot_count: u32,
@@ -163,6 +182,8 @@ struct GlHost<'session> {
     power_guard: Option<PowerGuard>,
     power_error_logged: bool,
     power_retry_at: Option<Instant>,
+    /// Publishes now-playing state to the OS overlay and drains its commands.
+    media_controls: os_media_controls::OsMediaControls,
     display_switch: display_switch::DisplaySwitch,
     // Pending window-geometry write. Moves and resizes restart it; it is polled from about_to_wait.
     geometry_save: window_hooks::SaveDebounce,
@@ -368,6 +389,9 @@ impl<'session> GlHost<'session> {
             Some(window) => window,
             None => glutin_winit::finalize_window(event_loop, window_attributes, &config)?,
         };
+        // Bind the OS media overlay to this window before the event loop proxy is
+        // handed to the player; its callbacks only wake the UI thread.
+        let media_controls = os_media_controls::OsMediaControls::new(&window, proxy.clone());
 
         let raw_window = window.window_handle()?.as_raw();
         let context_attributes = ContextAttributesBuilder::new().build(Some(raw_window));
@@ -575,6 +599,9 @@ impl<'session> GlHost<'session> {
             syncplay_status_opt_in,
             osd_visibility,
             osd_clock,
+            pointer_anchor: None,
+            wheel_volume_accumulator: volume::WheelAccumulator::default(),
+            osd_toast: None,
             chrome_opacity: 0.0,
             destroyed: false,
             player_input_active: false,
@@ -582,6 +609,8 @@ impl<'session> GlHost<'session> {
             session,
             pip: PipController::new(),
             pip_toggle_gate: window_hooks::PipToggleGate::new(window_hooks::PIP_TOGGLE_SETTLE),
+            pip_remembered: None,
+            pip_pin: true,
             local_stem,
             screenshot_count: 0,
             shell_notice: None,
@@ -589,6 +618,7 @@ impl<'session> GlHost<'session> {
             power_guard: None,
             power_error_logged: false,
             power_retry_at: None,
+            media_controls,
             display_switch: display_switch::DisplaySwitch::new(),
             geometry_save: window_hooks::SaveDebounce::new(window_hooks::SAVE_DEBOUNCE),
             window_level_topmost,
@@ -639,10 +669,16 @@ impl<'session> GlHost<'session> {
     }
 
     fn sync_window_level(&mut self) {
-        let requested = window_hooks::should_be_always_on_top(
-            self.kattri_app.window_settings().always_on_top,
-            self.pip.is_pip(),
-        );
+        // In PiP the remembered pin is authoritative. Outside it, the shared policy applies the
+        // normal-window preference (PiP is not active in that branch).
+        let requested = if self.pip.is_pip() {
+            self.pip_pin
+        } else {
+            window_hooks::should_be_always_on_top(
+                self.kattri_app.window_settings().always_on_top,
+                self.pip.is_pip(),
+            )
+        };
         if requested != self.window_level_topmost {
             window_hooks::apply_window_level(&self.window, requested);
             self.window_level_topmost = requested;
@@ -686,6 +722,41 @@ impl<'session> GlHost<'session> {
         // The OS applies the resize/fullscreen change over the next frames; arm the settle
         // window so a toggle requested right away is queued instead of racing it (PB-19).
         self.pip_toggle_gate.note_applied(Instant::now());
+    }
+
+    /// Keep the PiP window's geometry and pin for the next enter. Called while PiP is still on.
+    fn remember_pip_placement(&mut self) {
+        if !self.pip.is_pip() {
+            return;
+        }
+        let Ok(position) = self.window.outer_position() else {
+            return;
+        };
+        let size = self.window.inner_size();
+        let mut placement = PipPlacement::new(position.x, position.y, size.width, size.height);
+        placement.set_always_on_top(self.pip_pin);
+        self.pip_remembered = Some(placement);
+        self.kattri_app
+            .set_pip_placement(Some(kattri_settings::PipPlacementSetting {
+                x: placement.x,
+                y: placement.y,
+                width: placement.width,
+                height: placement.height,
+                always_on_top: placement.always_on_top,
+                unknown: Default::default(),
+            }));
+    }
+
+    /// Put the PiP window at remembered geometry. The values are physical pixels, the same unit
+    /// the settings record uses, so a scaled monitor restores the exact saved rectangle.
+    fn apply_pip_placement(&mut self, placement: PipPlacement) {
+        self.pip_pin = placement.always_on_top;
+        self.window
+            .set_outer_position(PhysicalPosition::new(placement.x, placement.y));
+        let _ = self
+            .window
+            .request_inner_size(PhysicalSize::new(placement.width, placement.height));
+        self.present.note_window_invalidated();
     }
 
     #[cfg(windows)]
@@ -758,9 +829,69 @@ impl<'session> GlHost<'session> {
         self.cursor_idle_since.checked_add(CURSOR_HIDE_AFTER)
     }
 
+    /// Drain OS media commands on the UI thread and route them to the player.
+    fn poll_media_controls(&mut self) {
+        while let Some(event) = self.media_controls.next_event() {
+            self.handle_media_control_event(event);
+        }
+    }
+
+    fn handle_media_control_event(&mut self, event: MediaControlEvent) {
+        match event {
+            // A live channel cannot resume, so Play is inert and Pause stops it,
+            // matching the on-screen controls.
+            MediaControlEvent::Play if self.mpv.live_stream_active() => {}
+            MediaControlEvent::Play => self.mpv.set_paused(false),
+            MediaControlEvent::Pause if self.mpv.live_stream_active() => self.mpv.stop_playback(),
+            MediaControlEvent::Pause => self.mpv.set_paused(true),
+            MediaControlEvent::TogglePlayPause if self.mpv.live_stream_active() => {
+                self.mpv.stop_playback();
+            }
+            MediaControlEvent::TogglePlayPause => self.mpv.toggle_paused(),
+            MediaControlEvent::Next => {
+                if let Some(item_id) = self.mpv.playing_item_id().map(str::to_owned) {
+                    self.transport_next(&item_id);
+                }
+            }
+            MediaControlEvent::Previous => {
+                if let Some(item_id) = self.mpv.playing_item_id().map(str::to_owned) {
+                    self.transport_previous(&item_id);
+                }
+            }
+            MediaControlEvent::Stop => self.mpv.stop_playback(),
+            MediaControlEvent::SeekTo(target) => self.mpv.seek_absolute(target),
+        }
+        self.window.request_redraw();
+    }
+
+    fn transport_next(&mut self, playing_item_id: &str) {
+        if self.kattri_app.music_queue_current_item_id() == Some(playing_item_id) {
+            self.kattri_app.on_music_next(playing_item_id);
+        } else {
+            self.kattri_app.on_episode_next(playing_item_id);
+        }
+    }
+
+    fn transport_previous(&mut self, playing_item_id: &str) {
+        if self.kattri_app.music_queue_current_item_id() == Some(playing_item_id) {
+            let position = self
+                .mpv
+                .controls_snapshot()
+                .position_seconds
+                .and_then(duration_from_seconds)
+                .unwrap_or_default();
+            if self.kattri_app.on_music_previous(playing_item_id, position) {
+                self.mpv.seek_absolute(Duration::ZERO);
+            }
+        } else {
+            self.kattri_app.on_episode_previous(playing_item_id);
+        }
+    }
+
     fn render(&mut self, event_loop: &ActiveEventLoop) -> Duration {
         #[cfg(debug_assertions)]
         let qa_frame_started = Instant::now();
+        self.poll_media_controls();
         self.sync_report_connection();
         self.mpv
             .set_sync_play_speed_locked(self.kattri_app.sync_play_speed_locked());
@@ -776,6 +907,7 @@ impl<'session> GlHost<'session> {
         if self.pip.is_pip() {
             let (phase, has_video) = self.pip_playback();
             if !can_show_video(phase, has_video) {
+                self.remember_pip_placement();
                 let monitors = window_hooks::monitor_infos(event_loop);
                 if let Some(transition) = self.pip.playback_changed(phase, has_video, &monitors) {
                     self.apply_pip_transition(&transition);
@@ -1046,24 +1178,87 @@ impl<'session> GlHost<'session> {
             self.osd_visibility.on_input(self.osd_clock.elapsed());
         }
         let player_had_focus = self.egui.memory(|memory| memory.focused().is_some());
-        let user_activity = has_user_activity(&input.events);
-        if user_activity {
-            self.osd_visibility.on_input(self.osd_clock.elapsed());
-        }
         // Playback shortcuts must not escape an egui popup or a text field, even if the popup does
         // not currently request text input (for example, a ComboBox menu). Any other focused
         // control, such as a button in the player details panel, keeps them working.
         let typing = self.egui.text_edit_focused();
         let popup_open = egui::Popup::is_any_open(&self.egui);
         let shortcuts_enabled = playback_shortcuts_enabled(typing, popup_open);
-        if shortcuts_enabled {
-            for action in mpv_host::playback_key_actions(&input.events) {
-                // The aspect cycle needs the settings store to persist the new mode, which lives
-                // on the app side; every other playback key is handled by the player alone.
-                if matches!(action, mpv_host::PlaybackKeyAction::CycleAspect) {
-                    self.cycle_aspect();
-                } else {
-                    self.mpv.dispatch_playback_key(action);
+        let playback_keys = if shortcuts_enabled {
+            mpv_host::playback_key_actions(&input.events)
+        } else {
+            Vec::new()
+        };
+        let player_shortcut = shortcuts_enabled
+            .then(|| player_controls::player_shortcut_action(&input.events))
+            .flatten();
+        let fullscreen = self.window.fullscreen().is_some();
+        // In the fullscreen player there is no scrollable page behind the video: a plain
+        // wheel changes the volume, Ctrl/Cmd keeps the wheel as a seek, and horizontal
+        // movement does neither.
+        let wheel_active = fullscreen && shortcuts_enabled && theater;
+        let wheel_volume_notches = if wheel_active {
+            wheel_volume_notches(&input.events, &mut self.wheel_volume_accumulator)
+        } else {
+            self.wheel_volume_accumulator.reset();
+            0
+        };
+        let wheel_seek = if wheel_active {
+            mpv_host::wheel_seek_seconds(&app_modifier_wheel_events(&input.events))
+        } else {
+            None
+        };
+        // A pointer move counts only after real travel: Windows can send a move when the window
+        // appears under a still cursor, and that phantom event must not wake hidden chrome.
+        let pointer_reveal = input.events.iter().any(|event| match event {
+            egui::Event::PointerMoved(pos) => {
+                let travelled = player_controls::pointer_travel_exceeds(self.pointer_anchor, *pos);
+                if travelled || self.pointer_anchor.is_none() {
+                    self.pointer_anchor = Some(*pos);
+                }
+                travelled
+            }
+            egui::Event::MouseMoved(delta) => player_controls::pointer_delta_exceeds(*delta),
+            _ => false,
+        });
+        let user_activity = has_user_activity(&input.events, pointer_reveal);
+        let osd_was_visible = self.osd_visibility.is_visible_at(self.osd_clock.elapsed());
+        // Keyboard and wheel actions keep hidden chrome hidden and show a short toast instead,
+        // so a volume or seek key does not force the whole control bar open.
+        let quiet_media_key = player_controls::quiet_feedback_replaces_reveal(
+            osd_was_visible,
+            !playback_keys.is_empty()
+                || player_shortcut.is_some()
+                || wheel_seek.is_some()
+                || wheel_volume_notches != 0,
+        );
+        if user_activity && !quiet_media_key {
+            self.osd_visibility.on_input(self.osd_clock.elapsed());
+        }
+        if quiet_media_key {
+            let toast = wheel_seek
+                .map(player_controls::seek_toast)
+                .or_else(|| player_shortcut.and_then(|action| player_controls::toast_text(&action)))
+                .or_else(|| playback_keys.first().copied().and_then(playback_key_toast));
+            if let Some(text) = toast {
+                self.set_osd_toast(text);
+            }
+        }
+        for action in &playback_keys {
+            // The aspect cycle needs the settings store to persist the new mode, which lives
+            // on the app side; every other playback key is handled by the player alone.
+            if matches!(*action, mpv_host::PlaybackKeyAction::CycleAspect) {
+                self.cycle_aspect();
+            } else {
+                self.mpv.dispatch_playback_key(*action);
+            }
+            // Subtitle feedback is reported only after the command ran: an error or the
+            // no-track refusal from the player, or a confirmed toggle when a track exists.
+            if quiet_media_key && matches!(*action, mpv_host::PlaybackKeyAction::ToggleSubtitles) {
+                let visible = self.mpv.subtitles_visible();
+                let feedback = self.mpv.track_feedback().map(str::to_owned);
+                if let Some(text) = subtitle_toggle_toast(visible, feedback.as_deref()) {
+                    self.set_osd_toast(text);
                 }
             }
         }
@@ -1096,9 +1291,6 @@ impl<'session> GlHost<'session> {
             }
         }
         let screenshot_requested = shortcuts_enabled && screenshot_key_pressed(&input.events);
-        let player_shortcut = shortcuts_enabled
-            .then(|| player_controls::player_shortcut_action(&input.events))
-            .flatten();
         let mut video_size_points = egui::vec2(640.0, 360.0);
         let video_target_size = self.video_target.as_ref().map(VideoTarget::size);
         let video_texture_id = self.video_texture_id;
@@ -1133,6 +1325,9 @@ impl<'session> GlHost<'session> {
             .position_seconds
             .and_then(duration_from_seconds)
             .unwrap_or_default();
+        let controls_media_position = controls_snapshot
+            .position_seconds
+            .and_then(duration_from_seconds);
         let controls_duration = controls_snapshot
             .duration_seconds
             .and_then(duration_from_seconds);
@@ -1164,6 +1359,18 @@ impl<'session> GlHost<'session> {
             self.egui.memory(|memory| memory.focused().is_some()),
             egui::Popup::is_any_open(&self.egui) || self.mpv.media_info_open(),
         );
+        let osd_toast_text = self
+            .osd_toast
+            .as_ref()
+            .and_then(|toast| toast.text_at(osd_now))
+            .map(str::to_owned);
+        let osd_toast_remaining = self
+            .osd_toast
+            .as_ref()
+            .and_then(|toast| toast.remaining(osd_now));
+        if self.osd_toast.is_some() && osd_toast_text.is_none() {
+            self.osd_toast = None;
+        }
         // The chrome follows the existing OSD timer, but its opacity is stepped smoothly so the
         // bottom row and the top overlay appear and disappear as one surface. Reduced motion
         // (a zero style animation time) makes this snap.
@@ -1285,17 +1492,26 @@ impl<'session> GlHost<'session> {
             .map(str::to_owned)
             .or_else(|| self.local_stem.clone());
         let playing_subtitle: Option<String> = None;
+        self.media_controls.sync(
+            Instant::now(),
+            playing_title.as_deref(),
+            controls_duration,
+            controls_media_position,
+            controls_paused,
+            media_active,
+        );
         let volume_percent = controls_snapshot.volume_percent;
         let volume_max_percent = self.kattri_app.audio_settings().max_volume_percent;
         let muted = controls_snapshot.muted;
-        let fullscreen = self.window.fullscreen().is_some();
         self.update_cursor_visibility(fullscreen, user_activity);
-        // In fullscreen there is no scrollable page behind the video, so the wheel seeks.
-        if fullscreen
-            && shortcuts_enabled
-            && let Some(seconds) = mpv_host::wheel_seek_seconds(&input.events)
-        {
+        if let Some(seconds) = wheel_seek {
             self.mpv.seek_relative(seconds);
+        }
+        if wheel_volume_notches != 0 {
+            let current = observed_volume_percent(volume_percent);
+            let target = volume::step(current, wheel_volume_notches, volume_max_percent);
+            self.mpv.set_volume_percent(target, volume_max_percent);
+            self.set_osd_toast(player_controls::volume_toast(f64::from(target)));
         }
         if screenshot_requested {
             self.take_screenshot();
@@ -1367,6 +1583,7 @@ impl<'session> GlHost<'session> {
             quality_enabled,
             quality_feedback: quality_change_feedback.as_deref(),
             track_feedback: track_feedback.as_deref(),
+            toast: osd_toast_text.as_deref(),
         };
         // Active media uses the theater surface. A compact Media info action opens diagnostics
         // over the video instead of reserving a permanent side page.
@@ -1417,6 +1634,9 @@ impl<'session> GlHost<'session> {
             }
             if let Some((_, remaining)) = &shell_notice {
                 root.request_repaint_after(*remaining);
+            }
+            if let Some(remaining) = osd_toast_remaining {
+                root.request_repaint_after(remaining);
             }
             if theater {
                 // Service the worker without laying out a hidden catalog, changing its focus,
@@ -1738,6 +1958,28 @@ impl<'session> GlHost<'session> {
                                         &mut fullscreen_toggle_requested,
                                         backdrop_blur,
                                     );
+                                });
+                        }
+                        // Quiet keyboard and wheel feedback is a compact toast, not the bar.
+                        if !chrome_present && let Some(toast) = osd.toast {
+                            let palette = active_palette();
+                            egui::Area::new(egui::Id::unique("theater_osd_toast"))
+                                .order(egui::Order::Foreground)
+                                .interactable(false)
+                                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -150.0))
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_black_alpha(196))
+                                        .stroke(egui::Stroke::new(1.0, palette.divider))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(12, 6))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(toast)
+                                                    .size(14.0)
+                                                    .color(palette.text),
+                                            );
+                                        });
                                 });
                         }
                         // After the controls, so a Skip press shows the question this frame.
@@ -2388,6 +2630,8 @@ impl<'session> GlHost<'session> {
             return;
         }
         if self.pip.is_pip() {
+            // Read the PiP window before the leave transition restores the normal one.
+            self.remember_pip_placement();
             let monitors = window_hooks::monitor_infos(event_loop);
             match self.pip.leave(&monitors) {
                 Ok(transition) => self.apply_pip_transition(&transition),
@@ -2406,11 +2650,19 @@ impl<'session> GlHost<'session> {
         // Write the normal window before the PiP size replaces it, so a move made within the
         // debounce window is not lost (M2-14).
         self.store_normal_window(&normal);
+        // The saved PiP rectangle is physical pixels; clamp it to the monitors present now so a
+        // disconnected or resized display cannot put the window offscreen.
+        let monitors = window_hooks::monitor_infos(event_loop);
+        let saved = self.kattri_app.window_settings().pip_placement.clone();
+        let placement = remembered_pip_placement(self.pip_remembered, saved.as_ref(), &monitors);
         match self
             .pip
             .enter(normal, PipSize::default_size(), phase, has_video)
         {
-            Ok(transition) => self.apply_pip_transition(&transition),
+            Ok(transition) => {
+                self.apply_pip_transition(&transition);
+                self.apply_pip_placement(placement);
+            }
             Err(PipError::NoVideoPlaying) => {
                 self.set_shell_notice("Picture-in-picture needs a playing video.".to_owned());
             }
@@ -2443,6 +2695,7 @@ impl<'session> GlHost<'session> {
         let direction = if up { 1 } else { -1 };
         let target = kattri_client_core::controls::step_speed(current, direction);
         self.mpv.set_playback_speed(target);
+        self.set_osd_toast(player_controls::speed_toast(target.multiplier()));
     }
 
     /// Ctrl+0: return the playback rate to normal.
@@ -2451,8 +2704,9 @@ impl<'session> GlHost<'session> {
             self.set_shell_notice("Playback speed needs a loaded video.".to_owned());
             return;
         }
-        self.mpv
-            .set_playback_speed(kattri_client_core::controls::PlaybackSpeed::Normal);
+        let speed = kattri_client_core::controls::PlaybackSpeed::Normal;
+        self.mpv.set_playback_speed(speed);
+        self.set_osd_toast(player_controls::speed_toast(speed.multiplier()));
     }
 
     /// Cycle the video aspect ratio: persist the new mode through the app, then apply it to the
@@ -2477,6 +2731,7 @@ impl<'session> GlHost<'session> {
         let speed = self.mpv.controls_snapshot().speed_multiplier;
         let target = double_speed_target(speed);
         self.mpv.set_playback_speed(target);
+        self.set_osd_toast(player_controls::speed_toast(target.multiplier()));
     }
 
     /// Ctrl+1: ask for the decoded frame size, then resize the window when it arrives. A read is
@@ -2677,6 +2932,14 @@ impl<'session> GlHost<'session> {
         self.shell_notice = Some((text, self.osd_clock.elapsed()));
     }
 
+    /// Show a short OSD toast without opening the control bar.
+    fn set_osd_toast(&mut self, text: impl Into<String>) {
+        self.osd_toast = Some(player_controls::OsdToast::new(
+            text,
+            self.osd_clock.elapsed(),
+        ));
+    }
+
     /// Hold a sleep/display requirement while media is loaded, and release it when playback
     /// stops. The platform guard is created and dropped on this UI thread.
     fn update_sleep_inhibit(&mut self) {
@@ -2797,6 +3060,8 @@ impl<'session> GlHost<'session> {
     fn destroy(&mut self) -> bool {
         // Never leave the desktop with an invisible pointer after shutdown.
         self.show_cursor();
+        // Unregister the OS media handlers while the window still exists.
+        self.media_controls.shutdown();
         if self.destroyed {
             return true;
         }
@@ -3108,6 +3373,8 @@ struct OsdState<'a> {
     quality_enabled: bool,
     quality_feedback: Option<&'a str>,
     track_feedback: Option<&'a str>,
+    /// Short keyboard/wheel feedback shown while the chrome is hidden.
+    toast: Option<&'a str>,
 }
 
 fn show_music_transport(
@@ -3611,28 +3878,12 @@ fn handle_winit_media_key(
         }
         (Key::Named(NamedKey::MediaTrackNext), _)
         | (_, PhysicalKey::Code(KeyCode::MediaTrackNext)) => {
-            if host.kattri_app.music_queue_current_item_id() == Some(playing_item_id) {
-                host.kattri_app.on_music_next(playing_item_id);
-            } else {
-                host.kattri_app.on_episode_next(playing_item_id);
-            }
+            host.transport_next(playing_item_id);
             true
         }
         (Key::Named(NamedKey::MediaTrackPrevious), _)
         | (_, PhysicalKey::Code(KeyCode::MediaTrackPrevious)) => {
-            if host.kattri_app.music_queue_current_item_id() == Some(playing_item_id) {
-                let position = host
-                    .mpv
-                    .controls_snapshot()
-                    .position_seconds
-                    .and_then(duration_from_seconds)
-                    .unwrap_or_default();
-                if host.kattri_app.on_music_previous(playing_item_id, position) {
-                    host.mpv.seek_absolute(Duration::ZERO);
-                }
-            } else {
-                host.kattri_app.on_episode_previous(playing_item_id);
-            }
+            host.transport_previous(playing_item_id);
             true
         }
         _ => false,
@@ -4588,6 +4839,14 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                 host.window.request_redraw();
                 self.redraw_at = None;
             }
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            HostEvent::PlatformRepaint => {
+                // Route the command now: a minimized or occluded window may not
+                // deliver the redraw this wake requests.
+                host.poll_media_controls();
+                host.window.request_redraw();
+                self.redraw_at = None;
+            }
             HostEvent::EguiRepaint(delay) if delay.is_zero() => {
                 host.window.request_redraw();
                 self.redraw_at = None;
@@ -4775,11 +5034,10 @@ fn cursor_should_hide(fullscreen: bool, focused: bool, idle: Duration, input_see
     fullscreen && focused && !input_seen && idle >= CURSOR_HIDE_AFTER
 }
 
-fn has_user_activity(events: &[egui::Event]) -> bool {
+fn has_user_activity(events: &[egui::Event], pointer_reveal: bool) -> bool {
     events.iter().any(|event| match event {
-        egui::Event::PointerMoved(_)
-        | egui::Event::MouseMoved(_)
-        | egui::Event::MouseWheel { .. }
+        egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) => pointer_reveal,
+        egui::Event::MouseWheel { .. }
         | egui::Event::Zoom(_)
         | egui::Event::Rotate(_)
         | egui::Event::Touch { .. }
@@ -4791,6 +5049,131 @@ fn has_user_activity(events: &[egui::Event]) -> bool {
         egui::Event::Key { pressed, .. } => *pressed,
         _ => false,
     })
+}
+
+/// Whether a wheel event carries the app modifier: Ctrl, or Command on macOS.
+fn wheel_has_app_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || modifiers.command || modifiers.mac_cmd
+}
+
+/// Convert mouse-wheel events into whole volume notches, normalizing `Line` vs
+/// `Point` deltas through `accumulator` so smooth trackpad events do not each
+/// step by a full 5%. Ctrl/Cmd wheels are reserved for the seek gesture.
+fn wheel_volume_notches(
+    events: &[egui::Event],
+    accumulator: &mut volume::WheelAccumulator,
+) -> i32 {
+    let mut total = 0i32;
+    for event in events {
+        let egui::Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if wheel_has_app_modifier(*modifiers) {
+            continue;
+        }
+        let wheel_unit = match unit {
+            egui::MouseWheelUnit::Point => volume::WheelUnit::Point,
+            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => volume::WheelUnit::Line,
+        };
+        total = total.saturating_add(accumulator.push(
+            volume::WheelDelta {
+                horizontal: delta.x,
+                vertical: delta.y,
+            },
+            wheel_unit,
+        ));
+    }
+    total
+}
+
+/// Wheel events that carry Ctrl/Cmd, cloned so `wheel_seek_seconds` stays the one
+/// parser for the seek gesture.
+fn app_modifier_wheel_events(events: &[egui::Event]) -> Vec<egui::Event> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                egui::Event::MouseWheel { modifiers, .. } if wheel_has_app_modifier(*modifiers)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+/// The observed mpv volume as a whole percent. A missing or non-finite value reads as
+/// unity, which is mpv's own default.
+fn observed_volume_percent(observed: Option<f64>) -> u32 {
+    observed
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map_or(volume::VOLUME_UNITY_PERCENT, |value| {
+            value
+                .round()
+                .clamp(0.0, f64::from(volume::VOLUME_BOOST_MAX_PERCENT)) as u32
+        })
+}
+
+/// Short OSD text for a playback key handled without opening the control bar.
+fn playback_key_toast(action: mpv_host::PlaybackKeyAction) -> Option<String> {
+    use mpv_host::PlaybackKeyAction;
+    match action {
+        PlaybackKeyAction::Stop => Some("Stopped".to_owned()),
+        PlaybackKeyAction::SubtitleOffset { .. } => Some("Subtitle timing".to_owned()),
+        PlaybackKeyAction::FrameStep { backward } => Some(
+            if backward {
+                "Frame back"
+            } else {
+                "Frame forward"
+            }
+            .to_owned(),
+        ),
+        PlaybackKeyAction::Chapter(_) => Some("Chapter".to_owned()),
+        PlaybackKeyAction::SeekSeconds(seconds) => Some(player_controls::seek_toast(seconds)),
+        PlaybackKeyAction::JumpToPercent(percent) => Some(format!("{percent}%")),
+        PlaybackKeyAction::MediaInfo => None,
+        PlaybackKeyAction::CycleAspect => Some("Aspect changed".to_owned()),
+        // Reported after the command, from the player's actual result.
+        PlaybackKeyAction::ToggleSubtitles => None,
+    }
+}
+
+/// Toast for a subtitle toggle that already ran. The player's error or refusal wins; success
+/// is only claimed when a subtitle track is selected, using the tracked visibility state.
+fn subtitle_toggle_toast(visible: Option<bool>, feedback: Option<&str>) -> Option<String> {
+    if let Some(feedback) = feedback {
+        return Some(feedback.to_owned());
+    }
+    visible.map(|on| player_controls::subtitles_toast(on).to_owned())
+}
+
+/// The remembered PiP setting as host placement data. A zero side is not a window.
+fn pip_placement_from_setting(setting: &kattri_settings::PipPlacementSetting) -> PipPlacement {
+    PipPlacement {
+        x: setting.x,
+        y: setting.y,
+        width: setting.width.max(1),
+        height: setting.height.max(1),
+        always_on_top: setting.always_on_top,
+    }
+}
+
+/// PiP geometry to restore: this run's remembered rectangle first, then the saved setting,
+/// then the default. Always clamped to the monitors present now.
+fn remembered_pip_placement(
+    remembered: Option<PipPlacement>,
+    setting: Option<&kattri_settings::PipPlacementSetting>,
+    monitors: &[MonitorInfo],
+) -> PipPlacement {
+    remembered
+        .or_else(|| setting.map(pip_placement_from_setting))
+        .unwrap_or_default()
+        .clamped_to_monitors(monitors)
 }
 
 fn duration_from_seconds(seconds: f64) -> Option<Duration> {
@@ -5034,15 +5417,18 @@ fn should_resume_saved_sign_in(
 mod tests {
     use super::{
         CURSOR_HIDE_AFTER, HostShortcutAction, PresentNeeds, PresentThrottle, TheaterEscapeAction,
-        active_palette, append_gamepad_navigation_events, clear_color, cursor_should_hide,
-        duration_from_seconds, fit_video_aspect_rect, frame_fingerprint, has_user_activity,
-        host_shortcut_action, label_video_surface, native_window_theme, playback_shortcuts_enabled,
-        player_surface_active, player_surface_active_with_quality, should_resume_saved_sign_in,
-        should_use_theater_view, theater_escape_action, theater_skeleton_visible,
-        theater_skeleton_visible_with_quality, video_click_toggles, window_theme_for_palette,
-        with_video_render_gate,
+        active_palette, app_modifier_wheel_events, append_gamepad_navigation_events, clear_color,
+        cursor_should_hide, duration_from_seconds, fit_video_aspect_rect, frame_fingerprint,
+        has_user_activity, host_shortcut_action, label_video_surface, native_window_theme,
+        observed_volume_percent, pip_placement_from_setting, playback_shortcuts_enabled,
+        player_surface_active, player_surface_active_with_quality, remembered_pip_placement,
+        should_resume_saved_sign_in, should_use_theater_view, subtitle_toggle_toast,
+        theater_escape_action, theater_skeleton_visible, theater_skeleton_visible_with_quality,
+        video_click_toggles, wheel_volume_notches, window_theme_for_palette, with_video_render_gate,
     };
     use egui::{Event, Key, Modifiers};
+    use kattri_client_core::pip::PipPlacement;
+    use kattri_client_core::window_state::{MonitorInfo, PixelRect};
     use std::time::Duration;
     use winit::dpi::PhysicalSize;
 
@@ -5198,6 +5584,97 @@ mod tests {
         assert!(!playback_shortcuts_enabled(true, false));
         assert!(!playback_shortcuts_enabled(false, true));
         assert!(!playback_shortcuts_enabled(true, true));
+    }
+
+    #[test]
+    fn subtitle_toggle_toast_never_claims_success_without_a_track() {
+        assert_eq!(subtitle_toggle_toast(None, None), None);
+        assert_eq!(
+            subtitle_toggle_toast(None, Some("Select a subtitle track first.")),
+            Some("Select a subtitle track first.".to_owned())
+        );
+        assert_eq!(
+            subtitle_toggle_toast(Some(true), None),
+            Some("Subtitles on".to_owned())
+        );
+        assert_eq!(
+            subtitle_toggle_toast(Some(false), None),
+            Some("Subtitles off".to_owned())
+        );
+        assert_eq!(
+            subtitle_toggle_toast(Some(true), Some("Could not toggle subtitles: busy")),
+            Some("Could not toggle subtitles: busy".to_owned())
+        );
+    }
+
+    fn monitor(x: i32, y: i32, width: u32, height: u32) -> MonitorInfo {
+        MonitorInfo {
+            name: "Test".to_owned(),
+            bounds: PixelRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            scale_factor: 1.0,
+            is_primary: true,
+        }
+    }
+
+    #[test]
+    fn pip_placement_restores_the_saved_setting_and_clamps_to_monitors() {
+        let monitors = [monitor(0, 0, 1920, 1080)];
+        let setting = kattri_settings::PipPlacementSetting {
+            x: 50,
+            y: 60,
+            width: 480,
+            height: 270,
+            always_on_top: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            remembered_pip_placement(None, Some(&setting), &monitors),
+            PipPlacement {
+                x: 50,
+                y: 60,
+                width: 480,
+                height: 270,
+                always_on_top: false,
+            }
+        );
+        let remembered = PipPlacement::new(5000, -200, 600, 400);
+        assert_eq!(
+            remembered_pip_placement(Some(remembered), Some(&setting), &monitors),
+            PipPlacement {
+                x: 1320,
+                y: 0,
+                width: 600,
+                height: 400,
+                always_on_top: true,
+            },
+            "this run's geometry wins and is pulled fully onscreen"
+        );
+        assert_eq!(
+            remembered_pip_placement(Some(remembered), None, &[]),
+            remembered,
+            "no monitor report leaves the rectangle alone"
+        );
+    }
+
+    #[test]
+    fn pip_setting_geometry_is_never_zero_sized() {
+        let setting = kattri_settings::PipPlacementSetting {
+            x: -10,
+            y: -20,
+            width: 0,
+            height: 0,
+            always_on_top: true,
+            ..Default::default()
+        };
+        let placement = pip_placement_from_setting(&setting);
+        assert_eq!((placement.x, placement.y), (-10, -20));
+        assert_eq!((placement.width, placement.height), (1, 1));
+        assert!(placement.always_on_top);
     }
 
     #[test]
@@ -6022,23 +6499,140 @@ mod tests {
 
     #[test]
     fn pointer_and_pressed_keyboard_events_count_as_osd_activity() {
-        assert!(has_user_activity(&[Event::PointerMoved(egui::pos2(
-            2.0, 3.0
-        ))]));
-        assert!(has_user_activity(&[Event::Key {
-            key: Key::Space,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }]));
-        assert!(!has_user_activity(&[Event::Key {
-            key: Key::Space,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }]));
+        assert!(has_user_activity(
+            &[Event::PointerMoved(egui::pos2(2.0, 3.0))],
+            true
+        ));
+        assert!(
+            !has_user_activity(&[Event::PointerMoved(egui::pos2(2.0, 3.0))], false),
+            "sub-threshold pointer jitter is not activity"
+        );
+        assert!(has_user_activity(
+            &[Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            false
+        ));
+        assert!(!has_user_activity(
+            &[Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            false
+        ));
+    }
+
+    fn wheel_event(dx: f32, dy: f32, modifiers: Modifiers) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(dx, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        }
+    }
+
+    fn line_wheel_event(dx: f32, dy: f32, modifiers: Modifiers) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(dx, dy),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn fullscreen_wheel_volume_follows_vertical_notches_and_clamps() {
+        use kattri_client_core::volume::{self, WheelAccumulator};
+        let mut acc = WheelAccumulator::default();
+        let up = wheel_volume_notches(&[line_wheel_event(0.0, 1.0, Modifiers::NONE)], &mut acc);
+        let down = wheel_volume_notches(&[line_wheel_event(0.0, -1.0, Modifiers::NONE)], &mut acc);
+        assert_eq!(up, 1);
+        assert_eq!(down, -1);
+        assert_eq!(volume::step(100, up, 200), 105);
+        assert_eq!(volume::step(100, down, 200), 95);
+        assert_eq!(volume::step(0, down, 200), 0, "clamped at zero");
+        assert_eq!(volume::step(199, up, 200), 200, "clamped at the max");
+        assert_eq!(
+            volume::step(100, up, 100),
+            100,
+            "the configured maximum is the effective ceiling"
+        );
+    }
+
+    #[test]
+    fn wheel_volume_normalizes_point_deltas_without_leaping() {
+        use kattri_client_core::volume::{self, WheelAccumulator};
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(
+            wheel_volume_notches(&[wheel_event(0.0, -1.0, Modifiers::NONE)], &mut acc),
+            0
+        );
+        assert_eq!(
+            wheel_volume_notches(&[wheel_event(0.0, -2.0, Modifiers::NONE)], &mut acc),
+            0
+        );
+        assert_eq!(
+            wheel_volume_notches(&[wheel_event(0.0, -40.0, Modifiers::NONE)], &mut acc),
+            -1
+        );
+        assert_eq!(volume::step(100, -1, 100), 95);
+    }
+
+    #[test]
+    fn wheel_volume_ignores_horizontal_and_app_modifier_wheels() {
+        use kattri_client_core::volume::WheelAccumulator;
+        let mut acc = WheelAccumulator::default();
+        let horizontal =
+            wheel_volume_notches(&[line_wheel_event(3.0, 0.0, Modifiers::NONE)], &mut acc);
+        assert_eq!(horizontal, 0);
+        for modifiers in [
+            Modifiers::CTRL,
+            Modifiers::COMMAND,
+            Modifiers::MAC_CMD,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ] {
+            let delta = wheel_volume_notches(&[line_wheel_event(0.0, 2.0, modifiers)], &mut acc);
+            assert_eq!(delta, 0, "{modifiers:?}");
+        }
+        // A mixed frame counts only the plain notch.
+        let mixed = wheel_volume_notches(
+            &[
+                line_wheel_event(0.0, 1.0, Modifiers::CTRL),
+                line_wheel_event(0.0, 1.0, Modifiers::NONE),
+            ],
+            &mut acc,
+        );
+        assert_eq!(mixed, 1);
+    }
+
+    #[test]
+    fn ctrl_or_command_wheel_keeps_the_seek_gesture() {
+        let events = [
+            wheel_event(0.0, 1.0, Modifiers::NONE),
+            wheel_event(0.0, -1.0, Modifiers::CTRL),
+        ];
+        let seek_events = app_modifier_wheel_events(&events);
+        assert_eq!(seek_events.len(), 1);
+        assert_eq!(super::mpv_host::wheel_seek_seconds(&seek_events), Some(-5));
+        assert!(app_modifier_wheel_events(&[wheel_event(0.0, 1.0, Modifiers::NONE)]).is_empty());
+    }
+
+    #[test]
+    fn observed_volume_falls_back_to_unity_and_stays_bounded() {
+        assert_eq!(observed_volume_percent(None), 100);
+        assert_eq!(observed_volume_percent(Some(f64::NAN)), 100);
+        assert_eq!(observed_volume_percent(Some(-1.0)), 100);
+        assert_eq!(observed_volume_percent(Some(87.6)), 88);
+        assert_eq!(observed_volume_percent(Some(1_000.0)), 300);
     }
 
     #[test]

@@ -122,10 +122,11 @@ pub fn load_from_str_with_report(
     }
     let mut table = migrate::migrate(table)?;
     preserve_unknown_fields(&mut table);
-    let mut warnings: Vec<LoadWarning> = guard::remove_secret_like_values(&mut table)
-        .into_iter()
-        .map(LoadWarning::SecretLikeValue)
-        .collect();
+    let mut warnings: Vec<LoadWarning> =
+        with_service_urls_hidden(&mut table, guard::remove_secret_like_values)
+            .into_iter()
+            .map(LoadWarning::SecretLikeValue)
+            .collect();
     let mut settings: Settings = Value::Table(table)
         .try_into()
         .map_err(SettingsError::Parse)?;
@@ -140,6 +141,13 @@ pub fn load_from_str_with_report(
         settings
             .playback
             .clamp_buffers()
+            .into_iter()
+            .map(LoadWarning::ClampedField),
+    );
+    warnings.extend(
+        settings
+            .window
+            .clamp_ranges()
             .into_iter()
             .map(LoadWarning::ClampedField),
     );
@@ -201,6 +209,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
             "diagnostics",
             "parental",
             "admin",
+            "service_urls",
             "sync",
             "series_languages",
             "home_hidden_series",
@@ -298,6 +307,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
                 "always_on_top",
                 "minimize_on_defocus",
                 "geometry",
+                "pip_placement",
             ][..],
         ),
         (
@@ -315,6 +325,10 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
         ("updates", &["check_for_updates"][..]),
         ("diagnostics", &["crash_reporting", "log_level"][..]),
         ("parental", &["pin_record", "max_rating"][..]),
+        (
+            "service_urls",
+            &["seerr_url", "radarr_url", "sonarr_url"][..],
+        ),
         ("sync", &["watched", "favorites"][..]),
     ] {
         if let Some(toml::Value::Table(section_table)) = table.get_mut(section) {
@@ -322,6 +336,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
         }
     }
     preserve_title_style_unknown_fields(table);
+    preserve_pip_placement_unknown_fields(table);
 }
 
 /// Fields of one per-item subtitle style override. Unknown keys must survive a load/save cycle
@@ -352,6 +367,20 @@ fn preserve_title_style_unknown_fields(table: &mut toml::Table) {
     }
 }
 
+/// Fields of the remembered PiP placement. Unknown keys must survive a load/save cycle
+/// inside `[window.pip_placement._unknown]`.
+const PIP_PLACEMENT_KNOWN_FIELDS: &[&str] = &["x", "y", "width", "height", "always_on_top"];
+
+fn preserve_pip_placement_unknown_fields(table: &mut toml::Table) {
+    let Some(toml::Value::Table(window)) = table.get_mut("window") else {
+        return;
+    };
+    let Some(toml::Value::Table(pip)) = window.get_mut("pip_placement") else {
+        return;
+    };
+    move_unknown_fields(pip, PIP_PLACEMENT_KNOWN_FIELDS);
+}
+
 fn move_unknown_fields(table: &mut toml::Table, known: &[&str]) {
     let mut unknown = match table.get("_unknown") {
         Some(toml::Value::Table(existing)) => existing.clone(),
@@ -370,6 +399,40 @@ fn move_unknown_fields(table: &mut toml::Table, known: &[&str]) {
     if !unknown.is_empty() || table.contains_key("_unknown") {
         table.insert("_unknown".to_owned(), toml::Value::Table(unknown));
     }
+}
+
+/// Fields of `[service_urls]` that hold a base URL by design. The generic credential guard
+/// refuses every URL, so these are checked by `ServiceUrlSettings::validate` instead: it
+/// demands `http`/`https` and refuses embedded credentials. Unknown keys in the section stay
+/// under the generic guard.
+const SERVICE_URL_FIELDS: &[&str] = &["seerr_url", "radarr_url", "sonarr_url"];
+
+/// Runs `check` on `table` while the three known service URLs are set aside, then puts them
+/// back. This keeps the URL denylist intact for every other value without weakening it.
+fn with_service_urls_hidden<T>(
+    table: &mut toml::Table,
+    check: impl FnOnce(&mut toml::Table) -> T,
+) -> T {
+    let mut taken = Vec::new();
+    if let Some(toml::Value::Table(section)) = table.get_mut("service_urls") {
+        for field in SERVICE_URL_FIELDS {
+            if let Some(value) = section.remove(*field) {
+                taken.push((*field, value));
+            }
+        }
+    }
+    let result = check(table);
+    if !taken.is_empty() {
+        let section = table
+            .entry("service_urls".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(section) = section {
+            for (field, value) in taken {
+                section.insert(field.to_owned(), value);
+            }
+        }
+    }
+    result
 }
 
 fn move_corrupt_aside(path: &Path) -> Result<(Settings, Vec<LoadWarning>), SettingsError> {
@@ -414,10 +477,12 @@ pub fn to_toml_string(settings: &Settings) -> Result<String, SettingsError> {
     }
     settings.validate()?;
     let text = toml::to_string_pretty(settings)?;
-    let table: toml::Table = text
+    let mut table: toml::Table = text
         .parse()
         .map_err(|error: toml::de::Error| SettingsError::Syntax(error.to_string()))?;
-    if let Some(field) = guard::find_secret_like_value(&table) {
+    if let Some(field) =
+        with_service_urls_hidden(&mut table, |table| guard::find_secret_like_value(table))
+    {
         return Err(SettingsError::SecretLikeValue { field });
     }
     Ok(text)

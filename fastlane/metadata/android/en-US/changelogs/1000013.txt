@@ -1,0 +1,1 @@
+Jetfin 1.0.13 improves playback shortcuts and subtitle controls. The Requests screen now links directly to Service Connections.

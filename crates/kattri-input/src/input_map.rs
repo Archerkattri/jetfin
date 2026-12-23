@@ -103,8 +103,10 @@ const LEGACY_KEYBOARD_DEFAULTS: &[(Action, &[&str])] = &[
     ),
     (Action::CycleAudio, &["key:E"]),
     (Action::CycleAudioBack, &["key:Ctrl+A"]),
-    (Action::CycleSubtitles, &["key:L"]),
-    (Action::CycleSubtitlesBack, &["key:Ctrl+L"]),
+    // `L` and `Shift+L` are the extended player seek pair (J/L), so subtitle cycling
+    // stays on the `C` family: `C` toggles, `Shift+C` cycles forward, `Ctrl+Shift+C` back.
+    (Action::CycleSubtitles, &["key:Shift+C"]),
+    (Action::CycleSubtitlesBack, &["key:Ctrl+Shift+C"]),
     (Action::ToggleSubtitles, &["key:C"]),
     (Action::IncreaseAudioDelay, &["key:Alt+A"]),
     (Action::DecreaseAudioDelay, &["key:Alt+Shift+A"]),
@@ -596,6 +598,8 @@ mod tests {
         (Action::Settings, "key:M"),
         (Action::CycleAudio, "key:E"),
         (Action::ToggleSubtitles, "key:C"),
+        (Action::CycleSubtitles, "key:Shift+C"),
+        (Action::CycleSubtitlesBack, "key:Ctrl+Shift+C"),
         (Action::Exit, "key:Shift+Esc"),
         (Action::IncreaseSubtitleDelay, "key:]"),
         (Action::DecreaseSubtitleDelay, "key:["),
@@ -711,6 +715,57 @@ mod tests {
     #[test]
     fn default_map_has_no_conflicts() {
         assert!(InputMap::legacy_defaults().conflicts().is_empty());
+    }
+
+    #[test]
+    fn default_map_and_player_hotkeys_share_no_chord() {
+        // The extended player mapper owns J/L (seek), the digits, frame steps, speed and V.
+        // A default app binding on one of those chords would fire two actions at once.
+        let defaults = InputMap::legacy_defaults();
+        for action in ALL_ACTIONS {
+            for binding in defaults.bindings(*action) {
+                let BindingSpec::Key(chord) = BindingSpec::parse(binding) else {
+                    continue;
+                };
+                assert_eq!(
+                    crate::player_hotkeys::player_hotkey(&chord),
+                    None,
+                    "{action} default `{binding}` is also a player hotkey"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn l_seeks_forward_and_is_not_a_subtitle_binding() {
+        // J/L are the extended player seek pair. Subtitle cycling moved to the C family,
+        // so the default map has no bare or shifted L binding at all.
+        let defaults = InputMap::legacy_defaults();
+        assert!(actions_for(&defaults, "key:L").is_empty());
+        assert!(actions_for(&defaults, "key:Shift+L").is_empty());
+        assert_eq!(
+            crate::player_hotkeys::player_hotkey(&KeyChord::parse("L").expect("valid chord")),
+            Some(crate::player_hotkeys::PlayerHotkey::SeekSeconds(
+                crate::player_hotkeys::SEEK_STEP_SECONDS
+            ))
+        );
+        assert_eq!(
+            actions_for(&defaults, "key:Shift+C"),
+            vec![Action::CycleSubtitles]
+        );
+        assert_eq!(
+            actions_for(&defaults, "key:Ctrl+Shift+C"),
+            vec![Action::CycleSubtitlesBack]
+        );
+        // Only the defaults moved: a saved user map that bound L still owns it.
+        let (custom, _) = InputMap::reload(
+            &defaults,
+            r#"{"schemaVersion":1,"bindings":{"cycle_subtitles":["key:L"],"back":["key:Esc"]}}"#,
+        );
+        assert_eq!(
+            custom.bindings(Action::CycleSubtitles),
+            &["key:L".to_owned()]
+        );
     }
 
     #[test]

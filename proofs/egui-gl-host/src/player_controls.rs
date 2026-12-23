@@ -346,6 +346,136 @@ pub fn advance_fade(current: f32, target: f32, elapsed: Duration, over: Duration
     }
 }
 
+/// Minimum pointer travel, in logical points, before a hidden control bar wakes. Windows sends
+/// pointer-move events when a window appears under a still cursor; a few pixels of phantom
+/// movement must not count as the viewer moving the mouse.
+pub const POINTER_REVEAL_THRESHOLD: f32 = 4.0;
+
+/// Whether `current` is real travel from the last pointer sample. `None` (the first sample)
+/// only anchors the pointer, so a single phantom event cannot wake the chrome.
+pub fn pointer_travel_exceeds(last: Option<egui::Pos2>, current: egui::Pos2) -> bool {
+    last.is_some_and(|last| last.distance(current) >= POINTER_REVEAL_THRESHOLD)
+}
+
+/// Whether a relative pointer delta (the mouse-moved event some backends send instead of an
+/// absolute position) is real travel.
+pub fn pointer_delta_exceeds(delta: egui::Vec2) -> bool {
+    delta.length() >= POINTER_REVEAL_THRESHOLD
+}
+
+/// Whether a keyboard or wheel action replaces waking hidden chrome with a quiet toast.
+pub fn quiet_feedback_replaces_reveal(chrome_visible: bool, media_key: bool) -> bool {
+    media_key && !chrome_visible
+}
+
+/// How long one keyboard or wheel feedback toast stays on screen.
+pub const OSD_TOAST_DURATION: Duration = Duration::from_millis(1500);
+/// Longest toast text kept, so track titles and errors cannot grow into a banner.
+pub const OSD_TOAST_MAX_CHARS: usize = 40;
+
+// Loading notes end with U+2026. The escape keeps the code point stable if an
+// editor ever re-encodes the file.
+const LOADING_AUDIO_TRACKS: &str = "Loading audio tracks\u{2026}";
+const LOADING_SUBTITLE_TRACKS: &str = "Loading subtitle tracks\u{2026}";
+#[cfg(test)]
+const LOADING_TRACKS: &str = "Loading audio and subtitle tracks\u{2026}";
+
+/// A short, bounded OSD message for an action that does not open the control bar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OsdToast {
+    text: String,
+    shown_at: Duration,
+}
+
+impl OsdToast {
+    /// Start a toast at `now`, truncating the text to [`OSD_TOAST_MAX_CHARS`].
+    pub fn new(text: impl Into<String>, now: Duration) -> Self {
+        Self {
+            text: text.into().chars().take(OSD_TOAST_MAX_CHARS).collect(),
+            shown_at: now,
+        }
+    }
+
+    /// The toast text, or `None` once it has expired.
+    pub fn text_at(&self, now: Duration) -> Option<&str> {
+        (!self.text.is_empty() && now.saturating_sub(self.shown_at) < OSD_TOAST_DURATION)
+            .then_some(self.text.as_str())
+    }
+
+    /// Time left before the toast expires, so the host can schedule one repaint.
+    pub fn remaining(&self, now: Duration) -> Option<Duration> {
+        OSD_TOAST_DURATION
+            .checked_sub(now.saturating_sub(self.shown_at))
+            .filter(|remaining| !remaining.is_zero())
+    }
+}
+
+/// "+10 s" or "-5 s" for a relative seek.
+pub fn seek_toast(seconds: i64) -> String {
+    if seconds > 0 {
+        format!("+{seconds} s")
+    } else {
+        format!("{seconds} s")
+    }
+}
+
+/// "Speed 1.25×" from a multiplier mpv reports.
+pub fn speed_toast(multiplier: f64) -> String {
+    if !multiplier.is_finite() || multiplier <= 0.0 {
+        return "Speed 1\u{00D7}".to_owned();
+    }
+    format!("Speed {}\u{00D7}", (multiplier * 100.0).round() / 100.0)
+}
+
+/// "Volume 40%" from a percentage.
+pub fn volume_toast(percent: f64) -> String {
+    let percent = if percent.is_finite() {
+        percent.round().clamp(0.0, 1000.0)
+    } else {
+        0.0
+    };
+    format!("Volume {percent}%")
+}
+
+/// "Volume up · 40%" menu label. The separator is U+00B7, written as an escape.
+fn volume_step_label(up: bool, percent: f64) -> String {
+    let direction = if up { "up" } else { "down" };
+    format!("Volume {direction} \u{00B7} {percent:.0}%")
+}
+
+/// "Subtitles on" or "Subtitles off".
+pub fn subtitles_toast(enabled: bool) -> &'static str {
+    if enabled {
+        "Subtitles on"
+    } else {
+        "Subtitles off"
+    }
+}
+
+/// The short toast for a control action, when one has a useful form.
+pub fn toast_text(action: &PlayerControlAction) -> Option<String> {
+    match action {
+        PlayerControlAction::SeekRelative(seconds) => Some(seek_toast(*seconds)),
+        PlayerControlAction::SetVolume(percent) => Some(volume_toast(f64::from(*percent))),
+        PlayerControlAction::SetSpeed(speed) => Some(speed_toast(speed.multiplier())),
+        PlayerControlAction::ResetSpeed => Some(speed_toast(1.0)),
+        PlayerControlAction::StepChapter { forward } => Some(
+            if *forward {
+                "Next chapter"
+            } else {
+                "Previous chapter"
+            }
+            .to_owned(),
+        ),
+        PlayerControlAction::CycleAspect => Some("Aspect changed".to_owned()),
+        PlayerControlAction::SelectBurnInSubtitle(None)
+        | PlayerControlAction::SelectSecondarySubtitle(None) => {
+            Some(subtitles_toast(false).to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Keep the chrome visible while the existing OSD timer says so, while a control has keyboard
 /// focus, or while any popup is open. This is a decision on top of `OsdVisibility`, not a second
 /// inactivity timer.
@@ -1805,7 +1935,7 @@ fn audio_popover_contents(
         return restore;
     }
     let Some(tracks) = view.audio_tracks else {
-        settings_disabled_note(ui, "Audio track", "Loading audio tracks…", opacity, opening);
+        settings_disabled_note(ui, "Audio track", LOADING_AUDIO_TRACKS, opacity, opening);
         return None;
     };
     if tracks.is_empty() {
@@ -1883,7 +2013,7 @@ fn subtitles_popover_contents(
         settings_disabled_note(
             ui,
             "Subtitle track",
-            "Loading subtitle tracks…",
+            LOADING_SUBTITLE_TRACKS,
             opacity,
             opening && first_row,
         );
@@ -2098,7 +2228,7 @@ fn settings_playback_rows(
         let bounded = percent.clamp(0.0, max);
         if settings_row(
             ui,
-            &format!("Volume up · {:.0}%", bounded),
+            &volume_step_label(true, bounded),
             false,
             bounded < max,
             opacity,
@@ -2111,7 +2241,7 @@ fn settings_playback_rows(
         *first_row = false;
         if settings_row(
             ui,
-            &format!("Volume down · {:.0}%", bounded),
+            &volume_step_label(false, bounded),
             false,
             bounded > 0.0,
             opacity,
@@ -2409,7 +2539,7 @@ fn track_menu_contents_inner<A: Copy, S: Copy>(
         ui.label(feedback);
     }
     if audio.is_none() && subtitle.is_none() && feedback.is_none() {
-        ui.label("Loading audio and subtitle tracks…");
+        ui.label(LOADING_TRACKS);
     }
     chosen
 }
@@ -2867,9 +2997,9 @@ fn speed_label(speed: Option<f64>) -> String {
         .into_iter()
         .find(|choice| (choice.multiplier() - speed).abs() < 0.001)
     {
-        format!("{}×", choice.multiplier())
+        format!("{}\u{00D7}", choice.multiplier())
     } else {
-        format!("Custom {speed:.2}×")
+        format!("Custom {speed:.2}\u{00D7}")
     }
 }
 
@@ -2878,9 +3008,9 @@ fn speed_button_label(speed: f64) -> String {
         .into_iter()
         .find(|choice| (choice.multiplier() - speed).abs() < 0.001)
     {
-        format!("{}×", choice.multiplier())
+        format!("{}\u{00D7}", choice.multiplier())
     } else {
-        format!("{speed:.2}×")
+        format!("{speed:.2}\u{00D7}")
     }
 }
 
@@ -2889,7 +3019,7 @@ fn compact_label(label: &str, max_chars: usize) -> String {
     let mut chars = label.chars();
     let compact: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        format!("{compact}…")
+        format!("{compact}\u{2026}")
     } else {
         compact
     }
@@ -3567,15 +3697,54 @@ mod tests {
 
     #[test]
     fn labels_match_playback_speed_and_clock_conventions() {
-        assert_eq!(speed_label(Some(0.5)), "0.5×");
-        assert_eq!(speed_label(Some(1.0)), "1×");
-        assert_eq!(speed_label(Some(2.0)), "2×");
+        assert_eq!(speed_label(Some(0.5)), "0.5\u{00D7}");
+        assert_eq!(speed_label(Some(1.0)), "1\u{00D7}");
+        assert_eq!(speed_label(Some(2.0)), "2\u{00D7}");
         assert_eq!(speed_label(None), "Speed unavailable");
-        assert_eq!(super::speed_button_label(1.0), "1×");
-        assert_eq!(super::speed_button_label(1.25), "1.25×");
-        assert_eq!(super::speed_button_label(1.5), "1.5×");
+        assert_eq!(super::speed_button_label(1.0), "1\u{00D7}");
+        assert_eq!(super::speed_button_label(1.25), "1.25\u{00D7}");
+        assert_eq!(super::speed_button_label(1.5), "1.5\u{00D7}");
         assert_eq!(format_time(Duration::from_secs(65)), "1:05");
         assert_eq!(format_time(Duration::from_secs(3661)), "1:01:01");
+    }
+
+    #[test]
+    fn volume_step_labels_use_one_middle_dot_separator() {
+        assert_eq!(
+            super::volume_step_label(true, 40.0),
+            "Volume up \u{00B7} 40%"
+        );
+        assert_eq!(
+            super::volume_step_label(false, 7.4),
+            "Volume down \u{00B7} 7%"
+        );
+        for label in [
+            super::volume_step_label(true, 1.0),
+            super::volume_step_label(false, 1.0),
+        ] {
+            assert_eq!(label.matches('\u{00B7}').count(), 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn loading_notes_end_with_one_ellipsis_code_point() {
+        assert_eq!(super::LOADING_AUDIO_TRACKS, "Loading audio tracks\u{2026}");
+        assert_eq!(
+            super::LOADING_SUBTITLE_TRACKS,
+            "Loading subtitle tracks\u{2026}"
+        );
+        assert_eq!(
+            super::LOADING_TRACKS,
+            "Loading audio and subtitle tracks\u{2026}"
+        );
+        for label in [
+            super::LOADING_AUDIO_TRACKS,
+            super::LOADING_SUBTITLE_TRACKS,
+            super::LOADING_TRACKS,
+        ] {
+            assert!(label.ends_with('\u{2026}'), "{label}");
+            assert_eq!(label.matches('\u{2026}').count(), 1, "{label}");
+        }
     }
 
     #[test]
@@ -3583,8 +3752,11 @@ mod tests {
         let context = accesskit_context();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 420.0));
 
-        for (multiplier, expected_text) in [(None, "1×"), (Some(1.0), "1×"), (Some(1.25), "1.25×")]
-        {
+        for (multiplier, expected_text) in [
+            (None, "1\u{00D7}"),
+            (Some(1.0), "1\u{00D7}"),
+            (Some(1.25), "1.25\u{00D7}"),
+        ] {
             let mut rects = Vec::new();
             let output = run_central_output(&context, screen_input(screen), |ui| {
                 let _ = draw_inner(
@@ -3659,7 +3831,10 @@ mod tests {
     #[test]
     fn compact_track_labels_keep_full_short_names_and_trim_long_names() {
         assert_eq!(compact_label("English", 8), "English");
-        assert_eq!(compact_label("English commentary track", 8), "English …");
+        assert_eq!(
+            compact_label("English commentary track", 8),
+            "English \u{2026}"
+        );
     }
 
     #[test]
@@ -5561,5 +5736,88 @@ mod tests {
                 choice.label
             );
         }
+    }
+
+    #[test]
+    fn pointer_jitter_below_the_threshold_does_not_reveal_the_hud() {
+        let anchor = egui::pos2(100.0, 100.0);
+        assert!(
+            !super::pointer_travel_exceeds(None, anchor),
+            "the first sample only anchors the pointer"
+        );
+        assert!(!super::pointer_travel_exceeds(
+            Some(anchor),
+            anchor + egui::vec2(1.5, -1.5)
+        ));
+        assert!(!super::pointer_travel_exceeds(
+            Some(anchor),
+            anchor + egui::vec2(super::POINTER_REVEAL_THRESHOLD - 0.1, 0.0)
+        ));
+        assert!(!super::pointer_delta_exceeds(egui::vec2(2.0, 2.0)));
+    }
+
+    #[test]
+    fn real_pointer_travel_reveals_the_hud() {
+        let anchor = egui::pos2(100.0, 100.0);
+        assert!(super::pointer_travel_exceeds(
+            Some(anchor),
+            anchor + egui::vec2(super::POINTER_REVEAL_THRESHOLD, 0.0)
+        ));
+        assert!(super::pointer_travel_exceeds(
+            Some(anchor),
+            anchor + egui::vec2(3.0, 3.0)
+        ));
+        assert!(super::pointer_delta_exceeds(egui::vec2(4.0, 0.0)));
+    }
+
+    #[test]
+    fn osd_toast_formats_player_feedback() {
+        assert_eq!(super::seek_toast(10), "+10 s");
+        assert_eq!(super::seek_toast(-5), "-5 s");
+        assert_eq!(super::speed_toast(1.25), "Speed 1.25\u{00D7}");
+        assert_eq!(super::speed_toast(1.0), "Speed 1\u{00D7}");
+        assert_eq!(super::volume_toast(40.0), "Volume 40%");
+        assert_eq!(super::subtitles_toast(false), "Subtitles off");
+        assert_eq!(
+            super::toast_text(&PlayerControlAction::SeekRelative(10)).as_deref(),
+            Some("+10 s")
+        );
+        assert_eq!(
+            super::toast_text(&PlayerControlAction::SetVolume(40)).as_deref(),
+            Some("Volume 40%")
+        );
+        assert_eq!(
+            super::toast_text(&PlayerControlAction::SetSpeed(
+                kattri_client_core::controls::PlaybackSpeed::FiveQuarters
+            ))
+            .as_deref(),
+            Some("Speed 1.25\u{00D7}")
+        );
+    }
+
+    #[test]
+    fn osd_toast_expires_and_stays_bounded() {
+        let toast = super::OsdToast::new("+10 s", Duration::from_secs(2));
+        assert_eq!(toast.text_at(Duration::from_secs(2)), Some("+10 s"));
+        assert!(toast.text_at(Duration::from_millis(3400)).is_some());
+        assert_eq!(toast.text_at(Duration::from_millis(3500)), None);
+        assert_eq!(
+            toast.remaining(Duration::from_millis(2500)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(toast.remaining(Duration::from_millis(3500)), None);
+        let long = super::OsdToast::new("x".repeat(200), Duration::ZERO);
+        assert_eq!(
+            long.text_at(Duration::ZERO).map(str::len),
+            Some(super::OSD_TOAST_MAX_CHARS)
+        );
+        assert_eq!(super::OSD_TOAST_DURATION, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn keyboard_action_keeps_a_hidden_hud_hidden() {
+        assert!(super::quiet_feedback_replaces_reveal(false, true));
+        assert!(!super::quiet_feedback_replaces_reveal(true, true));
+        assert!(!super::quiet_feedback_replaces_reveal(false, false));
     }
 }

@@ -24,6 +24,7 @@ pub mod external_player;
 pub mod external_player_report;
 pub mod focus;
 pub mod hdr_policy;
+pub mod home_rows;
 pub mod language_memory;
 pub mod linked_links;
 pub mod linked_scope;

@@ -67,6 +67,11 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.13" date="2026-12-22">
+      <description>
+        <p>Add Settings Service Connections with destination-bound OS keyring storage, Requests safety and pagination fixes, unit-normalized wheel volume, J/L/0-9 playback shortcuts, exact subtitle visibility feedback, PiP placement persistence, and updated dependencies.</p>
+      </description>
+    </release>
     <release version="1.0.12" date="2026-12-16">
       <description>
         <p>Security and stability hardening across playback, SyncPlay, downloads, profiles, updates, TLS/SSRF handling, Roku source/packaging and release documentation.</p>

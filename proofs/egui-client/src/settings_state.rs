@@ -503,6 +503,13 @@ impl SettingsState {
         self.queue_save()
     }
 
+    /// Always queue the current settings snapshot to disk, even when unchanged
+    /// from the in-memory copy (used to retry a previously failed disconnect).
+    pub(crate) fn force_save(&mut self) -> SaveTicket {
+        self.dirty = true;
+        self.queue_save()
+    }
+
     pub(crate) fn retry_save(&mut self) {
         if !self.dirty {
             return;

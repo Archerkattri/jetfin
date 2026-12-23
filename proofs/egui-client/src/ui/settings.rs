@@ -220,6 +220,8 @@ pub(crate) struct SettingsPageState {
     series_memory: bool,
     /// The Profiles & Servers sub-page under Server (FM-02) is showing.
     profiles_servers: bool,
+    /// The Service Connections sub-page under Server (1.0.13) is showing.
+    service_connections: bool,
 }
 
 /// One Up or Down step over `len` entries. Movement clamps at both ends and does not wrap,
@@ -257,9 +259,29 @@ pub(crate) fn list_action(state: SettingsPageState, action: NavAction) -> Settin
     }
 }
 
+pub(crate) fn request_open_service_connections(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique("settings_open_service_connections"), true);
+    });
+}
+
+fn take_service_connections_request(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::unique("settings_open_service_connections"))
+            .unwrap_or(false)
+    })
+}
+
 /// Back leaves the innermost view first: a sub-page returns to its category, and a category
 /// returns to the list. The same entry stays focused.
 pub(crate) fn page_back(state: SettingsPageState) -> SettingsPageState {
+    if state.service_connections {
+        return SettingsPageState {
+            service_connections: false,
+            reveal_focus: true,
+            ..state
+        };
+    }
     if state.profiles_servers {
         return SettingsPageState {
             profiles_servers: false,
@@ -352,11 +374,19 @@ pub(crate) fn show(
     let ctx = ui.ctx().clone();
     let mut state = load_state(&ctx);
     let was_open = state.open;
+    let was_service_connections = state.service_connections;
     // The top bar asks for the Profiles & Servers sub-page; the request waits in
     // egui memory until Settings is drawn, so one press can navigate and open it.
     if profiles_servers::take_open_request(&ctx) {
         state.open = Some(SettingsSection::Server);
         state.profiles_servers = true;
+        state.service_connections = false;
+        state.reveal_focus = true;
+    }
+    if take_service_connections_request(&ctx) {
+        state.open = Some(SettingsSection::Server);
+        state.profiles_servers = false;
+        state.service_connections = true;
         state.reveal_focus = true;
     }
     let allow_key_repeat = app.settings.settings().input.key_repeat;
@@ -413,6 +443,9 @@ pub(crate) fn show(
             Some(section) => section_page(ui, app, &mut state, colors, section, false),
         }
     }
+    if was_service_connections && !state.service_connections {
+        clear_service_connection_key_drafts(&ctx);
+    }
     save_state(&ctx, state);
 }
 
@@ -448,6 +481,7 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
                         reveal_focus: true,
                         series_memory: false,
                         profiles_servers: false,
+                        service_connections: false,
                     };
                 }
                 if index + 1 < count {
@@ -549,7 +583,9 @@ fn section_page(
     if side_by_side {
         // The category list stays visible beside the page, so a Back button would be redundant;
         // a sub-page still needs its own way back to the category.
-        let sub_page_back = if section == SettingsSection::Server && state.profiles_servers {
+        let sub_page_back = if section == SettingsSection::Server
+            && (state.profiles_servers || state.service_connections)
+        {
             Some("Back to Server settings")
         } else if section == SettingsSection::Playback && state.series_memory {
             Some(ui_text(ids::SETTINGS_BUTTON_BACK_TO_PLAYBACK))
@@ -562,7 +598,10 @@ fn section_page(
                 back.request_focus();
             }
             if back.clicked() {
-                if state.profiles_servers {
+                if state.service_connections {
+                    clear_service_connection_key_drafts(ui.ctx());
+                    state.service_connections = false;
+                } else if state.profiles_servers {
                     state.profiles_servers = false;
                 } else {
                     state.series_memory = false;
@@ -570,7 +609,9 @@ fn section_page(
             }
         }
     } else {
-        let back_label = if section == SettingsSection::Server && state.profiles_servers {
+        let back_label = if section == SettingsSection::Server
+            && (state.profiles_servers || state.service_connections)
+        {
             "Back to Server settings"
         } else if state.series_memory {
             ui_text(ids::SETTINGS_BUTTON_BACK_TO_PLAYBACK)
@@ -585,6 +626,12 @@ fn section_page(
             *state = page_back(*state);
         }
         ui.add_space(14.0);
+    }
+    if section == SettingsSection::Server && state.service_connections {
+        heading(ui, "Service Connections", colors);
+        ui.add_space(8.0);
+        service_connections_page(ui, app, colors);
+        return;
     }
     if section == SettingsSection::Server && state.profiles_servers {
         heading(ui, "Profiles & Servers", colors);
@@ -1511,9 +1558,14 @@ fn diagnostics_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
-        if ui.button("Profiles & Servers").clicked() {
-            profiles_servers::request_open(ui.ctx());
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Profiles & Servers").clicked() {
+                profiles_servers::request_open(ui.ctx());
+            }
+            if ui.button("Service Connections").clicked() {
+                request_open_service_connections(ui.ctx());
+            }
+        });
         ui.add_space(12.0);
         if let Some(server) = &app.server {
             ui.label(RichText::new(&server.name).size(16.0).color(colors.text));
@@ -1613,6 +1665,157 @@ fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 }
 
 /// A single-line path field. An empty value stores `None`, so the default trust store applies.
+fn clear_service_connection_key_drafts(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        for label in ["Seerr", "Radarr", "Sonarr"] {
+            data.remove::<zeroize::Zeroizing<String>>(egui::Id::unique(("svc_conn_key", label)));
+        }
+    });
+}
+
+fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
+    use super::media_requests::Service;
+
+    // Clear unsaved API key drafts whenever the session/config generation changes.
+    let gen_id = egui::Id::unique("svc_conn_session_gen");
+    let current_gen = app.requests_config_generation;
+    let last_gen = ui.data(|data| data.get_temp::<u64>(gen_id));
+    if last_gen != Some(current_gen) {
+        clear_service_connection_key_drafts(ui.ctx());
+        ui.data_mut(|data| data.insert_temp(gen_id, current_gen));
+    }
+
+    settings_card(ui, |ui| {
+        muted(
+            ui,
+            colors,
+            "Base URLs are stored in settings.toml. API keys are stored exclusively in the \
+             operating system credential store and are never written to settings or logs.",
+            12.5,
+        );
+        ui.add_space(10.0);
+        if let Some(notice) = app.requests_notice.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(notice).color(colors.muted).size(12.5));
+                if ui.button("Dismiss").clicked() {
+                    app.requests_notice = None;
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        let services = [
+            (Service::Seerr, "Seerr", "http://127.0.0.1:5055"),
+            (Service::Radarr, "Radarr", "http://127.0.0.1:7878"),
+            (Service::Sonarr, "Sonarr", "http://127.0.0.1:8989"),
+        ];
+        for (service, label, hint) in services {
+            ui.separator();
+            ui.add_space(6.0);
+            let configured = app.requests.services().configured(service);
+            let busy = app.service_connection_busy(service);
+            let status_text = app.service_connection_status(service);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).strong().color(colors.text).size(15.0));
+                ui.label(
+                    RichText::new(status_text)
+                        .color(if configured && !busy {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        })
+                        .size(12.0),
+                );
+            });
+
+            let url_id = egui::Id::unique(("svc_conn_url", label));
+            let key_id = egui::Id::unique(("svc_conn_key", label));
+            let err_id = egui::Id::unique(("svc_conn_err", label));
+            let mut url = ui
+                .data(|data| data.get_temp::<String>(url_id))
+                .unwrap_or_else(|| app.service_connection_url(service).to_owned());
+            let mut api_key = ui
+                .data(|data| data.get_temp::<zeroize::Zeroizing<String>>(key_id))
+                .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()));
+
+            ui.horizontal(|ui| {
+                ui.label("Base URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut url)
+                        .hint_text(hint)
+                        .desired_width(300.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("API key ");
+                ui.add(
+                    egui::TextEdit::singleline(&mut *api_key)
+                        .password(true)
+                        .hint_text("Stored in OS keyring")
+                        .desired_width(300.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Save & Connect"))
+                    .clicked()
+                {
+                    let secret = std::mem::take(&mut api_key);
+                    match app.save_service_connection(service, &url, secret) {
+                        Ok(()) => {
+                            ui.data_mut(|data| {
+                                data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                data.remove::<String>(err_id);
+                            });
+                        }
+                        Err(message) => {
+                            ui.data_mut(|data| {
+                                data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                data.insert_temp(err_id, message);
+                            });
+                        }
+                    }
+                }
+                if ui.button("Disconnect").clicked() {
+                    api_key.clear();
+                    match app.disconnect_service_connection(service) {
+                        Ok(()) => {
+                            url.clear();
+                            ui.data_mut(|data| {
+                                data.remove::<String>(url_id);
+                                data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                data.remove::<String>(err_id);
+                            });
+                        }
+                        Err(message) => {
+                            ui.data_mut(|data| {
+                                data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                data.insert_temp(err_id, message);
+                            });
+                        }
+                    }
+                }
+            });
+            let error = app
+                .service_connection_error(service)
+                .map(str::to_owned)
+                .or_else(|| ui.data(|data| data.get_temp::<String>(err_id)));
+            if let Some(error) = error {
+                ui.label(RichText::new(error).color(colors.danger).size(12.0));
+            }
+            ui.data_mut(|data| {
+                data.insert_temp(url_id, url);
+                if api_key.is_empty() {
+                    data.remove::<zeroize::Zeroizing<String>>(key_id);
+                } else {
+                    data.insert_temp(key_id, api_key);
+                }
+            });
+            ui.add_space(6.0);
+        }
+    });
+}
+
 fn path_field(ui: &mut Ui, label: &str, value: &mut Option<PathBuf>) {
     let mut text = value
         .as_ref()
@@ -2175,6 +2378,7 @@ mod tests {
             reveal_focus: false,
             series_memory: true,
             profiles_servers: false,
+            service_connections: false,
         };
         let back = page_back(sub_page);
         assert_eq!(back.open, Some(SettingsSection::Playback));
@@ -2190,10 +2394,27 @@ mod tests {
             reveal_focus: false,
             series_memory: false,
             profiles_servers: true,
+            service_connections: false,
         };
         let back = page_back(sub_page);
         assert_eq!(back.open, Some(SettingsSection::Server));
         assert!(!back.profiles_servers);
+        assert_eq!(page_back(back).open, None);
+    }
+
+    #[test]
+    fn back_on_the_service_connections_sub_page_returns_to_server_before_the_list() {
+        let sub_page = SettingsPageState {
+            open: Some(SettingsSection::Server),
+            focus: 1,
+            reveal_focus: false,
+            series_memory: false,
+            profiles_servers: false,
+            service_connections: true,
+        };
+        let back = page_back(sub_page);
+        assert_eq!(back.open, Some(SettingsSection::Server));
+        assert!(!back.service_connections);
         assert_eq!(page_back(back).open, None);
     }
 

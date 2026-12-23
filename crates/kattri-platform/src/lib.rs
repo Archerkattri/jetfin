@@ -4,8 +4,9 @@
 //! Status: the traits, the value types and the in-memory test doubles in [`memory`] are
 //! implemented and tested. [`OsCredentialStore`] uses Windows Credential Manager, macOS
 //! Keychain and Linux Secret Service. Sleep inhibition has Windows, macOS and Linux backends
-//! (macOS/Linux runtime unvalidated); window control, media keys and notifications do not yet
-//! have OS backends.
+//! (macOS/Linux runtime unvalidated); [`media_controls`] binds Windows SMTC to the host window
+//! (macOS/Linux backends pending); window control, hardware media keys and notifications do
+//! not yet have OS backends.
 //!
 //! Layering rules:
 //! - UI and app crates depend on these traits only, never on a concrete OS backend.
@@ -16,6 +17,7 @@
 
 pub mod app_dirs;
 pub mod appearance;
+pub mod media_controls;
 pub mod memory;
 mod os_credentials;
 mod power;

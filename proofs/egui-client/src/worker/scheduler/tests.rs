@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::media_requests::SeerrSearchRequest;
+use crate::worker::media_requests::{MediaRequestsCommand, MediaRequestsConfig};
 use crate::worker::{HomeRowKind, WorkerCommand, WorkerEvent, WorkerSink};
 use jellyfin_api::{ItemQuery, PlaybackProgressInfo};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1208,6 +1210,18 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
                 query: Box::new(ItemQuery::default()),
             },
         ),
+        (
+            MEDIA_REQUESTS_READ_KEY,
+            WorkerCommand::MediaRequests {
+                command: MediaRequestsCommand::LoadDiscover {
+                    request_id: 41,
+                    search: SeerrSearchRequest {
+                        query: "dune".to_owned(),
+                        page: 1,
+                    },
+                },
+            },
+        ),
     ];
     for row in HomeRowKind::ALL {
         cases.push((
@@ -1246,6 +1260,53 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
         READ_KEYS,
         "every READ_KEYS slot should map to at least one classified read command"
     );
+}
+
+#[test]
+fn configuring_services_invalidates_media_request_reads() {
+    let queue = CommandQueue::default();
+    let load = |request_id: u64| WorkerCommand::MediaRequests {
+        command: MediaRequestsCommand::LoadDiscover {
+            request_id,
+            search: SeerrSearchRequest {
+                query: "old".to_owned(),
+                page: 1,
+            },
+        },
+    };
+
+    queue.send(load(1)).expect("queue a media read");
+    let first = queue
+        .state
+        .lock()
+        .expect("queue lock")
+        .reads
+        .front()
+        .expect("read ticket")
+        .ticket;
+
+    // A newer media read supersedes the older queued one through the shared key.
+    queue.send(load(2)).expect("queue the newer media read");
+    assert!(!queue.current(first));
+    let second = {
+        let state = queue.state.lock().expect("queue lock");
+        assert_eq!(state.reads.len(), 1);
+        assert_eq!(
+            state.reads.front().map(|entry| entry.ticket.key),
+            Some(Some(MEDIA_REQUESTS_READ_KEY))
+        );
+        state.reads.front().expect("newer ticket").ticket
+    };
+
+    // Replacing the clients makes the newer read obsolete too.
+    queue
+        .send(WorkerCommand::ConfigureMediaRequests {
+            request_id: 3,
+            config: MediaRequestsConfig::default(),
+        })
+        .expect("queue configuration");
+    assert!(!queue.current(second));
+    assert!(queue.state.lock().expect("queue lock").reads.is_empty());
 }
 
 fn command_name(command: &WorkerCommand) -> &'static str {
@@ -1288,6 +1349,7 @@ fn command_name(command: &WorkerCommand) -> &'static str {
         WorkerCommand::LoadDashboard { .. } => "LoadDashboard",
         WorkerCommand::LoadAdminUsers { .. } => "LoadAdminUsers",
         WorkerCommand::LoadMetadataManager { .. } => "LoadMetadataManager",
+        WorkerCommand::MediaRequests { .. } => "MediaRequests",
         _ => "unclassified read-key command",
     }
 }

@@ -38,7 +38,9 @@ pub mod input_store;
 mod json_keys;
 pub mod keymap;
 pub mod navigation;
+pub mod player_hotkeys;
 pub mod rebind;
+pub mod shortcuts;
 
 pub use action::{ALL_ACTIONS, Action, ActionParseError, HostAction};
 pub use focus::{Direction, FocusItem, Rect, move_focus};
@@ -56,6 +58,10 @@ pub use keymap::{
 pub use navigation::{
     DirectionRepeat, NavigationCommand, apply_navigation, command_for_button, navigation_command,
     repeat_steps_due,
+};
+pub use player_hotkeys::{PlayerHotkey, SEEK_COARSE_SECONDS, SEEK_STEP_SECONDS, player_hotkey};
+pub use shortcuts::{
+    MacShortcutAction, ShortcutPlatform, mac_shortcut_action, primary_shortcut_label,
 };
 
 #[cfg(test)]

@@ -2,6 +2,7 @@ mod fm19_handoff;
 
 use self::fm19_handoff::{EndOutcome, Handoff, HandoffNotice, LiveIdentity};
 use crate::catalog::MediaItem;
+use crate::linked_handoff::{HandoffKind, HandoffOutcome, LinkedHandoffSlot};
 use crate::linked_store::LinkedStore;
 use crate::saved_profiles::{SavedProfiles, default_profiles_path as default_user_profiles_path};
 use crate::saved_servers::{SavedServers, default_servers_path};
@@ -12,6 +13,7 @@ use crate::ui::avatars::AvatarTextureCache;
 use crate::ui::detail::WatchedToggle;
 use crate::ui::downloads::{DownloadAction, DownloadIntent};
 use crate::ui::home::{HomeAction, HomeState, HomeViewTarget};
+use crate::ui::media_requests::{MediaRequestsAction, MediaRequestsState, RequestsTab, Service};
 use crate::ui::music::MusicAction;
 use crate::ui::playlists::{MoveDirection, PlaylistIntent, PlaylistUiState};
 use crate::ui::skip_overrides::{self, SeriesSkipRules, SkipChoice};
@@ -22,8 +24,11 @@ use crate::worker::downloads_batch::{
     plan_batch, plan_entries,
 };
 use crate::worker::linked::{
-    LinkedApp, LinkedError, LinkedItem, LinkedReadKind, LinkedSearchError, LinkedServerAddress,
+    LinkedApp, LinkedError, LinkedItem, LinkedPlayRequest, LinkedReadKind, LinkedSearchError,
+    LinkedServerAddress, LinkedSyncRecord, LinkedSyncWriteDispatch,
 };
+use crate::worker::linked_sync_executor::SyncTargetResult;
+use crate::worker::media_requests::ConfiguredServices;
 use crate::worker::update::{ApplyRequest, UpdateState, UpdateStatus, prepare};
 use crate::worker::{
     AdminUserOperation, ApiWorker, BurnInSubtitleReplacement, ClientTlsFiles, HomeCatalogData,
@@ -56,7 +61,9 @@ use kattri_client_core::focus::FocusGraph;
 use kattri_client_core::language_memory::{
     RecordOutcome, SeriesLanguageMemory, SubtitleChoice, TrackLanguage,
 };
-use kattri_client_core::linked_scope::{ProfileKey, ScopeTag, ServerConnection, ServerKey};
+use kattri_client_core::linked_scope::{
+    ProfileKey, ScopeTag, ScopedItemId, ServerConnection, ServerKey, UserDataKind,
+};
 use kattri_client_core::music_queue_persistence::MusicQueuePersistence;
 use kattri_client_core::music_queue_restore::MusicQueueRestoreMachine;
 use kattri_client_core::music_queue_resume::ResumePosition;
@@ -98,6 +105,7 @@ const MAX_PENDING_ARTWORK_REQUESTS: usize = 6;
 const MAX_PENDING_EPISODE_THUMBNAILS: usize = 4;
 const MAX_CACHED_ARTWORK_TEXTURES: usize = 36;
 const MAX_MISSING_ARTWORK_KEYS: usize = 256;
+const MAX_ARTWORK_RETRY_ATTEMPTS: u8 = 3;
 const MAX_BURN_IN_SUBTITLE_CHOICES: usize = 128;
 const MAX_LIVE_TV_LOGO_TEXTURES: usize = 128;
 /// Cast portraits are small, but a long session across many titles would keep every one.
@@ -752,6 +760,8 @@ pub enum Page {
     SyncPlay,
     /// Other Jellyfin sessions this user may control ("Play On", FM-13).
     Devices,
+    /// Seerr requests, Radarr movies, Sonarr series, and the combined queue.
+    Requests,
     Settings,
 }
 
@@ -814,7 +824,10 @@ mod worker_admission_tests {
 
 #[cfg(test)]
 mod launch_intent_tests {
-    use super::{ApiWorker, ConnectionStatus, KattriApp, ServerIdentity, WorkerEvent};
+    use super::{
+        ApiWorker, ConnectionStatus, HandoffKind, KattriApp, PendingLaunchIntent, ServerIdentity,
+        WorkerEvent,
+    };
     use jellyfin_api::{ItemsResponse, UserDto};
     use std::time::Duration;
     use zeroize::Zeroizing;
@@ -918,6 +931,107 @@ mod launch_intent_tests {
         );
         assert_eq!(app.browse.details.details_request_id, details_request_id);
         assert!(!app.auto_play.is_pending());
+    }
+
+    fn linked_pending(app: &mut KattriApp, generation: u64, user: &str) {
+        app.server_url = SERVER_URL.into();
+        app.connection_request_id = generation;
+        app.user_name = Some(user.into());
+        app.pending_launch_intent = Some(PendingLaunchIntent {
+            server_url: SERVER_URL.into(),
+            item_id: ITEM_ID.into(),
+            connection_generation: Some(generation),
+            handoff: HandoffKind::LinkedPlay,
+            expected_server_id: None,
+        });
+        app.linked_handoff.set(
+            HandoffKind::LinkedPlay,
+            SERVER_URL.into(),
+            user.into(),
+            ITEM_ID.into(),
+            generation,
+        );
+    }
+
+    #[test]
+    fn saved_handoff_user_is_scoped_to_the_server_and_needs_a_worker() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.saved_profiles.remember(SERVER_URL, "alice");
+
+        assert_eq!(app.saved_handoff_user(SERVER_URL).as_deref(), Some("alice"));
+        assert!(app.saved_handoff_user("https://other.example").is_none());
+
+        app.saved_sign_in_available = Some(false);
+        assert!(app.saved_handoff_user(SERVER_URL).is_none());
+    }
+
+    #[test]
+    fn linked_handoff_autoplays_once_for_the_matching_saved_user() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        linked_pending(&mut app, 41, "alice");
+
+        app.resolve_launch_item_after_sign_in();
+
+        assert!(app.auto_play.is_pending_for(ITEM_ID));
+        assert!(app.pending_launch_intent.is_none());
+        assert!(app.linked_handoff.is_empty());
+
+        // The same result delivered again cannot replay the handoff.
+        app.auto_play.cancel();
+        app.resolve_launch_item_after_sign_in();
+        assert!(!app.auto_play.is_pending());
+    }
+
+    #[test]
+    fn linked_handoff_does_not_autoplay_for_a_different_signed_in_user() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        linked_pending(&mut app, 41, "alice");
+        app.user_name = Some("bob".into());
+
+        app.resolve_launch_item_after_sign_in();
+
+        assert!(!app.auto_play.is_pending());
+        assert!(app.pending_launch_intent.is_none());
+        assert!(app.linked_handoff.is_empty());
+    }
+
+    #[test]
+    fn a_manual_sign_in_retires_the_automatic_linked_play() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        linked_pending(&mut app, 41, "alice");
+
+        app.cancel_linked_handoff();
+
+        assert!(app.linked_handoff.is_empty());
+        assert_eq!(
+            app.pending_launch_intent
+                .as_ref()
+                .map(|intent| intent.handoff),
+            Some(HandoffKind::OpenDetails)
+        );
+    }
+
+    #[test]
+    fn unavailable_saved_sign_in_keeps_the_linked_item_for_details_only() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let (worker, events) = ApiWorker::with_event_sender_for_test();
+        app.worker = Some(worker);
+        linked_pending(&mut app, 41, "alice");
+
+        events
+            .try_send(WorkerEvent::ResumeUnavailable {
+                request_id: 41,
+                expired: false,
+            })
+            .expect("resume result queued");
+        app.receive_worker_events(&ctx);
+
+        assert!(!app.auto_play.is_pending());
+        assert!(app.linked_handoff.is_empty());
+        assert!(app.pending_launch_intent.as_ref().is_some_and(|intent| {
+            intent.handoff == HandoffKind::OpenDetails && intent.connection_generation.is_none()
+        }));
     }
 
     #[test]
@@ -2348,7 +2462,7 @@ impl PlaybackReportKind {
 }
 
 impl Page {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Home,
         Self::Movies,
         Self::Series,
@@ -2364,6 +2478,7 @@ impl Page {
         Self::Dashboard,
         Self::SyncPlay,
         Self::Devices,
+        Self::Requests,
         Self::Settings,
     ];
 
@@ -2383,8 +2498,9 @@ impl Page {
             Self::HomeVideos => ui_text(ids::SHELL_NAV_HOME_VIDEOS),
             Self::Books => ui_text(ids::SHELL_NAV_BOOKS),
             Self::SyncPlay => ui_text(ids::SHELL_NAV_WATCH_TOGETHER),
-            // No i18n id exists yet for this page; the UI modules use English literals too.
+            // No i18n id exists yet for these pages; the UI modules use English literals too.
             Self::Devices => "Devices",
+            Self::Requests => "Requests",
             Self::Settings => ui_text(ids::SHELL_NAV_SETTINGS),
         }
     }
@@ -2406,6 +2522,7 @@ impl Page {
             Self::Books => ui_text(ids::SHELL_RAIL_BOOKS),
             Self::SyncPlay => ui_text(ids::SHELL_RAIL_WATCH_TOGETHER),
             Self::Devices => "Devices",
+            Self::Requests => "Requests",
             Self::Settings => ui_text(ids::SHELL_RAIL_SETTINGS),
         }
     }
@@ -2432,6 +2549,7 @@ impl Page {
             | Self::Dashboard
             | Self::SyncPlay
             | Self::Devices
+            | Self::Requests
             | Self::Settings => None,
         }
     }
@@ -3006,10 +3124,17 @@ fn effective_subtitle_settings(
     effective
 }
 
+#[derive(Clone)]
 struct PendingLaunchIntent {
     server_url: String,
     item_id: String,
     connection_generation: Option<u64>,
+    /// Ordinary links open details; a linked Play may autoplay once its saved
+    /// sign-in is verified by the linked handoff slot.
+    handoff: HandoffKind,
+    /// Server GUID captured from the linked entry so a DNS/proxy swap behind
+    /// the same URL cannot satisfy an automatic linked Play.
+    expected_server_id: Option<String>,
 }
 
 /// A server-version warning shown after a connection reported its real
@@ -3350,6 +3475,9 @@ pub struct KattriApp {
     // This is only the volatile input buffer; it is moved to the worker and zeroized on drop.
     pub(crate) password_input: Zeroizing<String>,
     pending_launch_intent: Option<PendingLaunchIntent>,
+    /// FM-01 one-shot verification for an automatic linked playback handoff.
+    /// Holds a target only while the saved sign-in started for it is in flight.
+    linked_handoff: LinkedHandoffSlot,
     /// Version warning for the connection that just reported its identity.
     pub(crate) compat_advisory: Option<ServerCompatAdvisory>,
     /// Address whose acknowledgment already triggered a fresh version check,
@@ -3717,6 +3845,40 @@ pub struct KattriApp {
     pub(crate) sync_play_ui: crate::ui::syncplay::SyncPlayScreenState,
     /// Devices / Play On state: the controllable sessions and their in-flight commands (FM-13).
     pub(crate) devices: crate::ui::devices::DevicesScreenState,
+    /// Requests & Manage: Seerr/Radarr/Sonarr rows, tab, and redacted indicators.
+    pub(crate) requests: MediaRequestsState,
+    /// The last already-safe notice from a Requests action.
+    pub(crate) requests_notice: Option<String>,
+    /// The tab/search whose load was already submitted, so a frame does not repeat it.
+    requests_last_load: Option<RequestsLoadKey>,
+    /// Bumped whenever the Seerr/Radarr/Sonarr clients are replaced. A reply
+    /// from an older configuration must not replace the current rows.
+    pub(crate) requests_config_generation: u64,
+    /// The newest configuration request id; older or post-disconnect replies are dropped.
+    requests_config_request_id: Option<u64>,
+    /// Whether saved service connections were restored for the current profile/session.
+    requests_services_restored: bool,
+    /// Generation isolating credential-worker completions across sessions/profiles.
+    requests_credential_generation: u64,
+    /// Bounded background worker for OS credential-store operations (spawned lazily).
+    requests_credential_worker: Option<crate::service_credentials::ServiceCredentialWorker>,
+    /// Active non-blocking save/disconnect operations, bounded to one slot per service.
+    requests_pending_service_ops: HashMap<Service, PendingServiceOp>,
+    /// In-flight non-blocking restore reading saved service API keys from the worker.
+    requests_pending_restore: Option<PendingServiceRestore>,
+    /// Last redacted per-service credential lifecycle error shown in Settings.
+    requests_service_errors: HashMap<Service, String>,
+    /// Destinations whose OS keyring deletion failed on Disconnect, kept in memory so
+    /// clicking Disconnect again retries deleting the exact bound key.
+    requests_pending_key_deletes: HashMap<Service, String>,
+    /// Services whose cleared URL failed to reach `settings.toml` on Disconnect, so
+    /// clicking Disconnect again forces a settings write instead of returning `Unchanged`.
+    requests_pending_disconnect_saves: HashSet<Service>,
+    /// The newest list read per tab. An older reply for the same tab is stale.
+    requests_pending: HashMap<RequestsTab, u64>,
+    /// Mutations waiting for a reply, mapping request id to its action dedupe key
+    /// so double-clicks cannot queue duplicate writes while one is in flight.
+    requests_mutations: HashMap<u64, String>,
     /// The last item opened in details, kept as (id, title) so Devices can offer to play it.
     remote_play_item: Option<(String, String)>,
     /// Join request awaiting the worker's answer: (request id, group id).
@@ -3749,6 +3911,8 @@ pub struct KattriApp {
     menu_watched_pending: HashMap<u64, (String, bool)>,
     /// Card-menu favorite toggles in flight, same shape.
     menu_favorite_pending: HashMap<u64, (String, bool)>,
+    /// Cross-server watched/favorite write batches, keyed by worker request id.
+    linked_sync: BTreeMap<u64, LinkedSyncUiState>,
     playback_request_id: u64,
     playback_start_request_id: u64,
     pending_playback_report_requests: HashMap<u64, PendingPlaybackReport>,
@@ -3761,6 +3925,7 @@ pub struct KattriApp {
     pending_artwork_requests: HashMap<u64, (String, String)>,
     attempted_artwork: HashSet<(String, String)>,
     missing_artwork: HashSet<(String, String)>,
+    artwork_failures: HashMap<(String, String), u8>,
     artwork_access_ticks: HashMap<(String, String), u64>,
     next_artwork_access_tick: u64,
     /// First access tick of the latest visible-artwork pass. Textures touched at or after it
@@ -4510,6 +4675,146 @@ mod disposable_test_root_tests {
     }
 }
 
+/// Identity of one Requests list read.
+///
+/// Discover is searched and paged on Seerr, so its trimmed query and page are
+/// part of the key. Movies, Series, Requests and Queue are loaded whole and
+/// filtered locally: changing their filter text must not trigger a read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestsLoadKey {
+    profile: String,
+    config_generation: u64,
+    tab: RequestsTab,
+    query: String,
+    page: u32,
+}
+
+impl RequestsLoadKey {
+    fn for_app(app: &KattriApp) -> Self {
+        let tab = app.requests.tab();
+        let (query, page) = if tab == RequestsTab::Discover {
+            (app.requests.query().trim().to_owned(), app.requests.page())
+        } else {
+            (String::new(), 0)
+        };
+        Self {
+            profile: app.settings.running_name().unwrap_or("default").to_owned(),
+            config_generation: app.requests_config_generation,
+            tab,
+            query,
+            page,
+        }
+    }
+}
+
+/// The tabs a finished mutation can have changed.
+/// Stable key for deduplicating in-flight Requests mutations across double-clicks.
+fn requests_action_dedupe_key(action: &MediaRequestsAction) -> String {
+    match action {
+        MediaRequestsAction::RequestMovie { media_id } => format!("seerr:movie:{media_id}"),
+        MediaRequestsAction::RequestSeries { media_id, .. } => format!("seerr:series:{media_id}"),
+        MediaRequestsAction::ToggleMovieMonitored { movie_id, .. } => {
+            format!("radarr:monitor:{movie_id}")
+        }
+        MediaRequestsAction::SearchMovie { movie_id } => format!("radarr:search:{movie_id}"),
+        MediaRequestsAction::ToggleSeriesMonitored { series_id, .. } => {
+            format!("sonarr:series_monitor:{series_id}")
+        }
+        MediaRequestsAction::ToggleSeasonMonitored {
+            series_id,
+            season_number,
+            ..
+        } => format!("sonarr:season_monitor:{series_id}:{season_number}"),
+        MediaRequestsAction::SearchSeason {
+            series_id,
+            season_number,
+        } => format!("sonarr:season_search:{series_id}:{season_number}"),
+        MediaRequestsAction::RefreshQueue => "queue:refresh".to_owned(),
+    }
+}
+
+/// Canonical scheme, lowercase host, explicit port, and trimmed base path
+/// used to bind each stored API key to its authorized destination.
+fn canonical_service_destination(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    let path = url.path().trim_end_matches('/');
+    Some(format!("{scheme}://{host}:{port}{path}"))
+}
+
+fn set_service_url_slot(
+    urls: &mut kattri_settings::schema::ServiceUrlSettings,
+    service: Service,
+    value: Option<String>,
+) {
+    match service {
+        Service::Seerr => urls.seerr_url = value,
+        Service::Radarr => urls.radarr_url = value,
+        Service::Sonarr => urls.sonarr_url = value,
+    }
+}
+
+/// Non-blocking save/disconnect state machine for one external service.
+enum PendingServiceOp {
+    Save {
+        service: Service,
+        request_id: u64,
+        generation: u64,
+        key: kattri_platform::CredentialKey,
+        ticket: crate::settings_state::SaveTicket,
+        /// Held only while waiting for the settings writer to confirm disk
+        /// persistence; zeroized on drop or when handed to the worker.
+        api_key: Option<zeroize::Zeroizing<String>>,
+        previous_url: Option<String>,
+        waiting_keyring: bool,
+    },
+    Disconnect {
+        service: Service,
+        request_id: u64,
+        generation: u64,
+        target_url: Option<String>,
+        key: Option<kattri_platform::CredentialKey>,
+        ticket: crate::settings_state::SaveTicket,
+        settings_done: Option<bool>,
+        key_delete_done: Option<Result<bool, &'static str>>,
+    },
+}
+
+/// Bounded in-flight restore batch reading saved service API keys from the worker.
+struct PendingServiceRestore {
+    generation: u64,
+    /// `request_id -> (service, base_url, expected_account)`.
+    pending: HashMap<u64, (Service, String, String)>,
+    results: crate::worker::media_requests::MediaRequestsConfig,
+    had_backend_error: bool,
+}
+
+fn requests_tabs_for_action(action: &MediaRequestsAction) -> &'static [RequestsTab] {
+    match action {
+        MediaRequestsAction::RequestMovie { .. } | MediaRequestsAction::RequestSeries { .. } => {
+            &[RequestsTab::Discover, RequestsTab::Requests]
+        }
+        MediaRequestsAction::ToggleMovieMonitored { .. }
+        | MediaRequestsAction::SearchMovie { .. } => &[RequestsTab::Movies],
+        MediaRequestsAction::ToggleSeriesMonitored { .. }
+        | MediaRequestsAction::ToggleSeasonMonitored { .. }
+        | MediaRequestsAction::SearchSeason { .. } => &[RequestsTab::Series],
+        MediaRequestsAction::RefreshQueue => &[RequestsTab::Queue],
+    }
+}
+
 impl KattriApp {
     /// The phase the playback surface is in, derived from the fields that encode it.
     ///
@@ -5039,6 +5344,7 @@ impl KattriApp {
             forgot_password_request_id: 0,
             password_input: Zeroizing::new(String::new()),
             pending_launch_intent: None,
+            linked_handoff: LinkedHandoffSlot::default(),
             compat_advisory: None,
             ack_recheck_for: None,
             allow_insecure_remote_http: false,
@@ -5296,6 +5602,21 @@ impl KattriApp {
             sync_play_state: SyncPlayState::NotJoined,
             sync_play_ui: crate::ui::syncplay::SyncPlayScreenState::default(),
             devices: crate::ui::devices::DevicesScreenState::default(),
+            requests: MediaRequestsState::default(),
+            requests_notice: None,
+            requests_last_load: None,
+            requests_config_generation: 0,
+            requests_config_request_id: None,
+            requests_services_restored: false,
+            requests_credential_generation: 0,
+            requests_credential_worker: None,
+            requests_pending_service_ops: HashMap::new(),
+            requests_pending_restore: None,
+            requests_service_errors: HashMap::new(),
+            requests_pending_key_deletes: HashMap::new(),
+            requests_pending_disconnect_saves: HashSet::new(),
+            requests_pending: HashMap::new(),
+            requests_mutations: HashMap::new(),
             remote_play_item: None,
             sync_play_membership: SyncPlayMembershipMachine::new(),
             sync_play_latest_action_request_id: None,
@@ -5315,6 +5636,7 @@ impl KattriApp {
             pending_playback_report_requests: HashMap::new(),
             menu_watched_pending: HashMap::new(),
             menu_favorite_pending: HashMap::new(),
+            linked_sync: BTreeMap::new(),
             playback_report_session_generation: 0,
             consecutive_progress_report_failures: 0,
             screensaver: crate::ui::screensaver::Screensaver::default(),
@@ -5322,6 +5644,7 @@ impl KattriApp {
             pending_artwork_requests: HashMap::new(),
             attempted_artwork: HashSet::new(),
             missing_artwork: HashSet::new(),
+            artwork_failures: HashMap::new(),
             artwork_access_ticks: HashMap::new(),
             next_artwork_access_tick: 0,
             visible_artwork_from_tick: 0,
@@ -6536,6 +6859,16 @@ impl KattriApp {
             height: saved.height,
             monitor: (!saved.monitor_name.is_empty()).then(|| saved.monitor_name.clone()),
         });
+        self.settings.save_if_changed(&before);
+    }
+
+    /// Remember the PiP geometry and pin (M2-12) and queue a settings save. Width and height
+    /// go through the same range clamp the loader uses, so only supported values are stored.
+    pub fn set_pip_placement(&mut self, placement: Option<kattri_settings::PipPlacementSetting>) {
+        let before = self.settings.settings().clone();
+        let window = &mut self.settings.settings_mut().window;
+        window.pip_placement = placement;
+        window.clamp_ranges();
         self.settings.save_if_changed(&before);
     }
 
@@ -8019,6 +8352,19 @@ impl KattriApp {
     }
 
     pub(crate) fn sign_in_with_saved_profile(&mut self, username: &str) {
+        // Picking a profile by hand is a manual sign-in: a linked Play that
+        // was waiting may open details but must never autoplay.
+        self.cancel_linked_handoff();
+        self.begin_saved_profile_sign_in(username, false);
+    }
+
+    /// Continue an automatic linked Play through the saved sign-in for
+    /// `username`. Only this path fills the one-shot handoff slot.
+    fn resume_linked_handoff_sign_in(&mut self, username: &str) {
+        self.begin_saved_profile_sign_in(username, true);
+    }
+
+    fn begin_saved_profile_sign_in(&mut self, username: &str, linked_play: bool) {
         let server_url = self.server_url.trim().to_owned();
         if server_url.is_empty() {
             return;
@@ -8027,6 +8373,28 @@ impl KattriApp {
         self.remember_sign_in = true;
         let saved = self.saved_sign_in_request_for_user(username, true);
         let request_id = self.begin_connection(ui_text(ids::CONNECT_CHECKING_SERVER));
+        let handoff_item = self
+            .pending_launch_intent
+            .as_ref()
+            .filter(|intent| intent.server_url == server_url)
+            .map(|intent| intent.item_id.clone());
+        if let Some(intent) = self.pending_launch_intent.as_mut()
+            && intent.server_url == server_url
+        {
+            intent.connection_generation = Some(request_id);
+            if linked_play {
+                intent.handoff = HandoffKind::LinkedPlay;
+            }
+        }
+        if linked_play && let Some(item_id) = handoff_item {
+            self.linked_handoff.set(
+                HandoffKind::LinkedPlay,
+                server_url.clone(),
+                username.trim().to_owned(),
+                item_id,
+                request_id,
+            );
+        }
         self.apply_connection_status(ConnectionStatus::Connecting {
             message: ui_text(ids::CONNECT_CHECKING_SERVER).into(),
         });
@@ -8042,6 +8410,7 @@ impl KattriApp {
                 )
             });
         if submitted.is_err() {
+            self.linked_handoff.cancel();
             self.browse.catalog_loading = false;
             self.sign_in_show_form = true;
             self.apply_connection_status(ConnectionStatus::Disconnected { error: None });
@@ -8110,6 +8479,9 @@ impl KattriApp {
 
     pub(crate) fn start_connection(&mut self) {
         self.cancel_mismatched_launch_intent();
+        // A manual sign-in supersedes an automatic handoff: the item may
+        // still open as details, but this sign-in can never autoplay it.
+        self.cancel_linked_handoff();
         if self.quick_connect.is_some() {
             self.cancel_quick_connect();
         }
@@ -8222,10 +8594,13 @@ impl KattriApp {
         self.quick_connect_enabled_for = None;
         self.auto_play.cancel();
         self.pending_playback = None;
+        self.linked_handoff.cancel();
         self.pending_launch_intent = Some(PendingLaunchIntent {
             server_url,
             item_id: intent.item_id().to_owned(),
             connection_generation: None,
+            handoff: HandoffKind::OpenDetails,
+            expected_server_id: None,
         });
     }
 
@@ -8236,25 +8611,92 @@ impl KattriApp {
             .is_some_and(|intent| intent.server_url != self.server_url.trim())
         {
             self.pending_launch_intent = None;
+            self.linked_handoff.cancel();
         }
     }
 
-    fn open_launch_item_after_manual_sign_in(&mut self) {
+    /// A manual sign-in or server change retires an automatic linked Play.
+    /// The pending item can still open as details, never as autoplay.
+    fn cancel_linked_handoff(&mut self) {
+        self.linked_handoff.cancel();
+        if let Some(intent) = self.pending_launch_intent.as_mut() {
+            intent.handoff = HandoffKind::OpenDetails;
+        }
+    }
+
+    /// Resolve the item kept by a completed sign-in.
+    ///
+    /// Ordinary links always open details. A linked Play goes through the
+    /// one-shot handoff slot, which autoplays only when the authenticated
+    /// server, user, connection generation and item all match.
+    fn resolve_launch_item_after_sign_in(&mut self) {
         self.cancel_mismatched_launch_intent();
-        let item_id = self
+        let Some(intent) = self
             .pending_launch_intent
             .as_ref()
             .filter(|intent| intent.connection_generation == Some(self.connection_request_id))
-            .map(|intent| intent.item_id.clone());
-        if let Some(item_id) = item_id {
-            self.pending_launch_intent = None;
-            self.auto_play.cancel();
-            self.select_item(item_id);
+            .cloned()
+        else {
+            self.linked_handoff.cancel();
+            return;
+        };
+        self.pending_launch_intent = None;
+        match intent.handoff {
+            HandoffKind::OpenDetails => {
+                self.linked_handoff.cancel();
+                self.auto_play.cancel();
+                self.select_item(intent.item_id);
+            }
+            HandoffKind::LinkedPlay => {
+                let server_id_matches = match intent.expected_server_id.as_deref() {
+                    Some(expected) => self
+                        .server
+                        .as_ref()
+                        .and_then(|server| server.id.as_deref())
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+                    None => true,
+                };
+                if !server_id_matches {
+                    self.linked_handoff.cancel();
+                    self.auto_play.cancel();
+                    self.linked_notice = Some(
+                        "Linked playback was cancelled because the server identity changed."
+                            .to_owned(),
+                    );
+                    return;
+                }
+                let had_handoff = !self.linked_handoff.is_empty();
+                let user = self.user_name.clone().unwrap_or_default();
+                let outcome = self.linked_handoff.consume(
+                    self.server_url.trim(),
+                    &user,
+                    &intent.item_id,
+                    !intent.item_id.trim().is_empty(),
+                    self.connection_request_id,
+                );
+                match outcome {
+                    HandoffOutcome::Autoplay(item_id) => {
+                        self.linked_notice = None;
+                        self.play_item(item_id, false);
+                    }
+                    HandoffOutcome::OpenDetails(item_id) => {
+                        self.auto_play.cancel();
+                        self.select_item(item_id);
+                    }
+                    HandoffOutcome::Cancelled => {
+                        self.auto_play.cancel();
+                        if had_handoff {
+                            self.linked_notice = Some("Linked playback was cancelled.".to_owned());
+                        }
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn server_address_changed(&mut self, now: Duration) {
         self.cancel_mismatched_launch_intent();
+        self.linked_handoff.cancel();
         self.server_preview = None;
         self.server_check_pending = None;
         self.server_check_error = None;
@@ -8591,6 +9033,9 @@ impl KattriApp {
         if let Some(intent) = self.pending_launch_intent.as_mut() {
             intent.connection_generation = None;
         }
+        // A new connection generation retires any handoff bound to the old one.
+        // Only the automatic saved-sign-in path re-arms it after this point.
+        self.cancel_linked_handoff();
         let request_id = self.allocate_request_id();
         self.fm19_handoff.invalidate_play_request();
         self.connection_request_id = request_id;
@@ -8631,6 +9076,7 @@ impl KattriApp {
         self.pending_artwork_requests.clear();
         self.attempted_artwork.clear();
         self.missing_artwork.clear();
+        self.artwork_failures.clear();
         self.artwork_access_ticks.clear();
         self.home_hero_backdrop = None;
         self.home_hero_request = None;
@@ -8720,6 +9166,18 @@ impl KattriApp {
         self.sync_play_latest_action_request_id = None;
         self.sync_play_ui = crate::ui::syncplay::SyncPlayScreenState::default();
         self.devices.reset();
+        self.requests = MediaRequestsState::default();
+        self.requests_notice = None;
+        self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
+        self.requests_config_request_id = None;
+        self.requests_credential_generation = self.requests_credential_generation.wrapping_add(1);
+        self.requests_pending_service_ops.clear();
+        self.requests_pending_restore = None;
+        self.requests_service_errors.clear();
+        self.requests_services_restored = false;
+        self.requests_last_load = None;
+        self.requests_pending.clear();
+        self.requests_mutations.clear();
         self.remote_play_item = None;
         self.apply_connection_status(ConnectionStatus::Connecting {
             message: message.into(),
@@ -8928,6 +9386,12 @@ impl KattriApp {
             }
             return;
         }
+        if page == Page::Requests {
+            // Entering the page reloads the visible tab once and drops
+            // replies for reads issued before the viewer left it.
+            self.requests_last_load = None;
+            self.requests_pending.clear();
+        }
         self.cancel_navigation_requests();
         self.leave_open_detail();
         self.reset_people_detail();
@@ -8991,6 +9455,884 @@ impl KattriApp {
         if !submitted {
             self.admin_request_id = None;
             self.admin_load = AdminLoad::Failed;
+        }
+    }
+
+    /// Load the visible Requests tab once per tab/search change.
+    ///
+    /// The key includes the running profile, the service configuration
+    /// generation, the tab, and (Discover only) the trimmed query and page.
+    /// Local filters on the other tabs are not part of it, so typing there
+    /// never refetches a library.
+    pub(crate) fn load_requests_tab(&mut self) {
+        if !self.requests_services_restored && !self.settings.settings().service_urls.is_unset() {
+            self.requests_services_restored = true;
+            self.apply_saved_service_connections();
+        }
+        let tab = self.requests.tab();
+        if tab == RequestsTab::Discover
+            && self
+                .requests
+                .search_request()
+                .is_none_or(|request| request.query.trim().is_empty())
+        {
+            // Clearing the Discover search invalidates any in-flight result.
+            self.requests_pending.remove(&RequestsTab::Discover);
+            if self
+                .requests_last_load
+                .as_ref()
+                .is_some_and(|last| last.tab == RequestsTab::Discover)
+            {
+                self.requests_last_load = None;
+            }
+            self.requests.clear_discover_results();
+            return;
+        }
+        if let Some(retry) = self.requests.take_retry()
+            && self
+                .requests_last_load
+                .as_ref()
+                .is_some_and(|key| key.tab == retry)
+        {
+            // Only an explicit retry forgets a failed key; the failed state
+            // alone must not retry on every frame.
+            self.requests_last_load = None;
+        }
+        let key = RequestsLoadKey::for_app(self);
+        if self.requests_last_load.as_ref() == Some(&key)
+            || !tab.available(self.requests.services())
+        {
+            return;
+        }
+        let request_id = self.allocate_request_id();
+        let configured = self.configured_media_services();
+        match crate::worker::media_requests::load_for_tab(
+            request_id,
+            tab,
+            self.requests.search_request(),
+            configured,
+        ) {
+            Ok(Some(command)) => {
+                self.requests_last_load = Some(key);
+                self.requests.begin_load(tab);
+                self.submit_requests_command(command, Some(tab), None);
+            }
+            Ok(None) => {}
+            Err(error) => self.requests_notice = Some(error.to_string()),
+        }
+    }
+
+    /// Queue the actions clicked on the Requests page.
+    pub(crate) fn submit_media_requests(&mut self, actions: Vec<MediaRequestsAction>) {
+        let configured = self.configured_media_services();
+        for action in actions {
+            let dedupe_key = requests_action_dedupe_key(&action);
+            if !matches!(&action, MediaRequestsAction::RefreshQueue)
+                && self
+                    .requests_mutations
+                    .values()
+                    .any(|active| active == &dedupe_key)
+            {
+                continue;
+            }
+            let request_id = self.allocate_request_id();
+            let queue_refresh = matches!(&action, MediaRequestsAction::RefreshQueue);
+            match crate::worker::media_requests::dispatch(request_id, action, configured) {
+                Ok(command) => {
+                    let failed_tab = queue_refresh.then_some(RequestsTab::Queue);
+                    if let Some(tab) = failed_tab {
+                        self.requests.begin_load(tab);
+                    }
+                    self.submit_requests_command(command, failed_tab, Some(dedupe_key));
+                }
+                Err(error) => self.requests_notice = Some(error.to_string()),
+            }
+        }
+    }
+
+    /// Forward one configuration. The keys move straight into the worker; the
+    /// page learns only which services answered as configured.
+    pub(crate) fn configure_media_requests(
+        &mut self,
+        config: crate::worker::media_requests::MediaRequestsConfig,
+    ) {
+        let request_id = self.allocate_request_id();
+        // A reply from the previous client set must not land in the new one.
+        self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
+        self.requests_config_request_id = Some(request_id);
+        self.requests_last_load = None;
+        self.requests_pending.clear();
+        self.requests_mutations.clear();
+        self.requests.clear_all_rows();
+        self.requests.set_service(Service::Seerr, false);
+        self.requests.set_service(Service::Radarr, false);
+        self.requests.set_service(Service::Sonarr, false);
+        if let Some(worker) = &self.worker {
+            let _ = worker.configure_media_requests(request_id, config);
+        }
+    }
+
+    fn configured_media_services(&self) -> ConfiguredServices {
+        let services = self.requests.services();
+        ConfiguredServices::new(
+            services.configured(Service::Seerr),
+            services.configured(Service::Radarr),
+            services.configured(Service::Sonarr),
+        )
+    }
+
+    pub(crate) fn service_connection_url(&self, service: Service) -> &str {
+        let urls = &self.settings.settings().service_urls;
+        match service {
+            Service::Seerr => urls.seerr_url.as_deref().unwrap_or(""),
+            Service::Radarr => urls.radarr_url.as_deref().unwrap_or(""),
+            Service::Sonarr => urls.sonarr_url.as_deref().unwrap_or(""),
+        }
+    }
+
+    pub(crate) fn service_connection_busy(&self, service: Service) -> bool {
+        self.requests_pending_service_ops.contains_key(&service)
+    }
+
+    pub(crate) fn service_connection_status(&self, service: Service) -> &'static str {
+        match self.requests_pending_service_ops.get(&service) {
+            Some(PendingServiceOp::Save { .. }) => "Saving...",
+            Some(PendingServiceOp::Disconnect { .. }) => "Disconnecting...",
+            None if self.requests.services().configured(service) => "Configured",
+            None => "Not configured",
+        }
+    }
+
+    pub(crate) fn service_connection_error(&self, service: Service) -> Option<&str> {
+        self.requests_service_errors
+            .get(&service)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn has_pending_service_credential_work(&self) -> bool {
+        !self.requests_pending_service_ops.is_empty() || self.requests_pending_restore.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_service_credential_worker_for_test(
+        &mut self,
+        worker: crate::service_credentials::ServiceCredentialWorker,
+    ) {
+        self.requests_credential_worker = Some(worker);
+    }
+
+    fn ensure_credential_worker(
+        &mut self,
+    ) -> Option<&crate::service_credentials::ServiceCredentialWorker> {
+        if self.requests_credential_worker.is_none() {
+            self.requests_credential_worker =
+                crate::service_credentials::ServiceCredentialWorker::spawn_os();
+        }
+        self.requests_credential_worker.as_ref()
+    }
+
+    fn media_service_credential_key(
+        &mut self,
+        service: Service,
+        base_url: &str,
+    ) -> Option<kattri_platform::CredentialKey> {
+        let canonical = canonical_service_destination(base_url)?;
+        // Bind to the immutable profile-id file rather than the mutable profile
+        // name, so rename keeps access and name reuse never inherits a key.
+        let profile_dir = self.settings.queue_path()?.parent()?.to_path_buf();
+        let profile_id = self.fm19_profile_id(&profile_dir)?;
+        let slug = match service {
+            Service::Seerr => "seerr",
+            Service::Radarr => "radarr",
+            Service::Sonarr => "sonarr",
+        };
+        Some(kattri_platform::CredentialKey {
+            service: "jellyfin-kattri.media-services".to_owned(),
+            account: format!("{profile_id}:{slug}:{canonical}"),
+        })
+    }
+
+    /// Start saving a service base URL to `settings.toml` and its API key
+    /// exclusively in the OS credential store via the background worker.
+    /// Never blocks the UI thread; fails closed if settings persistence or
+    /// keyring storage fails.
+    pub(crate) fn save_service_connection(
+        &mut self,
+        service: Service,
+        raw_url: &str,
+        api_key: zeroize::Zeroizing<String>,
+    ) -> Result<(), String> {
+        let trimmed_url = raw_url.trim();
+        if trimmed_url.is_empty() {
+            return Err("Enter a base URL before saving.".to_owned());
+        }
+        if api_key.trim().is_empty() {
+            return Err("Enter an API key before saving.".to_owned());
+        }
+        if self.requests_pending_service_ops.contains_key(&service) {
+            return Err(format!(
+                "A {} credential operation is already in progress.",
+                service.label()
+            ));
+        }
+        let previous_url =
+            Some(self.service_connection_url(service).to_owned()).filter(|url| !url.is_empty());
+        let mut candidate = self.settings.settings().service_urls.clone();
+        set_service_url_slot(&mut candidate, service, Some(trimmed_url.to_owned()));
+        candidate.validate().map_err(|error| error.to_string())?;
+        let key = self
+            .media_service_credential_key(service, trimmed_url)
+            .ok_or_else(|| {
+                "Service base URL is invalid or profile identity is unavailable.".to_owned()
+            })?;
+        if self.ensure_credential_worker().is_none() {
+            return Err("OS credential store is unavailable; key was not saved.".to_owned());
+        }
+
+        let before = self.settings.settings().clone();
+        self.settings.settings_mut().service_urls = candidate;
+        let ticket = self.settings.save_if_changed(&before);
+        if self.settings.save_outcome(ticket) == Some(false) {
+            *self.settings.settings_mut() = before;
+            let msg = "Could not save settings.toml; API key was not updated.".to_owned();
+            self.requests_service_errors.insert(service, msg.clone());
+            return Err(msg);
+        }
+
+        let request_id = self.allocate_request_id();
+        let generation = self.requests_credential_generation;
+        self.requests_service_errors.remove(&service);
+        self.requests_pending_service_ops.insert(
+            service,
+            PendingServiceOp::Save {
+                service,
+                request_id,
+                generation,
+                key,
+                ticket,
+                api_key: Some(api_key),
+                previous_url,
+                waiting_keyring: false,
+            },
+        );
+        self.advance_pending_service_ops();
+        Ok(())
+    }
+
+    /// Start removing a service URL from settings and deleting its
+    /// destination-bound key on the background credential worker. Never blocks
+    /// the UI thread; retains retry state if either step fails.
+    pub(crate) fn disconnect_service_connection(&mut self, service: Service) -> Result<(), String> {
+        if matches!(
+            self.requests_pending_service_ops.get(&service),
+            Some(PendingServiceOp::Disconnect { .. })
+        ) {
+            return Ok(());
+        }
+        let current_url = self.service_connection_url(service).to_owned();
+        let target_url = if !current_url.is_empty() {
+            Some(current_url)
+        } else {
+            self.requests_pending_key_deletes.get(&service).cloned()
+        };
+        let target_key = match target_url.as_deref() {
+            Some(url) => {
+                let key = self.media_service_credential_key(service, url);
+                if key.is_none() {
+                    self.requests_pending_key_deletes.remove(&service);
+                }
+                key
+            }
+            None => None,
+        };
+
+        // Cancel any in-flight save for this service so a stale reply cannot
+        // override the disconnect.
+        self.requests_pending_service_ops.remove(&service);
+        self.requests_service_errors.remove(&service);
+
+        let before = self.settings.settings().clone();
+        set_service_url_slot(
+            &mut self.settings.settings_mut().service_urls,
+            service,
+            None,
+        );
+        let retry_save = self.requests_pending_disconnect_saves.contains(&service);
+        let ticket = if retry_save {
+            self.settings.force_save()
+        } else {
+            self.settings.save_if_changed(&before)
+        };
+        let settings_done = self.settings.save_outcome(ticket);
+
+        let request_id = self.allocate_request_id();
+        let generation = self.requests_credential_generation;
+        let key_delete_done = match target_key.clone() {
+            None => Some(Ok(false)),
+            Some(key) => {
+                let submitted = self.ensure_credential_worker().map(|worker| {
+                    worker.submit(crate::service_credentials::CredentialCommand::Delete {
+                        request_id,
+                        generation,
+                        key,
+                    })
+                });
+                match submitted {
+                    Some(Ok(())) => None,
+                    Some(Err(msg)) => Some(Err(msg)),
+                    None => Some(Err("OS credential store is unavailable.")),
+                }
+            }
+        };
+
+        self.requests_pending_service_ops.insert(
+            service,
+            PendingServiceOp::Disconnect {
+                service,
+                request_id,
+                generation,
+                target_url,
+                key: target_key,
+                ticket,
+                settings_done,
+                key_delete_done,
+            },
+        );
+        self.advance_pending_service_ops();
+        Ok(())
+    }
+
+    /// Start loading saved URLs and retrieving API keys strictly from the OS
+    /// credential store on the background worker using the stable profile id
+    /// and canonical destination-bound key.
+    pub(crate) fn apply_saved_service_connections(&mut self) {
+        self.start_restore_service_urls(self.settings.settings().service_urls.clone());
+    }
+
+    fn start_restore_service_urls(&mut self, urls: kattri_settings::schema::ServiceUrlSettings) {
+        self.requests_pending_restore = None;
+        if urls.is_unset() {
+            self.configure_media_requests(
+                crate::worker::media_requests::MediaRequestsConfig::default(),
+            );
+            return;
+        }
+        let entries = [
+            (Service::Seerr, urls.seerr_url),
+            (Service::Radarr, urls.radarr_url),
+            (Service::Sonarr, urls.sonarr_url),
+        ];
+        let generation = self.requests_credential_generation;
+        let mut pending = HashMap::new();
+        let mut had_backend_error = false;
+        let mut resolved = Vec::new();
+        for (service, url) in entries {
+            let Some(base_url) = url else {
+                continue;
+            };
+            let Some(key) = self.media_service_credential_key(service, &base_url) else {
+                continue;
+            };
+            resolved.push((service, base_url, key));
+        }
+        if resolved.is_empty() {
+            self.configure_media_requests(
+                crate::worker::media_requests::MediaRequestsConfig::default(),
+            );
+            return;
+        }
+        if self.ensure_credential_worker().is_none() {
+            self.requests_notice = Some(
+                "OS credential store is unavailable; service connections are disabled.".to_owned(),
+            );
+            self.configure_media_requests(
+                crate::worker::media_requests::MediaRequestsConfig::default(),
+            );
+            return;
+        }
+        for (service, base_url, key) in resolved {
+            let request_id = self.allocate_request_id();
+            let account = key.account.clone();
+            let sent = self.requests_credential_worker.as_ref().map(|worker| {
+                worker.submit(crate::service_credentials::CredentialCommand::Get {
+                    request_id,
+                    generation,
+                    key,
+                })
+            });
+            if matches!(sent, Some(Ok(()))) {
+                pending.insert(request_id, (service, base_url, account));
+            } else {
+                had_backend_error = true;
+            }
+        }
+        if pending.is_empty() {
+            if had_backend_error {
+                self.requests_notice = Some(
+                    "OS credential store is unavailable; service connections are disabled."
+                        .to_owned(),
+                );
+            }
+            self.configure_media_requests(
+                crate::worker::media_requests::MediaRequestsConfig::default(),
+            );
+            return;
+        }
+        self.requests_pending_restore = Some(PendingServiceRestore {
+            generation,
+            pending,
+            results: crate::worker::media_requests::MediaRequestsConfig::default(),
+            had_backend_error,
+        });
+    }
+
+    /// Advance non-blocking settings tickets and drain bounded credential
+    /// worker completions. Called once per frame from `update_background`.
+    pub(crate) fn poll_service_credentials(&mut self, ctx: &egui::Context) {
+        self.advance_pending_service_ops();
+        for _ in 0..crate::service_credentials::MAX_CREDENTIAL_QUEUE {
+            let Some(event) = self
+                .requests_credential_worker
+                .as_ref()
+                .and_then(crate::service_credentials::ServiceCredentialWorker::try_recv)
+            else {
+                break;
+            };
+            self.handle_service_credential_event(event);
+        }
+        self.advance_pending_service_ops();
+        if self.has_pending_service_credential_work() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn advance_pending_service_ops(&mut self) {
+        let services: Vec<Service> = self.requests_pending_service_ops.keys().copied().collect();
+        for service in services {
+            let Some(op) = self.requests_pending_service_ops.remove(&service) else {
+                continue;
+            };
+            match op {
+                PendingServiceOp::Save {
+                    service,
+                    request_id,
+                    generation,
+                    key,
+                    ticket,
+                    mut api_key,
+                    previous_url,
+                    waiting_keyring,
+                } => {
+                    if waiting_keyring {
+                        self.requests_pending_service_ops.insert(
+                            service,
+                            PendingServiceOp::Save {
+                                service,
+                                request_id,
+                                generation,
+                                key,
+                                ticket,
+                                api_key,
+                                previous_url,
+                                waiting_keyring: true,
+                            },
+                        );
+                        continue;
+                    }
+                    match self.settings.save_outcome(ticket) {
+                        None => {
+                            self.requests_pending_service_ops.insert(
+                                service,
+                                PendingServiceOp::Save {
+                                    service,
+                                    request_id,
+                                    generation,
+                                    key,
+                                    ticket,
+                                    api_key,
+                                    previous_url,
+                                    waiting_keyring: false,
+                                },
+                            );
+                        }
+                        Some(false) => {
+                            // Other settings may have changed while the writer was busy.
+                            set_service_url_slot(
+                                &mut self.settings.settings_mut().service_urls,
+                                service,
+                                previous_url,
+                            );
+                            drop(api_key);
+                            self.requests_service_errors.insert(
+                                service,
+                                "Could not save settings.toml; API key was not updated.".to_owned(),
+                            );
+                        }
+                        Some(true) => {
+                            let Some(secret) = api_key.take() else {
+                                self.disable_service_after_save_failure(
+                                    service,
+                                    "Could not store the API key in the OS credential store.",
+                                );
+                                continue;
+                            };
+                            let sent = self.requests_credential_worker.as_ref().map(|worker| {
+                                worker.submit(crate::service_credentials::CredentialCommand::Set {
+                                    request_id,
+                                    generation,
+                                    key: key.clone(),
+                                    secret,
+                                })
+                            });
+                            match sent {
+                                Some(Ok(())) => {
+                                    self.requests_pending_service_ops.insert(
+                                        service,
+                                        PendingServiceOp::Save {
+                                            service,
+                                            request_id,
+                                            generation,
+                                            key,
+                                            ticket,
+                                            api_key: None,
+                                            previous_url,
+                                            waiting_keyring: true,
+                                        },
+                                    );
+                                }
+                                Some(Err(msg)) => {
+                                    self.disable_service_after_save_failure(service, msg);
+                                }
+                                None => {
+                                    self.disable_service_after_save_failure(
+                                        service,
+                                        "OS credential store is unavailable.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingServiceOp::Disconnect {
+                    service,
+                    request_id,
+                    generation,
+                    target_url,
+                    key,
+                    ticket,
+                    mut settings_done,
+                    key_delete_done,
+                } => {
+                    if settings_done.is_none() {
+                        settings_done = self.settings.save_outcome(ticket);
+                    }
+                    if let (Some(saved_ok), Some(delete_result)) = (settings_done, key_delete_done)
+                    {
+                        self.finalize_disconnect_op(service, target_url, saved_ok, delete_result);
+                    } else {
+                        self.requests_pending_service_ops.insert(
+                            service,
+                            PendingServiceOp::Disconnect {
+                                service,
+                                request_id,
+                                generation,
+                                target_url,
+                                key,
+                                ticket,
+                                settings_done,
+                                key_delete_done,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn disable_service_after_save_failure(&mut self, service: Service, msg: &'static str) {
+        // A failed replacement must not leave the previous endpoint active.
+        self.requests.set_service(service, false);
+        let mut urls = self.settings.settings().service_urls.clone();
+        set_service_url_slot(&mut urls, service, None);
+        self.start_restore_service_urls(urls);
+        self.requests_service_errors
+            .insert(service, format!("Saved base URL, but {msg}"));
+    }
+
+    fn finalize_disconnect_op(
+        &mut self,
+        service: Service,
+        target_url: Option<String>,
+        saved_ok: bool,
+        delete_result: Result<bool, &'static str>,
+    ) {
+        let save_failed = !saved_ok;
+        if save_failed {
+            self.requests_pending_disconnect_saves.insert(service);
+        } else {
+            self.requests_pending_disconnect_saves.remove(&service);
+        }
+        let mut errors = Vec::new();
+        if delete_result.is_err() {
+            if let Some(url) = target_url {
+                self.requests_pending_key_deletes.insert(service, url);
+            }
+            errors.push(
+                "Service disabled locally, but could not remove its API key from the OS credential store. Click Disconnect to retry."
+                    .to_owned(),
+            );
+        } else {
+            self.requests_pending_key_deletes.remove(&service);
+        }
+        if save_failed {
+            errors.push("Could not save settings.toml after disconnecting.".to_owned());
+        }
+        self.requests_services_restored = true;
+        self.apply_saved_service_connections();
+        if !errors.is_empty() {
+            self.requests_service_errors
+                .insert(service, errors.join(" "));
+        } else {
+            self.requests_service_errors.remove(&service);
+            self.requests_notice = Some(format!("{} disconnected.", service.label()));
+        }
+    }
+
+    fn handle_service_credential_event(
+        &mut self,
+        event: crate::service_credentials::CredentialEvent,
+    ) {
+        if event.generation() != self.requests_credential_generation {
+            return;
+        }
+        match event {
+            crate::service_credentials::CredentialEvent::Loaded {
+                request_id,
+                generation,
+                account,
+                result,
+            } => {
+                let Some(mut restore) = self.requests_pending_restore.take() else {
+                    return;
+                };
+                if restore.generation != generation {
+                    self.requests_pending_restore = Some(restore);
+                    return;
+                }
+                let Some((service, base_url, expected_account)) =
+                    restore.pending.get(&request_id).cloned()
+                else {
+                    self.requests_pending_restore = Some(restore);
+                    return;
+                };
+                if expected_account != account {
+                    self.requests_pending_restore = Some(restore);
+                    return;
+                }
+                restore.pending.remove(&request_id);
+                match result {
+                    Ok(Some(api_key)) if !api_key.trim().is_empty() => {
+                        let access = crate::worker::media_requests::ServiceAccess {
+                            base_url,
+                            api_key,
+                            allow_insecure_remote_http: false,
+                        };
+                        match service {
+                            Service::Seerr => restore.results.seerr = Some(access),
+                            Service::Radarr => restore.results.radarr = Some(access),
+                            Service::Sonarr => restore.results.sonarr = Some(access),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        restore.had_backend_error = true;
+                    }
+                }
+                if restore.pending.is_empty() {
+                    if restore.had_backend_error {
+                        self.requests_notice = Some(
+                            "OS credential store is unavailable; service connections are disabled."
+                                .to_owned(),
+                        );
+                    }
+                    self.configure_media_requests(restore.results);
+                } else {
+                    self.requests_pending_restore = Some(restore);
+                }
+            }
+            crate::service_credentials::CredentialEvent::Saved {
+                request_id,
+                generation,
+                account,
+                result,
+            } => {
+                let matched_service =
+                    self.requests_pending_service_ops
+                        .iter()
+                        .find_map(|(service, op)| match op {
+                            PendingServiceOp::Save {
+                                request_id: pending_id,
+                                generation: pending_gen,
+                                key,
+                                waiting_keyring: true,
+                                ..
+                            } if *pending_id == request_id
+                                && *pending_gen == generation
+                                && key.account == account =>
+                            {
+                                Some(*service)
+                            }
+                            _ => None,
+                        });
+                let Some(service) = matched_service else {
+                    return;
+                };
+                self.requests_pending_service_ops.remove(&service);
+                match result {
+                    Ok(()) => {
+                        self.requests_pending_key_deletes.remove(&service);
+                        self.requests_service_errors.remove(&service);
+                        self.requests_services_restored = true;
+                        self.requests_notice =
+                            Some(format!("{} saved to OS keyring.", service.label()));
+                        self.apply_saved_service_connections();
+                    }
+                    Err(msg) => {
+                        self.disable_service_after_save_failure(service, msg);
+                    }
+                }
+            }
+            crate::service_credentials::CredentialEvent::Deleted {
+                request_id,
+                generation,
+                account,
+                result,
+            } => {
+                let matched_service =
+                    self.requests_pending_service_ops
+                        .iter()
+                        .find_map(|(service, op)| match op {
+                            PendingServiceOp::Disconnect {
+                                request_id: pending_id,
+                                generation: pending_gen,
+                                key: Some(key),
+                                key_delete_done: None,
+                                ..
+                            } if *pending_id == request_id
+                                && *pending_gen == generation
+                                && key.account == account =>
+                            {
+                                Some(*service)
+                            }
+                            _ => None,
+                        });
+                let Some(service) = matched_service else {
+                    return;
+                };
+                if let Some(PendingServiceOp::Disconnect {
+                    key_delete_done, ..
+                }) = self.requests_pending_service_ops.get_mut(&service)
+                {
+                    *key_delete_done = Some(result);
+                }
+            }
+        }
+    }
+
+    fn submit_requests_command(
+        &mut self,
+        command: crate::worker::media_requests::MediaRequestsCommand,
+        failed_tab: Option<RequestsTab>,
+        mutation_key: Option<String>,
+    ) {
+        let request_id = command.request_id();
+        let tab = command.tab();
+        let is_read = command.is_read();
+        let submitted = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.send_media_requests(command).is_ok());
+        if submitted {
+            if let (true, Some(tab)) = (is_read, tab) {
+                // Keep only the newest read per tab: an older reply can
+                // never replace newer rows.
+                self.requests_pending.insert(tab, request_id);
+            } else if !is_read {
+                let key = mutation_key.unwrap_or_else(|| request_id.to_string());
+                self.requests_mutations.insert(request_id, key);
+            }
+            return;
+        }
+        if let Some(tab) = failed_tab {
+            self.requests.fail_load(tab);
+        }
+        self.requests_notice = Some("The network worker is unavailable.".to_owned());
+    }
+
+    fn apply_media_requests_event(
+        &mut self,
+        event: crate::worker::media_requests::MediaRequestsEvent,
+    ) {
+        let request_id = event.request_id();
+        let tab = event.tab();
+        let finished_action = match &event {
+            crate::worker::media_requests::MediaRequestsEvent::ActionFinished {
+                action, ..
+            } => Some(action.clone()),
+            _ => None,
+        };
+        if let Some(action) = finished_action {
+            if self.requests_mutations.remove(&request_id).is_none() {
+                return;
+            }
+            if let Some(notice) =
+                crate::worker::media_requests::apply_event(&mut self.requests, event)
+            {
+                self.requests_notice = Some(notice);
+            }
+            self.refresh_requests_after(&action);
+            return;
+        }
+        let Some(tab) = tab else {
+            // A mutation failure carries no tab.
+            if self.requests_mutations.remove(&request_id).is_none() {
+                return;
+            }
+            if let Some(notice) =
+                crate::worker::media_requests::apply_event(&mut self.requests, event)
+            {
+                self.requests_notice = Some(notice);
+            }
+            return;
+        };
+        // A reply from a tab or search the viewer already left, or from an
+        // older read of this tab, must not overwrite the rows on screen.
+        if self.requests_pending.get(&tab) != Some(&request_id) {
+            return;
+        }
+        self.requests_pending.remove(&tab);
+        if let Some(notice) = crate::worker::media_requests::apply_event(&mut self.requests, event)
+        {
+            self.requests_notice = Some(notice);
+        }
+    }
+
+    /// Forget cached reads for the tabs a finished mutation changed and
+    /// reload the visible one.
+    fn refresh_requests_after(&mut self, action: &MediaRequestsAction) {
+        let tabs = requests_tabs_for_action(action);
+        for tab in tabs {
+            self.requests_pending.remove(tab);
+            if self
+                .requests_last_load
+                .as_ref()
+                .is_some_and(|key| key.tab == *tab)
+            {
+                self.requests_last_load = None;
+            }
+        }
+        if tabs.contains(&self.requests.tab()) {
+            self.load_requests_tab();
         }
     }
 
@@ -12116,8 +13458,218 @@ impl KattriApp {
         }
     }
 
+    /// Start the cross-server half of a watched/favorite change after the
+    /// origin server confirmed it.
+    ///
+    /// Only a merged group proves item equivalence, so an item that was never
+    /// merged with another server is left alone. The executor's production gate
+    /// stays closed: the plan is built, every would-be target is reported
+    /// skipped, and nothing is sent.
+    fn dispatch_linked_sync(&mut self, kind: UserDataKind, item_id: &str, desired: bool) {
+        let Some(origin) = self.active_server_key() else {
+            return;
+        };
+        if self.linked_store.load_failed() {
+            return;
+        }
+        let Ok(source) = ScopedItemId::new(origin, item_id) else {
+            return;
+        };
+        let Some(group) = self
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.group_for(&source))
+            .cloned()
+        else {
+            return;
+        };
+        if group.copies().len() < 2 {
+            return;
+        }
+        let settings = self.settings.settings().sync.clone();
+        let request_id = self.allocate_request_id();
+        let now = self.linked_now();
+        let dispatch = {
+            let Some(linked) = self.linked.as_mut() else {
+                return;
+            };
+            linked.tick(now);
+            match linked
+                .begin_sync_write(request_id, &settings, kind, &group, &source, desired, true)
+            {
+                Ok(dispatch) => dispatch,
+                Err(LinkedError::NoTargets) => return,
+                Err(error) => {
+                    self.linked_notice = Some(error.to_string());
+                    return;
+                }
+            }
+        };
+        if !dispatch.has_writes() {
+            if let Some(notice) = dispatch.notice() {
+                self.linked_notice = Some(notice);
+            }
+            return;
+        }
+        // The running profile is the dispatch's profile, not merely one with the
+        // same name at plan time.
+        if self.running_profile_key().as_ref() != Some(dispatch.profile()) {
+            return;
+        }
+        self.prune_linked_sync();
+        if self.linked_sync.len() >= MAX_PENDING_LINKED_SYNC {
+            self.linked_notice = Some("Cross-server sync is busy; try again.".to_owned());
+            return;
+        }
+        let epoch = self.session_epoch;
+        let profile = dispatch.profile().clone();
+        let targets = dispatch.requests();
+        let sent = self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .linked_sync_write(
+                    request_id,
+                    epoch,
+                    profile.clone(),
+                    dispatch.origin().clone(),
+                    dispatch.origin_item_id().to_owned(),
+                    kind,
+                    desired,
+                    targets,
+                )
+                .is_ok()
+        });
+        if !sent {
+            self.linked_notice = Some("Cross-server sync could not be queued.".to_owned());
+            return;
+        }
+        self.linked_sync.insert(
+            request_id,
+            LinkedSyncUiState {
+                epoch,
+                profile,
+                dispatch,
+                deadline_ms: now.saturating_add(LINKED_SYNC_TTL_MS),
+            },
+        );
+    }
+
+    /// Record one worker target result, then update the user-facing summary.
+    fn handle_linked_sync_target(
+        &mut self,
+        request_id: u64,
+        profile: &ProfileKey,
+        server: &ServerKey,
+        generation: u64,
+        result: SyncTargetResult,
+        attempts: u8,
+    ) {
+        // A result for another profile or an unlinked server is stale.
+        if self.running_profile_key().as_ref() != Some(profile) {
+            self.linked_sync.remove(&request_id);
+            return;
+        }
+        if !self
+            .linked
+            .as_ref()
+            .is_some_and(|linked| linked.links().is_linked(server))
+        {
+            return;
+        }
+        let Some(state) = self.linked_sync.get_mut(&request_id) else {
+            return;
+        };
+        let recorded = state
+            .dispatch
+            .record_result(request_id, profile, server, generation, result, attempts);
+        let (write, outcome) = match recorded {
+            LinkedSyncRecord::Accepted { write, outcome } => (write, outcome),
+            other => {
+                tracing::debug!(?other, "cross-server sync result refused");
+                return;
+            }
+        };
+        if let Some(linked) = self.linked.as_mut() {
+            let _ = linked
+                .record_sync_write(write, outcome.map_err(|failure| failure.label().to_owned()));
+        }
+        let (finished, line) = self
+            .linked_sync
+            .get(&request_id)
+            .map(|state| (state.dispatch.is_finished(), state.dispatch.summary_line()))
+            .unwrap_or((true, String::new()));
+        if line.is_empty() {
+            return;
+        }
+        self.linked_notice = Some(line.clone());
+        if finished {
+            self.linked_sync.remove(&request_id);
+            self.show_toast(line);
+        }
+    }
+
+    /// The batch's worker side is done. If some target never answered, say so
+    /// instead of claiming success.
+    fn finish_linked_sync(&mut self, request_id: u64, profile: &ProfileKey) {
+        if self.running_profile_key().as_ref() != Some(profile) {
+            self.linked_sync.remove(&request_id);
+            return;
+        }
+        let Some(state) = self.linked_sync.remove(&request_id) else {
+            return;
+        };
+        if state.dispatch.pending() > 0
+            && let Some(linked) = self.linked.as_mut()
+        {
+            linked.reset_sync_executor();
+        }
+        let line = state.dispatch.summary_line();
+        if state.dispatch.pending() > 0 {
+            self.show_toast(format!(
+                "{line} Some servers did not answer; they were left unchanged."
+            ));
+        } else {
+            self.show_toast(line);
+        }
+    }
+
+    /// Drop batches whose profile or session moved on, and report ones past
+    /// their deadline as unconfirmed.
+    fn prune_linked_sync(&mut self) {
+        let now = self.linked_now();
+        let profile = self.running_profile_key();
+        let epoch = self.session_epoch;
+        self.linked_sync
+            .retain(|_, state| Some(&state.profile) == profile.as_ref() && state.epoch == epoch);
+        let expired: Vec<u64> = self
+            .linked_sync
+            .iter()
+            .filter(|(_, state)| now > state.deadline_ms)
+            .map(|(request_id, _)| *request_id)
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let mut lines = Vec::new();
+        let mut abandoned = false;
+        for request_id in expired {
+            if let Some(state) = self.linked_sync.remove(&request_id) {
+                abandoned |= state.dispatch.pending() > 0;
+                lines.push(state.dispatch.summary_line());
+            }
+        }
+        if abandoned && let Some(linked) = self.linked.as_mut() {
+            linked.reset_sync_executor();
+        }
+        if !lines.is_empty() {
+            self.show_toast(format!(
+                "{} Cross-server sync timed out; unconfirmed servers were left unchanged.",
+                lines.join(" ")
+            ));
+        }
+    }
+
     /// Open a merged linked card. A library container is routed to its server;
-    /// playable media is reported until origin-bound playback lands.
+    /// playable media is handed to the server that owns it.
     pub(crate) fn activate_linked_group(&mut self, index: usize) {
         // Inside a linked library the open server is the origin: a row that is
         // scoped to another server is a crossed result and must not be routed.
@@ -12155,13 +13707,85 @@ impl KattriApp {
         };
         if container {
             self.open_linked_library(route.server().clone(), item.item().to_owned(), title);
+            return;
+        }
+        let handoff = self
+            .linked
+            .as_ref()
+            .map(|linked| linked.begin_playback(&item, &title, origin.as_ref()));
+        match handoff {
+            Some(Ok(request)) => self.handoff_linked_playback(request),
+            Some(Err(error)) => self.linked_notice = Some(error.to_string()),
+            None => {}
+        }
+    }
+
+    /// Hand a playable linked item to its owning server.
+    ///
+    /// The connected server plays it directly. Any other owner is opened
+    /// through the saved-server switch, keeping the item as a pending launch
+    /// intent; the user signs in there and the item opens. A missing saved
+    /// server or a refused session switch is reported, never played locally.
+    fn handoff_linked_playback(&mut self, request: LinkedPlayRequest) {
+        let owner = request.server().clone();
+        if self.active_server_key().as_ref() == Some(&owner) {
+            self.linked_notice = None;
+            self.play_item(request.item_id().to_owned(), false);
+            return;
+        }
+        let Some((base_url, allow_insecure, display_name)) = self
+            .saved_servers
+            .entries()
+            .iter()
+            .find(|entry| ServerKey::from_guid(entry.id().as_str()).ok().as_ref() == Some(&owner))
+            .map(|entry| {
+                (
+                    entry.base_url().to_owned(),
+                    entry.allow_insecure_remote_http(),
+                    entry.display_name().to_owned(),
+                )
+            })
+        else {
+            self.linked_notice = Some(format!(
+                "{} is on a server that is no longer saved on this device.",
+                request.title()
+            ));
+            return;
+        };
+        self.select_saved_server(&base_url, allow_insecure);
+        if self.server_url.trim() != base_url.trim() {
+            self.linked_notice = Some("The current session could not be closed.".to_owned());
+            return;
+        }
+        self.pending_launch_intent = Some(PendingLaunchIntent {
+            server_url: base_url.clone(),
+            item_id: request.item_id().to_owned(),
+            connection_generation: None,
+            handoff: HandoffKind::LinkedPlay,
+            expected_server_id: Some(owner.as_str().to_owned()),
+        });
+        self.navigate_to(Page::Home);
+        if let Some(username) = self.saved_handoff_user(&base_url) {
+            self.resume_linked_handoff_sign_in(&username);
+            self.linked_notice = Some(format!("Opening {} on {display_name}.", request.title()));
         } else {
             self.linked_notice = Some(format!(
-                "{} is on {}. Cross-server playback is not available yet; switch to that server to play it.",
-                title,
-                route.display_name()
+                "{} is on {display_name}. Sign in to that server to open it.",
+                request.title()
             ));
         }
+    }
+
+    /// The saved account whose token may resume `server_url` automatically.
+    /// No worker, or a credential store already known to be unavailable,
+    /// means no automatic handoff: ordinary manual sign-in stays in charge.
+    fn saved_handoff_user(&self, server_url: &str) -> Option<String> {
+        if self.worker.is_none() || self.saved_sign_in_available == Some(false) {
+            return None;
+        }
+        self.saved_profiles
+            .auto_resume_for(server_url)
+            .map(str::to_owned)
     }
 
     /// Open one linked server's library, routing the read to that server only.
@@ -14433,6 +16057,17 @@ impl KattriApp {
         self.trim_artwork_cache();
     }
 
+    fn record_missing_artwork(&mut self, key: (String, String)) {
+        self.artwork_failures.remove(&key);
+        self.missing_artwork.insert(key);
+        if self.missing_artwork.len() > MAX_MISSING_ARTWORK_KEYS {
+            // Drop an arbitrary (oldest-ish by HashSet iteration) key; simple bound.
+            if let Some(evict) = self.missing_artwork.iter().next().cloned() {
+                self.missing_artwork.remove(&evict);
+            }
+        }
+    }
+
     fn trim_artwork_cache(&mut self) {
         // Catalog changes can clear access ticks while other views retain textures.
         let has_excess_textures = self
@@ -15828,6 +17463,7 @@ impl KattriApp {
         self.pending_artwork_requests.clear();
         self.attempted_artwork.clear();
         self.missing_artwork.clear();
+        self.artwork_failures.clear();
         self.artwork_access_ticks.clear();
         self.home_hero_backdrop = None;
         self.home_hero_request = None;
@@ -15939,8 +17575,21 @@ impl KattriApp {
         self.sync_play_latest_action_request_id = None;
         self.sync_play_status_results.clear();
         self.pending_launch_intent = None;
+        self.linked_handoff.cancel();
         self.sync_play_ui = crate::ui::syncplay::SyncPlayScreenState::default();
         self.devices.reset();
+        self.requests = MediaRequestsState::default();
+        self.requests_notice = None;
+        self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
+        self.requests_config_request_id = None;
+        self.requests_credential_generation = self.requests_credential_generation.wrapping_add(1);
+        self.requests_pending_service_ops.clear();
+        self.requests_pending_restore = None;
+        self.requests_service_errors.clear();
+        self.requests_services_restored = false;
+        self.requests_last_load = None;
+        self.requests_pending.clear();
+        self.requests_mutations.clear();
         self.remote_play_item = None;
         self.apply_connection_status(ConnectionStatus::Disconnected { error: None });
     }
@@ -16132,8 +17781,19 @@ impl KattriApp {
                 } if request_id == self.connection_request_id => {
                     // No saved sign-in, or the server refused it. Keep the selected server preview
                     // so the user stays on the account login form instead of being sent back to
-                    // the server-address page.
+                    // the server-address page. A linked Play keeps its item for details only:
+                    // without the saved sign-in it can never autoplay.
+                    let retry_launch_intent = self
+                        .pending_launch_intent
+                        .take()
+                        .filter(|intent| intent.server_url == self.server_url.trim())
+                        .map(|mut intent| {
+                            intent.connection_generation = None;
+                            intent.handoff = HandoffKind::OpenDetails;
+                            intent
+                        });
                     self.clear_connection();
+                    self.pending_launch_intent = retry_launch_intent;
                     if !self.username.trim().is_empty() {
                         self.sign_in_show_form = true;
                         self.remember_sign_in = true;
@@ -16559,7 +18219,7 @@ impl KattriApp {
                         if !self.user_is_admin && self.admin_users_open {
                             self.close_admin_users();
                         }
-                        self.open_launch_item_after_manual_sign_in();
+                        self.resolve_launch_item_after_sign_in();
                     }
                 }
                 WorkerEvent::ItemsFailed {
@@ -16605,6 +18265,26 @@ impl KattriApp {
                     self.handle_linked_failure(request_id, &tag, error);
                 }
                 WorkerEvent::LinkedReadFinished { .. } => {}
+                WorkerEvent::LinkedSyncTargetFinished {
+                    request_id,
+                    profile,
+                    server,
+                    generation,
+                    result,
+                    attempts,
+                    ..
+                } => {
+                    self.handle_linked_sync_target(
+                        request_id, &profile, &server, generation, result, attempts,
+                    );
+                }
+                WorkerEvent::LinkedSyncFinished {
+                    request_id,
+                    profile,
+                    ..
+                } => {
+                    self.finish_linked_sync(request_id, &profile);
+                }
                 WorkerEvent::ItemDetailsLoaded {
                     request_id, item, ..
                 } if request_id == self.browse.details.details_request_id
@@ -17259,8 +18939,31 @@ impl KattriApp {
                     {
                         details.user_data = Some(*user_data);
                     }
+                    // The origin write is confirmed: fan out only now.
+                    self.dispatch_linked_sync(UserDataKind::Watched, &item_id, played);
                 }
                 WorkerEvent::DownloadsUpdated { rows, .. } => self.downloads.apply_rows(rows),
+                WorkerEvent::MediaRequests { event } => self.apply_media_requests_event(event),
+                WorkerEvent::MediaRequestsConfigured {
+                    request_id,
+                    services,
+                } => {
+                    if self.requests_config_request_id != Some(request_id) {
+                        tracing::debug!(request_id, "Ignored stale Requests configuration reply");
+                        continue;
+                    }
+                    self.requests_config_request_id = None;
+                    tracing::debug!(request_id, "Requests & Manage services configured");
+                    self.requests.set_service(Service::Seerr, services.seerr());
+                    self.requests
+                        .set_service(Service::Radarr, services.radarr());
+                    self.requests
+                        .set_service(Service::Sonarr, services.sonarr());
+                    // Replies issued for the previous client set are stale.
+                    self.requests_last_load = None;
+                    self.requests_pending.clear();
+                    self.requests_mutations.clear();
+                }
                 WorkerEvent::DownloadStartFinished { item_id, result } => {
                     self.batch_started.remove(&item_id);
                     match result {
@@ -17390,8 +19093,15 @@ impl KattriApp {
                         tracing::warn!(%message, "card played toggle was rejected");
                     }
                 }
-                WorkerEvent::WatchedStateUpdated { request_id, .. } => {
-                    self.menu_watched_pending.remove(&request_id);
+                WorkerEvent::WatchedStateUpdated {
+                    request_id,
+                    item_id,
+                    played,
+                    ..
+                } => {
+                    if self.menu_watched_pending.remove(&request_id).is_some() {
+                        self.dispatch_linked_sync(UserDataKind::Watched, &item_id, played);
+                    }
                 }
                 WorkerEvent::FavoriteStateUpdated {
                     request_id,
@@ -17429,6 +19139,8 @@ impl KattriApp {
                     } else if let Some(state) = self.favorite.as_mut() {
                         state.error = None;
                     }
+                    // The origin write is confirmed: fan out only now.
+                    self.dispatch_linked_sync(UserDataKind::Favorite, &item_id, favorite);
                 }
                 WorkerEvent::FavoriteStateFailed {
                     request_id,
@@ -17456,8 +19168,15 @@ impl KattriApp {
                         tracing::warn!(%message, "card favorite toggle was rejected");
                     }
                 }
-                WorkerEvent::FavoriteStateUpdated { request_id, .. } => {
-                    self.menu_favorite_pending.remove(&request_id);
+                WorkerEvent::FavoriteStateUpdated {
+                    request_id,
+                    item_id,
+                    favorite,
+                    ..
+                } => {
+                    if self.menu_favorite_pending.remove(&request_id).is_some() {
+                        self.dispatch_linked_sync(UserDataKind::Favorite, &item_id, favorite);
+                    }
                 }
                 WorkerEvent::SimilarItemsLoaded {
                     request_id,
@@ -17745,6 +19464,7 @@ impl KattriApp {
                         self.pending_artwork_requests.remove(&request_id)
                     {
                         let key = (expected_item_id.clone(), expected_tag.clone());
+                        self.artwork_failures.remove(&key);
                         let mut attached = false;
                         if expected_item_id == item_id {
                             // Episodes of one series can share the series poster, so every entry
@@ -17790,25 +19510,29 @@ impl KattriApp {
                     // A genuine missing image is not a transient failure: remember it so the
                     // bounded queue is not monopolized, while still allowing a later tag change
                     // to retry (the key includes the tag).
-                    if let Some((item_id, tag)) = self.pending_artwork_requests.remove(&request_id)
-                    {
-                        self.missing_artwork.insert((item_id, tag));
-                        if self.missing_artwork.len() > MAX_MISSING_ARTWORK_KEYS {
-                            // Drop an arbitrary (oldest-ish by HashSet iteration) key; simple bound.
-                            if let Some(key) = self.missing_artwork.iter().next().cloned() {
-                                self.missing_artwork.remove(&key);
-                            }
-                        }
+                    if let Some(key) = self.pending_artwork_requests.remove(&request_id) {
+                        self.record_missing_artwork(key);
                     }
                     self.episode_thumbnail_pending.remove(&request_id);
                     self.pump_episode_thumbnails();
                 }
                 WorkerEvent::PrimaryArtworkFailed { request_id } => {
-                    // Do not remember the failure: a transient image error must be retried the
-                    // next time the card is visible.
-                    if let Some((item_id, tag)) = self.pending_artwork_requests.remove(&request_id)
-                    {
-                        self.attempted_artwork.remove(&(item_id, tag));
+                    // Retry transient errors, but cap attempts so a permanently broken or
+                    // oversized image cannot hammer the server every frame.
+                    if let Some(key) = self.pending_artwork_requests.remove(&request_id) {
+                        let count = self.artwork_failures.entry(key.clone()).or_insert(0);
+                        *count = count.saturating_add(1);
+                        if *count >= MAX_ARTWORK_RETRY_ATTEMPTS {
+                            self.record_missing_artwork(key);
+                        } else {
+                            if self.artwork_failures.len() > MAX_MISSING_ARTWORK_KEYS
+                                && let Some(evict) = self.artwork_failures.keys().next().cloned()
+                                && evict != key
+                            {
+                                self.artwork_failures.remove(&evict);
+                            }
+                            self.attempted_artwork.remove(&key);
+                        }
                     }
                     self.episode_thumbnail_pending.remove(&request_id);
                     self.pump_episode_thumbnails();
@@ -18362,6 +20086,9 @@ impl KattriApp {
                         .filter(|intent| intent.server_url == self.server_url.trim())
                         .map(|mut intent| {
                             intent.connection_generation = None;
+                            // A failed automatic handoff falls back to details;
+                            // only a verified saved sign-in may autoplay.
+                            intent.handoff = HandoffKind::OpenDetails;
                             intent
                         });
                     self.clear_connection();
@@ -18920,6 +20647,21 @@ pub(crate) struct FavoriteView {
     pub(crate) error: Option<String>,
 }
 
+/// One cross-server write batch the app is tracking.
+#[derive(Clone, Debug)]
+struct LinkedSyncUiState {
+    epoch: Epoch,
+    profile: ProfileKey,
+    dispatch: LinkedSyncWriteDispatch,
+    deadline_ms: u64,
+}
+
+/// Most cross-server write batches tracked at once. A bulk toggle can start one
+/// per item, so the map is bounded and finished entries are pruned first.
+const MAX_PENDING_LINKED_SYNC: usize = 8;
+/// A batch that has not finished by this deadline is reported as unconfirmed.
+const LINKED_SYNC_TTL_MS: u64 = 30_000;
+
 fn watched_error_message(message: &str) -> String {
     if message == "Jellyfin returned HTTP 404" {
         ui_text(ids::DETAIL_ERROR_UNAVAILABLE).into()
@@ -19316,6 +21058,7 @@ impl KattriApp {
     /// The native host calls this while immersive playback owns the visible interface.
     pub fn update_background(&mut self, ctx: &egui::Context) {
         self.settings.poll_save_results();
+        self.poll_service_credentials(ctx);
         self.poll_home_removal();
         #[cfg(debug_assertions)]
         self.debug_log_changes();
@@ -19361,6 +21104,7 @@ impl KattriApp {
         {
             ctx.request_repaint_after(remaining.max(Duration::from_millis(50)));
         }
+        self.prune_linked_sync();
         self.receive_worker_events(ctx);
         self.tick_update_health();
         self.persist_music_queue_if_needed();
@@ -22623,6 +24367,49 @@ mod window_settings_tests {
                 .map(|g| (g.x, g.y)),
             Some((10, 20))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pip_placement_is_clamped_saved_and_cleared_through_the_profile() {
+        let dir = std::env::temp_dir().join(format!("kattri-app-pip-{}", uuid::Uuid::new_v4()));
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.settings = crate::settings_state::SettingsState::open(Some(&dir), None);
+
+        app.set_pip_placement(Some(kattri_settings::PipPlacementSetting {
+            x: -1200,
+            y: 60,
+            width: 0,
+            height: u32::MAX,
+            always_on_top: false,
+            ..Default::default()
+        }));
+
+        let in_memory = app
+            .settings
+            .settings()
+            .window
+            .pip_placement
+            .clone()
+            .expect("PiP placement is stored in memory");
+        assert_eq!(in_memory.width, kattri_settings::PIP_WIDTH_MIN);
+        assert_eq!(in_memory.height, kattri_settings::PIP_HEIGHT_MAX);
+        assert_eq!((in_memory.x, in_memory.y), (-1200, 60));
+        assert!(!in_memory.always_on_top);
+
+        // Dropping the app shuts the writer down after its queued snapshot is saved.
+        drop(app);
+
+        let reopened = crate::settings_state::SettingsState::open(Some(&dir), None);
+        assert_eq!(reopened.settings().window.pip_placement, Some(in_memory));
+
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.settings = reopened;
+        app.set_pip_placement(None);
+        drop(app);
+
+        let reopened = crate::settings_state::SettingsState::open(Some(&dir), None);
+        assert_eq!(reopened.settings().window.pip_placement, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -28179,6 +29966,44 @@ mod playback_start_latency_tests {
             egui::vec2(12.0, 10.0)
         );
     }
+
+    #[test]
+    fn primary_artwork_failed_stops_retrying_after_max_attempts() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let (worker, events) = ApiWorker::with_event_sender_for_test();
+        app.worker = Some(worker);
+        let key = ("item-1".to_owned(), "tag-1".to_owned());
+
+        for attempt in 1..MAX_ARTWORK_RETRY_ATTEMPTS {
+            app.attempted_artwork.insert(key.clone());
+            app.pending_artwork_requests
+                .insert(attempt as u64, key.clone());
+            events
+                .try_send(WorkerEvent::PrimaryArtworkFailed {
+                    request_id: attempt as u64,
+                })
+                .expect("queue artwork failure");
+            app.receive_worker_events(&ctx);
+            assert!(
+                !app.attempted_artwork.contains(&key),
+                "attempt {attempt} should allow a retry"
+            );
+            assert!(!app.missing_artwork.contains(&key));
+        }
+
+        app.attempted_artwork.insert(key.clone());
+        app.pending_artwork_requests
+            .insert(MAX_ARTWORK_RETRY_ATTEMPTS as u64, key.clone());
+        events
+            .try_send(WorkerEvent::PrimaryArtworkFailed {
+                request_id: MAX_ARTWORK_RETRY_ATTEMPTS as u64,
+            })
+            .expect("queue final artwork failure");
+        app.receive_worker_events(&ctx);
+        assert!(app.missing_artwork.contains(&key));
+        assert!(!app.artwork_failures.contains_key(&key));
+    }
 }
 
 #[cfg(test)]
@@ -28681,6 +30506,517 @@ mod restart_request_tests {
         assert!(
             !app.request_profile_restart("  "),
             "a blank profile is refused"
+        );
+    }
+}
+
+#[cfg(test)]
+mod requests_load_tests {
+    use super::*;
+    use crate::worker::WorkerCommand;
+    use crate::worker::media_requests::{
+        MediaRequestsCommand, MediaRequestsConfig, MediaRequestsError, MediaRequestsEvent,
+        MediaRequestsService,
+    };
+    use jellyfin_api::seerr::SeerrSearchResult;
+
+    fn configured() -> KattriApp {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Seerr, true);
+        app.requests.select_tab(RequestsTab::Discover);
+        app.requests.set_query("star");
+        app
+    }
+
+    fn commands(app: &KattriApp) -> Vec<WorkerCommand> {
+        app.worker
+            .as_ref()
+            .expect("inert test worker")
+            .take_commands_for_test()
+    }
+
+    fn queued_ids(app: &KattriApp) -> Vec<u64> {
+        commands(app)
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkerCommand::MediaRequests { command } => Some(command.request_id()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hit(id: i64) -> SeerrSearchResult {
+        SeerrSearchResult {
+            id,
+            title: Some("Stars".to_owned()),
+            ..SeerrSearchResult::default()
+        }
+    }
+
+    #[test]
+    fn next_page_should_issue_second_load() {
+        let mut app = configured();
+        app.load_requests_tab();
+        assert_eq!(queued_ids(&app).len(), 1);
+
+        app.requests.next_page();
+        app.load_requests_tab();
+        let queued = commands(&app);
+        assert_eq!(queued.len(), 1, "expected a read for page two");
+        assert!(matches!(
+            &queued[0],
+            WorkerCommand::MediaRequests {
+                command: MediaRequestsCommand::LoadDiscover { search, .. }
+            } if search.page == 2
+        ));
+    }
+
+    #[test]
+    fn older_reply_must_not_replace_newer_results() {
+        let mut app = configured();
+        app.load_requests_tab();
+        let first = queued_ids(&app)[0];
+        app.requests.set_query("stars");
+        app.load_requests_tab();
+        let second = queued_ids(&app)[0];
+        assert_ne!(first, second);
+
+        for (request_id, id) in [(second, 2), (first, 1)] {
+            app.apply_media_requests_event(MediaRequestsEvent::DiscoverLoaded {
+                request_id,
+                results: vec![hit(id)],
+            });
+        }
+        assert_eq!(
+            app.requests.visible_discover()[0].id,
+            2,
+            "the current query should win"
+        );
+    }
+
+    #[test]
+    fn cleared_query_drops_in_flight_result() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Seerr, true);
+        app.requests.select_tab(RequestsTab::Discover);
+        app.requests.set_query("old");
+        app.load_requests_tab();
+        let pending_id = app.requests_pending[&RequestsTab::Discover];
+        app.requests.set_query("");
+        app.load_requests_tab();
+        app.apply_media_requests_event(MediaRequestsEvent::DiscoverLoaded {
+            request_id: pending_id,
+            results: vec![SeerrSearchResult {
+                id: 3,
+                title: Some("Old example".into()),
+                media_type: Some("movie".into()),
+                ..Default::default()
+            }],
+        });
+        assert!(app.requests.visible_discover().is_empty());
+    }
+
+    #[test]
+    fn a_new_configuration_invalidates_old_actionable_rows() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Seerr, true);
+        app.requests.select_tab(RequestsTab::Discover);
+        app.requests.set_query("old");
+        app.load_requests_tab();
+        let pending_id = app.requests_pending[&RequestsTab::Discover];
+        app.apply_media_requests_event(MediaRequestsEvent::DiscoverLoaded {
+            request_id: pending_id,
+            results: vec![SeerrSearchResult {
+                id: 3,
+                title: Some("Old example".into()),
+                media_type: Some("movie".into()),
+                ..Default::default()
+            }],
+        });
+        assert_eq!(app.requests.visible_discover().len(), 1);
+        app.configure_media_requests(crate::worker::media_requests::MediaRequestsConfig::default());
+        let count: usize = app
+            .requests
+            .visible_discover()
+            .iter()
+            .map(|row| app.requests.discover_actions(row).len())
+            .sum();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn double_click_submits_once() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Seerr, true);
+        app.requests.select_tab(RequestsTab::Discover);
+        let action = MediaRequestsAction::RequestMovie { media_id: 3 };
+        app.submit_media_requests(vec![action.clone()]);
+        app.submit_media_requests(vec![action]);
+        assert_eq!(app.requests_mutations.len(), 1);
+    }
+
+    #[test]
+    fn obsolete_configuration_result_after_disconnect_is_discarded() {
+        let ctx = egui::Context::default();
+        let (worker, sender) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.configure_media_requests(crate::worker::media_requests::MediaRequestsConfig::default());
+        let id = app
+            .worker
+            .as_ref()
+            .expect("worker")
+            .take_commands_for_test()
+            .into_iter()
+            .find_map(|c| match c {
+                crate::worker::WorkerCommand::ConfigureMediaRequests { request_id, .. } => {
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .expect("configure command");
+        app.clear_connection();
+        sender
+            .try_send(WorkerEvent::MediaRequestsConfigured {
+                request_id: id,
+                services: ConfiguredServices::new(true, true, true),
+            })
+            .expect("send reply");
+        app.receive_worker_events(&ctx);
+        assert!(!app.requests.services().configured(Service::Radarr));
+    }
+
+    #[test]
+    fn canonical_service_destination_binds_scheme_host_port_and_path() {
+        assert_eq!(
+            canonical_service_destination("http://127.0.0.1:19001/"),
+            Some("http://127.0.0.1:19001".to_owned())
+        );
+        assert_ne!(
+            canonical_service_destination("http://127.0.0.1:19001"),
+            canonical_service_destination("http://127.0.0.1:19002")
+        );
+        assert_ne!(
+            canonical_service_destination("http://127.0.0.1:19001"),
+            canonical_service_destination("https://127.0.0.1:19001")
+        );
+        assert_ne!(
+            canonical_service_destination("https://EXAMPLE.com/seerr/"),
+            canonical_service_destination("https://example.com/other")
+        );
+        assert_eq!(
+            canonical_service_destination("https://EXAMPLE.com/seerr/"),
+            Some("https://example.com:443/seerr".to_owned())
+        );
+        assert_eq!(
+            canonical_service_destination("http://127.0.0.1:19001?api_key=bad"),
+            None
+        );
+        assert_eq!(
+            canonical_service_destination("http://user:pass@127.0.0.1:19001"),
+            None
+        );
+    }
+
+    struct DisposableCredentialBackend {
+        entries: std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<kattri_platform::CredentialKey, kattri_platform::Secret>,
+            >,
+        >,
+        fail_set: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        fail_delete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::service_credentials::CredentialBackend for DisposableCredentialBackend {
+        fn get(
+            &mut self,
+            key: &kattri_platform::CredentialKey,
+        ) -> Result<Option<kattri_platform::Secret>, &'static str> {
+            let guard = self.entries.lock().expect("lock");
+            Ok(guard.get(key).cloned())
+        }
+
+        fn set(
+            &mut self,
+            key: &kattri_platform::CredentialKey,
+            secret: kattri_platform::Secret,
+        ) -> Result<(), &'static str> {
+            if self.fail_set.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Could not store the API key in the OS credential store.");
+            }
+            let mut guard = self.entries.lock().expect("lock");
+            guard.insert(key.clone(), secret);
+            Ok(())
+        }
+
+        fn delete(&mut self, key: &kattri_platform::CredentialKey) -> Result<bool, &'static str> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Could not remove the API key from the OS credential store.");
+            }
+            let mut guard = self.entries.lock().expect("lock");
+            Ok(guard.remove(key).is_some())
+        }
+    }
+
+    type ServiceFixture = (
+        std::path::PathBuf,
+        KattriApp,
+        std::sync::Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<kattri_platform::CredentialKey, kattri_platform::Secret>,
+            >,
+        >,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+
+    fn disposable_service_app() -> ServiceFixture {
+        let directory =
+            std::env::temp_dir().join(format!("kattri-svc-cred-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("temporary settings directory");
+        let entries = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let fail_set = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_delete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = crate::service_credentials::ServiceCredentialWorker::spawn_with(
+            DisposableCredentialBackend {
+                entries: std::sync::Arc::clone(&entries),
+                fail_set: std::sync::Arc::clone(&fail_set),
+                fail_delete: std::sync::Arc::clone(&fail_delete),
+            },
+        )
+        .expect("credential worker");
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.worker = Some(ApiWorker::queued_for_test());
+        app.settings = SettingsState::open(Some(&directory), Some("default"));
+        app.set_service_credential_worker_for_test(worker);
+        (directory, app, entries, fail_set, fail_delete)
+    }
+
+    fn pump_service_credentials(app: &mut KattriApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.has_pending_service_credential_work() && Instant::now() < deadline {
+            app.settings.poll_save_results();
+            app.poll_service_credentials(ctx);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn service_save_failure_does_not_revert_unrelated_edits() {
+        let (dir, mut app, entries, _, _) = disposable_service_app();
+        let path = dir.join("default/settings.toml");
+        std::fs::rename(&path, dir.join("original.toml")).expect("preserve fixture");
+        std::fs::create_dir(&path).expect("block fixture save");
+        let ctx = egui::Context::default();
+        app.save_service_connection(
+            Service::Seerr,
+            "http://127.0.0.1:5055",
+            zeroize::Zeroizing::new("dummy".into()),
+        )
+        .expect("queue save");
+        let edited = !app
+            .settings
+            .settings()
+            .general
+            .home_combine_continue_next_up;
+        app.settings
+            .settings_mut()
+            .general
+            .home_combine_continue_next_up = edited;
+        pump_service_credentials(&mut app, &ctx);
+        assert_eq!(
+            app.settings
+                .settings()
+                .general
+                .home_combine_continue_next_up,
+            edited
+        );
+        assert!(app.service_connection_url(Service::Seerr).is_empty());
+        assert!(app.service_connection_error(Service::Seerr).is_some());
+        assert!(entries.lock().expect("lock").is_empty());
+        drop(app);
+        std::fs::remove_dir_all(dir).expect("clean up fixture");
+    }
+
+    #[test]
+    fn service_save_failure_on_keyring_disables_old_client_and_redacts_error() {
+        let ctx = egui::Context::default();
+        let (dir, mut app, entries, fail_set, _fail_delete) = disposable_service_app();
+        app.requests.set_service(Service::Seerr, true);
+        fail_set.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        app.save_service_connection(
+            Service::Seerr,
+            "http://127.0.0.1:5055",
+            zeroize::Zeroizing::new("fixture-secret-key".to_owned()),
+        )
+        .expect("queued save");
+        assert!(app.service_connection_busy(Service::Seerr));
+
+        pump_service_credentials(&mut app, &ctx);
+        assert!(!app.service_connection_busy(Service::Seerr));
+        assert!(!app.requests.services().configured(Service::Seerr));
+        let err = app
+            .service_connection_error(Service::Seerr)
+            .expect("expected error");
+        assert!(!err.contains("fixture-secret-key"));
+        assert!(!err.contains("127.0.0.1"));
+        assert!(entries.lock().expect("lock").is_empty());
+
+        app.settings.wait_for_pending_save();
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_disconnect_retains_retry_state_on_keyring_delete_failure() {
+        let ctx = egui::Context::default();
+        let (dir, mut app, entries, _fail_set, fail_delete) = disposable_service_app();
+
+        app.save_service_connection(
+            Service::Radarr,
+            "http://127.0.0.1:7878",
+            zeroize::Zeroizing::new("fixture-radarr-key".to_owned()),
+        )
+        .expect("queued save");
+        pump_service_credentials(&mut app, &ctx);
+        assert_eq!(entries.lock().expect("lock").len(), 1);
+
+        fail_delete.store(true, std::sync::atomic::Ordering::SeqCst);
+        app.disconnect_service_connection(Service::Radarr)
+            .expect("queued disconnect");
+        pump_service_credentials(&mut app, &ctx);
+        assert!(
+            app.requests_pending_key_deletes
+                .contains_key(&Service::Radarr)
+        );
+        assert!(app.service_connection_error(Service::Radarr).is_some());
+        assert_eq!(entries.lock().expect("lock").len(), 1);
+
+        fail_delete.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.disconnect_service_connection(Service::Radarr)
+            .expect("retry disconnect");
+        pump_service_credentials(&mut app, &ctx);
+        assert!(
+            !app.requests_pending_key_deletes
+                .contains_key(&Service::Radarr)
+        );
+        assert!(app.service_connection_error(Service::Radarr).is_none());
+        assert!(entries.lock().expect("lock").is_empty());
+
+        app.settings.wait_for_pending_save();
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn service_lifecycle_clears_pending_ops_and_rejects_stale_events() {
+        let ctx = egui::Context::default();
+        let (dir, mut app, _entries, _fail_set, _fail_delete) = disposable_service_app();
+        app.requests.set_service(Service::Sonarr, true);
+
+        app.save_service_connection(
+            Service::Sonarr,
+            "http://127.0.0.1:8989",
+            zeroize::Zeroizing::new("fixture-sonarr-key".to_owned()),
+        )
+        .expect("queued save");
+        let stale_gen = app.requests_credential_generation;
+        app.clear_connection();
+        assert!(!app.service_connection_busy(Service::Sonarr));
+        assert!(app.requests_pending_service_ops.is_empty());
+        assert!(app.requests_pending_restore.is_none());
+        assert_ne!(app.requests_credential_generation, stale_gen);
+
+        app.handle_service_credential_event(crate::service_credentials::CredentialEvent::Saved {
+            request_id: 1,
+            generation: stale_gen,
+            account: "wrong-account".to_owned(),
+            result: Ok(()),
+        });
+        assert!(app.requests_notice.is_none());
+        let _ = ctx;
+
+        app.settings.wait_for_pending_save();
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn local_movie_filter_should_not_refetch_library() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Radarr, true);
+        app.requests.select_tab(RequestsTab::Movies);
+        app.load_requests_tab();
+        assert_eq!(queued_ids(&app).len(), 1);
+
+        app.requests.set_query("different");
+        app.load_requests_tab();
+        assert_eq!(queued_ids(&app).len(), 0, "expected local filtering only");
+    }
+
+    #[test]
+    fn an_explicit_retry_clears_a_failed_load_key() {
+        let mut app = configured();
+        app.load_requests_tab();
+        let request_id = queued_ids(&app)[0];
+        app.apply_media_requests_event(MediaRequestsEvent::Failed {
+            request_id,
+            tab: Some(RequestsTab::Discover),
+            error: MediaRequestsError::NotConfigured(MediaRequestsService::Seerr),
+        });
+        assert!(app.requests.discover().is_failed());
+
+        app.load_requests_tab();
+        assert!(queued_ids(&app).is_empty(), "failure alone does not retry");
+
+        app.requests.request_retry(RequestsTab::Discover);
+        app.load_requests_tab();
+        assert_eq!(queued_ids(&app).len(), 1, "retry sends one new read");
+    }
+
+    #[test]
+    fn mutation_ids_refresh_the_affected_tab_on_success() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Radarr, true);
+        app.requests.select_tab(RequestsTab::Movies);
+        app.load_requests_tab();
+        assert_eq!(queued_ids(&app).len(), 1);
+
+        let action = MediaRequestsAction::SearchMovie { movie_id: 7 };
+        app.submit_media_requests(vec![action.clone()]);
+        let mutation = queued_ids(&app)[0];
+
+        app.apply_media_requests_event(MediaRequestsEvent::ActionFinished {
+            request_id: mutation + 1,
+            action: action.clone(),
+        });
+        assert!(
+            queued_ids(&app).is_empty(),
+            "a stale mutation id changes nothing"
+        );
+
+        app.apply_media_requests_event(MediaRequestsEvent::ActionFinished {
+            request_id: mutation,
+            action,
+        });
+        assert_eq!(queued_ids(&app).len(), 1, "success refreshes Movies");
+    }
+
+    #[test]
+    fn reconfiguring_services_drops_replies_from_the_old_clients() {
+        let mut app = configured();
+        app.load_requests_tab();
+        let old = queued_ids(&app)[0];
+
+        app.configure_media_requests(MediaRequestsConfig::default());
+        app.apply_media_requests_event(MediaRequestsEvent::DiscoverLoaded {
+            request_id: old,
+            results: vec![hit(9)],
+        });
+        assert!(
+            app.requests.visible_discover().is_empty(),
+            "a reply from the previous configuration is stale"
         );
     }
 }

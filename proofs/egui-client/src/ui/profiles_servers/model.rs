@@ -4,6 +4,7 @@
 //! these decisions, and the app performs them through the existing
 //! `ProfileStore` and saved-sign-in commands.
 
+use kattri_client_core::linked_scope::UserDataKind;
 use kattri_settings::SyncSettings;
 
 /// Longest accepted profile name, matching `kattri_settings::profile`.
@@ -243,6 +244,14 @@ pub(crate) enum SyncKind {
 }
 
 impl SyncKind {
+    /// The linked-scope action this switch controls.
+    pub(crate) fn user_data_kind(self) -> UserDataKind {
+        match self {
+            Self::Watched => UserDataKind::Watched,
+            Self::Favorite => UserDataKind::Favorite,
+        }
+    }
+
     /// Store an explicit choice, overriding the linked-server default.
     pub(crate) fn set(self, sync: &mut SyncSettings, enabled: bool) {
         match self {

@@ -38,6 +38,7 @@ pub use session::{
     Chapter, ChapterListError, CommandId, EndFileReason, EventKind, MpvEvent, MpvSession,
     ObservationId, PlaybackControlError, PlaybackProperty, PlaybackPropertyChange,
     PlaybackPropertyValue, PlaybackSpeedStep, SubtitleDelayError, SubtitleSelectionError,
+    SubtitleVisibility,
 };
 pub use stream_info::{StreamSnapshot, available_text};
 pub use subtitle_sync::{SubtitleSyncController, SubtitleSyncFailure, SubtitleSyncUpdate};

@@ -54,8 +54,8 @@ use mpv_render_proof::{
     CommandId, EndFileReason, EventKind, FboTarget, FrameDecision, MpvError, MpvRenderer,
     MpvSession, MpvTrack, ObservationId, PlaybackProperty, PlaybackPropertyValue, RepaintNotifier,
     StreamSnapshot, SubtitleDelayError, SubtitleSelectionError, SubtitleSyncController,
-    SubtitleSyncFailure, SubtitleSyncUpdate, TrackInventory, TrackInventoryError, TrackKind,
-    TrackSelection, TrackSelectionError, TrackSelectionState,
+    SubtitleSyncFailure, SubtitleSyncUpdate, SubtitleVisibility, TrackInventory,
+    TrackInventoryError, TrackKind, TrackSelection, TrackSelectionError, TrackSelectionState,
 };
 use winit::event_loop::EventLoopProxy;
 
@@ -1067,6 +1067,9 @@ pub(crate) struct MpvHost<'session> {
     playback_mute_observation: Option<ObservationId>,
     playback_cache_observation: Option<ObservationId>,
     subtitle_track_id: Option<i64>,
+    /// The subtitle track kept selected while subtitles are hidden. Hiding writes
+    /// `sub-visibility`, not `sid`, so showing again does not rebuffer.
+    subtitle_visibility: SubtitleVisibility,
     subtitle_delay_seconds: Option<f64>,
     controls: PlaybackControlsState,
     chapter_list_request: Option<u64>,
@@ -1269,6 +1272,7 @@ impl<'session> MpvHost<'session> {
                 playback_mute_observation: None,
                 playback_cache_observation: None,
                 subtitle_track_id: None,
+                subtitle_visibility: SubtitleVisibility::default(),
                 subtitle_delay_seconds: None,
                 controls: PlaybackControlsState::default(),
                 chapter_list_request: None,
@@ -1378,6 +1382,7 @@ impl<'session> MpvHost<'session> {
                     playback_mute_observation,
                     playback_cache_observation,
                     subtitle_track_id: None,
+                    subtitle_visibility: SubtitleVisibility::default(),
                     subtitle_delay_seconds: None,
                     controls: PlaybackControlsState::default(),
                     chapter_list_request: None,
@@ -1454,6 +1459,7 @@ impl<'session> MpvHost<'session> {
             playback_mute_observation,
             playback_cache_observation,
             subtitle_track_id: None,
+            subtitle_visibility: SubtitleVisibility::default(),
             subtitle_delay_seconds: None,
             controls: PlaybackControlsState::default(),
             chapter_list_request: None,
@@ -1669,6 +1675,7 @@ impl<'session> MpvHost<'session> {
         self.policy.reset_item();
         self.pending_retry_track = None;
         self.subtitle_track_id = None;
+        self.subtitle_visibility = SubtitleVisibility::default();
         self.subtitle_delay_seconds = None;
         Ok(())
     }
@@ -1750,6 +1757,7 @@ impl<'session> MpvHost<'session> {
         self.policy.reset_item();
         self.pending_retry_track = None;
         self.subtitle_track_id = None;
+        self.subtitle_visibility = SubtitleVisibility::default();
         self.subtitle_delay_seconds = None;
         Ok(())
     }
@@ -2236,6 +2244,12 @@ impl<'session> MpvHost<'session> {
                         self.sync_controller.reset();
                         self.sync_feedback = SyncFeedback::guidance("");
                         self.subtitle_track_id = next_track_id;
+                        if self.subtitle_visibility.observe_track(next_track_id)
+                            && next_track_id.is_some()
+                        {
+                            // A new `sid` does not reset mpv's `sub-visibility`; show it.
+                            let _ = session.set_subtitle_visibility(true);
+                        }
                         self.reconcile_subtitle_selection(session);
                     }
                 }
@@ -2768,6 +2782,7 @@ impl<'session> MpvHost<'session> {
         self.policy.reset_item();
         self.pending_retry_track = None;
         self.subtitle_track_id = None;
+        self.subtitle_visibility = SubtitleVisibility::default();
         self.subtitle_delay_seconds = None;
     }
 
@@ -3787,6 +3802,7 @@ impl<'session> MpvHost<'session> {
         };
         match action {
             PlaybackKeyAction::Stop => self.stop_playback(),
+            PlaybackKeyAction::ToggleSubtitles => self.toggle_subtitles(),
             PlaybackKeyAction::SubtitleOffset { direction, step } => {
                 self.nudge_subtitle_offset(direction, step);
             }
@@ -3820,6 +3836,13 @@ impl<'session> MpvHost<'session> {
                 }
                 .map(|chapter| chapter.time);
                 if let Some(target) = target {
+                    self.seek_absolute(target);
+                }
+            }
+            PlaybackKeyAction::SeekSeconds(seconds) => self.seek_relative(seconds),
+            PlaybackKeyAction::JumpToPercent(percent) => {
+                if let Some(duration) = self.controls.duration().filter(|value| !value.is_zero()) {
+                    let target = duration.mul_f64(f64::from(percent.min(90)) / 100.0);
                     self.seek_absolute(target);
                 }
             }
@@ -3929,6 +3952,34 @@ impl<'session> MpvHost<'session> {
 
     pub(crate) fn subtitle_track_selected(&self) -> bool {
         self.subtitle_track_id.is_some()
+    }
+
+    /// Whether subtitles are shown, or `None` when no subtitle track is selected. The host
+    /// uses this for exact "Subtitles on" / "Subtitles off" toast text.
+    pub(crate) fn subtitles_visible(&self) -> Option<bool> {
+        subtitle_visibility_state(&self.subtitle_visibility)
+    }
+
+    /// Hide or show subtitles without changing `sid`. The selected track stays
+    /// open in mpv, so showing subtitles again does not rebuffer.
+    pub(crate) fn toggle_subtitles(&mut self) {
+        let Some(session) = self.session else {
+            self.track_feedback = Some("libmpv is unavailable.".into());
+            return;
+        };
+        let Some(visible) = self.subtitle_visibility.toggled() else {
+            self.track_feedback = Some("Select a subtitle track first.".into());
+            return;
+        };
+        match session.set_subtitle_visibility(visible) {
+            Ok(_) => {
+                self.subtitle_visibility.set_visible(visible);
+                self.track_feedback = None;
+            }
+            Err(error) => {
+                self.track_feedback = Some(format!("Could not toggle subtitles: {error}"));
+            }
+        }
     }
 
     pub(crate) fn subtitle_delay_seconds(&self) -> Option<f64> {
@@ -4198,6 +4249,11 @@ fn subtitle_delay_error(error: SubtitleDelayError) -> SyncFeedback {
     }
 }
 
+/// The confirmed subtitle visibility, or `None` when no subtitle track is selected.
+fn subtitle_visibility_state(visibility: &SubtitleVisibility) -> Option<bool> {
+    visibility.selected_track().map(|_| visibility.is_visible())
+}
+
 fn secondary_refusal_message(refusal: SecondaryRefusal) -> &'static str {
     match refusal {
         SecondaryRefusal::SelectorHidden => {
@@ -4297,6 +4353,8 @@ fn stream_video_frame_size(snapshot: &StreamSnapshot) -> Option<(u32, u32)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackKeyAction {
     Stop,
+    /// Hide or show subtitles without changing the selected track.
+    ToggleSubtitles,
     SubtitleOffset {
         direction: OffsetDirection,
         step: OffsetStep,
@@ -4305,6 +4363,10 @@ pub(crate) enum PlaybackKeyAction {
         backward: bool,
     },
     Chapter(ChapterStep),
+    /// Seek relative to the current position in seconds (`J`/`L`, `Shift+J`/`Shift+L`).
+    SeekSeconds(i64),
+    /// Jump to a percentage of the known duration (`0`-`9`).
+    JumpToPercent(u8),
     /// Show or hide the media info panel (M6-14).
     MediaInfo,
     /// Cycle the video aspect ratio. The caller that owns the settings store persists the new
@@ -4315,7 +4377,8 @@ pub(crate) enum PlaybackKeyAction {
 
 /// Map one key to its playback control. `shift` selects the coarse subtitle step.
 ///
-/// `X` stops playback. `[` and `]` move subtitles earlier and later by the fine step, or the
+/// `X` stops playback. `V` hides or shows subtitles without changing the selected track.
+/// `[` and `]` move subtitles earlier and later by the fine step, or the
 /// coarse step with Shift. `,` and `.` step one frame back and forward. Page Up and Page Down
 /// jump to the next and previous chapter. `I` shows or hides the media info
 /// panel. Most follow mpv's defaults.
@@ -4327,6 +4390,7 @@ pub(crate) fn playback_key_action(key: Key, shift: bool) -> Option<PlaybackKeyAc
     };
     match key {
         Key::X => Some(PlaybackKeyAction::Stop),
+        Key::V => Some(PlaybackKeyAction::ToggleSubtitles),
         Key::OpenBracket => Some(PlaybackKeyAction::SubtitleOffset {
             direction: OffsetDirection::Earlier,
             step,
@@ -4339,6 +4403,18 @@ pub(crate) fn playback_key_action(key: Key, shift: bool) -> Option<PlaybackKeyAc
         Key::Period => Some(PlaybackKeyAction::FrameStep { backward: false }),
         Key::PageUp => Some(PlaybackKeyAction::Chapter(ChapterStep::Next)),
         Key::PageDown => Some(PlaybackKeyAction::Chapter(ChapterStep::Previous)),
+        Key::J => Some(PlaybackKeyAction::SeekSeconds(if shift { -30 } else { -10 })),
+        Key::L => Some(PlaybackKeyAction::SeekSeconds(if shift { 30 } else { 10 })),
+        Key::Num0 if !shift => Some(PlaybackKeyAction::JumpToPercent(0)),
+        Key::Num1 if !shift => Some(PlaybackKeyAction::JumpToPercent(10)),
+        Key::Num2 if !shift => Some(PlaybackKeyAction::JumpToPercent(20)),
+        Key::Num3 if !shift => Some(PlaybackKeyAction::JumpToPercent(30)),
+        Key::Num4 if !shift => Some(PlaybackKeyAction::JumpToPercent(40)),
+        Key::Num5 if !shift => Some(PlaybackKeyAction::JumpToPercent(50)),
+        Key::Num6 if !shift => Some(PlaybackKeyAction::JumpToPercent(60)),
+        Key::Num7 if !shift => Some(PlaybackKeyAction::JumpToPercent(70)),
+        Key::Num8 if !shift => Some(PlaybackKeyAction::JumpToPercent(80)),
+        Key::Num9 if !shift => Some(PlaybackKeyAction::JumpToPercent(90)),
         Key::I => Some(PlaybackKeyAction::MediaInfo),
         Key::A => Some(PlaybackKeyAction::CycleAspect),
         _ => None,
@@ -4450,6 +4526,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn subtitles_visible_is_none_without_a_track_and_follows_toggles() {
+        let mut visibility = SubtitleVisibility::default();
+        assert_eq!(subtitle_visibility_state(&visibility), None);
+
+        visibility.observe_track(Some(3));
+        assert_eq!(subtitle_visibility_state(&visibility), Some(true));
+
+        visibility.set_visible(false);
+        assert_eq!(subtitle_visibility_state(&visibility), Some(false));
+
+        visibility.set_visible(true);
+        assert_eq!(subtitle_visibility_state(&visibility), Some(true));
+
+        visibility.observe_track(None);
+        assert_eq!(subtitle_visibility_state(&visibility), None);
+    }
 
     #[test]
     fn stream_open_timeout_schedules_one_wakeup_and_turns_stop_into_failure() {
@@ -5163,6 +5257,10 @@ mod tests {
         assert_eq!(
             playback_key_action(Key::X, false),
             Some(PlaybackKeyAction::Stop)
+        );
+        assert_eq!(
+            playback_key_action(Key::V, false),
+            Some(PlaybackKeyAction::ToggleSubtitles)
         );
         assert_eq!(
             playback_key_action(Key::OpenBracket, false),

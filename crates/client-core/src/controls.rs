@@ -103,6 +103,34 @@ pub fn step_speed(current: Option<f64>, direction: i32) -> PlaybackSpeed {
     base.step(direction)
 }
 
+/// Playback rates reachable from the keyboard speed step, in ascending order.
+///
+/// This is the 0.25x player-hotkey ladder. It differs from [`PlaybackSpeed::ALL`]:
+/// it starts at 0.75 instead of 0.5 and includes 1.75.
+pub const SPEED_STEP_LADDER: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+/// Step the playback rate along [`SPEED_STEP_LADDER`].
+///
+/// `direction` is positive for faster, negative for slower and zero to stay on
+/// the nearest rung. The result is always between 0.75 and 2.0. A missing or
+/// non-finite observation starts from normal speed.
+pub fn step_playback_rate(current: Option<f64>, direction: i32) -> f64 {
+    let observed = current.filter(|value| value.is_finite()).unwrap_or(1.0);
+    let mut nearest = 0;
+    let mut best = f64::MAX;
+    for (index, rung) in SPEED_STEP_LADDER.iter().enumerate() {
+        let distance = (*rung - observed).abs();
+        if distance < best {
+            best = distance;
+            nearest = index;
+        }
+    }
+    let next = nearest
+        .saturating_add_signed(direction.signum() as isize)
+        .min(SPEED_STEP_LADDER.len() - 1);
+    SPEED_STEP_LADDER.get(next).copied().unwrap_or(1.0)
+}
+
 /// Inactivity duration before playback controls hide.
 pub const OSD_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -160,7 +188,10 @@ impl Default for OsdVisibility {
 
 #[cfg(test)]
 mod tests {
-    use super::{OsdVisibility, PlaybackSpeed, SeekRequest, seek_target};
+    use super::{
+        OsdVisibility, PlaybackSpeed, SPEED_STEP_LADDER, SeekRequest, seek_target,
+        step_playback_rate,
+    };
     use std::time::Duration;
 
     #[test]
@@ -255,6 +286,32 @@ mod tests {
         assert_eq!(step_speed(None, 1), PlaybackSpeed::FiveQuarters);
         assert_eq!(step_speed(Some(2.0), 1), PlaybackSpeed::Double);
         assert_eq!(step_speed(Some(0.5), -1), PlaybackSpeed::Half);
+    }
+
+    #[test]
+    fn speed_step_ladder_is_quarter_steps_from_075_to_2() {
+        assert_eq!(SPEED_STEP_LADDER, [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]);
+    }
+
+    #[test]
+    fn speed_step_moves_one_rung_and_clamps_at_both_ends() {
+        assert_eq!(step_playback_rate(Some(1.0), 1), 1.25);
+        assert_eq!(step_playback_rate(Some(1.0), -1), 0.75);
+        assert_eq!(step_playback_rate(Some(1.5), 1), 1.75);
+        assert_eq!(step_playback_rate(Some(1.75), 1), 2.0);
+        assert_eq!(step_playback_rate(Some(2.0), 1), 2.0);
+        assert_eq!(step_playback_rate(Some(0.75), -1), 0.75);
+        assert_eq!(step_playback_rate(Some(1.0), 0), 1.0);
+    }
+
+    #[test]
+    fn speed_step_snaps_to_the_ladder_and_defaults_on_bad_input() {
+        assert_eq!(step_playback_rate(Some(1.1), 1), 1.25);
+        assert_eq!(step_playback_rate(Some(1.4), -1), 1.25);
+        assert_eq!(step_playback_rate(Some(0.1), 1), 1.0);
+        assert_eq!(step_playback_rate(None, 1), 1.25);
+        assert_eq!(step_playback_rate(Some(f64::NAN), 1), 1.25);
+        assert_eq!(step_playback_rate(Some(f64::INFINITY), -1), 0.75);
     }
 
     #[test]

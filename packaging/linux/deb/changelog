@@ -1,3 +1,10 @@
+kattri (1.0.13-1) unstable; urgency=medium
+
+  * Add Settings Service Connections (OS keyring API keys bound to profile ID and canonical destination) and Requests safety fixes for Seerr, Radarr, and Sonarr.
+  * Normalize wheel volume deltas by unit, wire J/L/0-9 playback shortcuts and exact subtitle visibility OSD toasts, persist PiP placement, and update yanked serde/pin-project-lite lockfile versions.
+
+ -- Kattri maintainers <maintainers@kattri.invalid>  Tue, 22 Dec 2026 03:30:00 +0000
+
 kattri (1.0.12-1) unstable; urgency=medium
 
   * Harden playback, SyncPlay, downloads, profiles, updater, TLS/SSRF, Roku source/packaging and release documentation; refresh third-party notices and packaging URLs.

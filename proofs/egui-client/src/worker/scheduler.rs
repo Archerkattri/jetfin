@@ -19,7 +19,10 @@ pub(super) const ARTWORK_CAPACITY: usize = 24;
 pub(super) const EVENT_CAPACITY: usize = 32;
 const READ_CONCURRENCY: usize = 3;
 const ARTWORK_CONCURRENCY: usize = 4;
-const READ_KEYS: usize = 40;
+const READ_KEYS: usize = 41;
+/// One read key for every Requests list load. A newer load (or a service
+/// reconfiguration) supersedes queued and running older loads.
+const MEDIA_REQUESTS_READ_KEY: usize = 40;
 const RELEASE_CHECK_KEY: usize = 16;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
@@ -343,6 +346,7 @@ impl WorkerCommand {
             Self::LoadDashboard { .. } => Some(36),
             Self::LoadAdminUsers { .. } => Some(37),
             Self::LoadMetadataManager { .. } => Some(38),
+            Self::MediaRequests { command } if command.is_read() => Some(MEDIA_REQUESTS_READ_KEY),
             _ => None,
         }
     }
@@ -371,6 +375,10 @@ impl WorkerCommand {
             | Self::InstallRelease { .. }
             | Self::ReconcileUpdate { .. }
             | Self::MarkUpdateHealthy { .. } => Lane::Update,
+            Self::ConfigureMediaRequests { .. } => Lane::Control,
+            // Requests list loads share the cancellable read lane; requests
+            // mutations stay ordered on the control lane.
+            Self::MediaRequests { command } if command.is_read() => Lane::Read,
             command if command.read_key().is_some() => Lane::Read,
             _ => Lane::Control,
         }
@@ -398,6 +406,11 @@ impl CommandQueue {
         let mut state = self.state.lock().map_err(|_| WorkerSubmitError::Stopped)?;
         if state.closing {
             return Err(WorkerSubmitError::Stopped);
+        }
+        // Replacing the service clients makes every older Requests read
+        // obsolete, including one already running.
+        if matches!(&command, WorkerCommand::ConfigureMediaRequests { .. }) {
+            Self::invalidate_media_request_reads(&mut state);
         }
         let lane = command.lane();
         let key = command.read_key();
@@ -508,6 +521,14 @@ impl CommandQueue {
         state.epoch = state.epoch.wrapping_add(1);
         state.reads.retain(|entry| entry.ticket.is_process_read());
         state.artwork.clear();
+    }
+
+    fn invalidate_media_request_reads(state: &mut QueueState) {
+        state.versions[MEDIA_REQUESTS_READ_KEY] =
+            state.versions[MEDIA_REQUESTS_READ_KEY].wrapping_add(1);
+        state
+            .reads
+            .retain(|entry| entry.ticket.key != Some(MEDIA_REQUESTS_READ_KEY));
     }
 
     /// Call only when the UI invalidates the corresponding read/loading state.

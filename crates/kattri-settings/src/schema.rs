@@ -41,6 +41,10 @@ pub struct Settings {
     pub diagnostics: DiagnosticsSettings,
     pub parental: ParentalSettings,
     pub admin: AdminSettings,
+    /// Non-secret base URLs of the companion request services. Omitted while every URL
+    /// is unset and no unknown keys were preserved, so a version 3 document keeps its shape.
+    #[serde(default, skip_serializing_if = "ServiceUrlSettings::is_unset")]
+    pub service_urls: ServiceUrlSettings,
     /// Per-profile watched/favorite sync switches. Omitted while both are unset and no
     /// unknown keys were preserved, so a version 3 document keeps its shape.
     #[serde(default, skip_serializing_if = "SyncSettings::is_unset")]
@@ -180,6 +184,19 @@ pub const LAYOUT_HEIGHT_PCT_MAX: u8 = 100;
 /// Default height percentage: exactly the shipped layout.
 pub const LAYOUT_HEIGHT_PCT_DEFAULT: u8 = 100;
 
+/// Default remembered PiP size, in physical pixels.
+///
+/// Mirrors `kattri_client_core::pip`; this crate does not depend on client-core, so the
+/// numbers are kept in step by hand. Changing one means changing the other.
+pub const PIP_DEFAULT_WIDTH: u32 = 480;
+pub const PIP_DEFAULT_HEIGHT: u32 = 270;
+/// Smallest remembered PiP size, in physical pixels.
+pub const PIP_WIDTH_MIN: u32 = 160;
+pub const PIP_HEIGHT_MIN: u32 = 90;
+/// Largest remembered PiP size, in physical pixels.
+pub const PIP_WIDTH_MAX: u32 = 3840;
+pub const PIP_HEIGHT_MAX: u32 = 2160;
+
 /// Smallest allowed playback cache, in MiB (M2-06).
 ///
 /// Mirrors `kattri_client_core::cache`. This crate does not depend on client-core, so the
@@ -276,6 +293,7 @@ impl Default for Settings {
             diagnostics: DiagnosticsSettings::default(),
             parental: ParentalSettings::default(),
             admin: AdminSettings::default(),
+            service_urls: ServiceUrlSettings::default(),
             sync: SyncSettings::default(),
             series_languages: Vec::new(),
             home_hidden_series: Vec::new(),
@@ -443,6 +461,20 @@ impl GeneralSettings {
     /// Store the interface language. The default is written as an absent key.
     pub fn set_interface_locale(&mut self, locale: InterfaceLocale) {
         self.interface_locale = locale;
+    }
+
+    /// The combined Continue Watching + Next Up row switch (Wholphin parity).
+    ///
+    /// This is the same stored value as the `home_combine_continue_next_up` key, exposed
+    /// under the feature's name. There is exactly one key, so the two names can never
+    /// disagree.
+    pub const fn combine_continue_and_next_up(&self) -> bool {
+        self.home_combine_continue_next_up
+    }
+
+    /// Store the combined-row switch; see [`Self::combine_continue_and_next_up`].
+    pub fn set_combine_continue_and_next_up(&mut self, on: bool) {
+        self.home_combine_continue_next_up = on;
     }
 
     /// Home hero height percentage in effect. A version 3 document has no key and keeps the
@@ -1032,6 +1064,8 @@ impl Settings {
             reason: reason.to_owned(),
         };
 
+        self.service_urls.validate()?;
+
         let record = &self.parental.pin_record;
         if !record.is_empty()
             && (record.len() > MAX_PIN_RECORD_LEN
@@ -1287,6 +1321,15 @@ impl Settings {
             return Err(invalid(
                 "window.geometry",
                 "width and height must be non-zero",
+            ));
+        }
+        if let Some(pip) = &self.window.pip_placement
+            && (!(PIP_WIDTH_MIN..=PIP_WIDTH_MAX).contains(&pip.width)
+                || !(PIP_HEIGHT_MIN..=PIP_HEIGHT_MAX).contains(&pip.height))
+        {
+            return Err(invalid(
+                "window.pip_placement",
+                "width must be 160 to 3840 and height 90 to 2160",
             ));
         }
         Ok(())
@@ -2138,6 +2181,10 @@ pub struct WindowSettings {
     /// Last known window placement. `None` on first run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geometry: Option<WindowGeometry>,
+    /// Remembered picture-in-picture geometry and pin. `None` until PiP has been used.
+    /// Sizes are clamped into range on load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pip_placement: Option<PipPlacementSetting>,
     #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
     pub unknown: toml::Table,
 }
@@ -2152,6 +2199,65 @@ pub struct WindowGeometry {
     /// Monitor identifier as reported by the platform crate. Restores to the primary if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor: Option<String>,
+}
+
+impl WindowSettings {
+    /// Clamp the remembered PiP size into its supported range. Returns the dotted names of
+    /// the fields that changed, so the caller can log one warning per field.
+    pub fn clamp_ranges(&mut self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if let Some(pip) = &mut self.pip_placement {
+            clamp_into(
+                &mut pip.width,
+                PIP_WIDTH_MIN,
+                PIP_WIDTH_MAX,
+                "window.pip_placement.width",
+                &mut changed,
+            );
+            clamp_into(
+                &mut pip.height,
+                PIP_HEIGHT_MIN,
+                PIP_HEIGHT_MAX,
+                "window.pip_placement.height",
+                &mut changed,
+            );
+        }
+        changed
+    }
+}
+
+/// Remembered picture-in-picture geometry and pin (M2-12 / 1.0.13).
+///
+/// This mirrors `kattri_client_core::pip::PipPlacement` as plain data, because this crate
+/// does not depend on client-core. `x`/`y` are signed screen coordinates; the host pulls the
+/// window back onscreen with the monitors it actually sees. Width and height are clamped
+/// into [`PIP_WIDTH_MIN`]..=[`PIP_WIDTH_MAX`] and
+/// [`PIP_HEIGHT_MIN`]..=[`PIP_HEIGHT_MAX`] on load.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipPlacementSetting {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Pin the PiP window above other windows. Separate from the normal-window
+    /// [`WindowSettings::always_on_top`].
+    pub always_on_top: bool,
+    #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+    pub unknown: toml::Table,
+}
+
+impl Default for PipPlacementSetting {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: PIP_DEFAULT_WIDTH,
+            height: PIP_DEFAULT_HEIGHT,
+            always_on_top: true,
+            unknown: toml::Table::new(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2363,6 +2469,136 @@ impl SyncSettings {
     pub fn is_unset(&self) -> bool {
         self.watched.is_none() && self.favorites.is_none() && self.unknown.is_empty()
     }
+}
+
+/// Longest accepted service base URL, in characters.
+pub const MAX_SERVICE_URL_CHARS: usize = 2048;
+
+/// Substrings that must never appear in a persisted service URL. They are the credential
+/// markers of [`crate::guard`] without its URL schemes, because these fields are URLs by
+/// design; the scheme is checked separately.
+const SERVICE_URL_SECRET_MARKERS: &[&str] = &[
+    "api_key=",
+    "apikey=",
+    "token=",
+    "password=",
+    "passwd=",
+    "secret=",
+    "auth=",
+    "authorization:",
+    "bearer ",
+];
+
+/// Non-secret base URLs for the companion media request services.
+///
+/// Only the service address belongs here. API keys are credentials and stay in the OS
+/// credential store; a URL that embeds one is refused on load and save. The section is
+/// omitted while every field is unset, so a version 3 document keeps its shape.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServiceUrlSettings {
+    /// Base URL of the Seerr request service, for example `https://seerr.example`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seerr_url: Option<String>,
+    /// Base URL of the Radarr movie manager.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radarr_url: Option<String>,
+    /// Base URL of the Sonarr series manager.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sonarr_url: Option<String>,
+    #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
+    pub unknown: toml::Table,
+}
+
+impl ServiceUrlSettings {
+    /// Every configured URL with its dotted field path, in document order.
+    pub fn entries(&self) -> [(&'static str, Option<&str>); 3] {
+        [
+            ("service_urls.seerr_url", self.seerr_url.as_deref()),
+            ("service_urls.radarr_url", self.radarr_url.as_deref()),
+            ("service_urls.sonarr_url", self.sonarr_url.as_deref()),
+        ]
+    }
+
+    /// Refuse a base URL that is not absolute `http`/`https` or that embeds credentials.
+    pub fn validate(&self) -> Result<(), SettingsError> {
+        for (field, url) in self.entries() {
+            if let Some(url) = url {
+                validate_service_base_url(field, url)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this section can be left out of the saved document.
+    pub fn is_unset(&self) -> bool {
+        self.seerr_url.is_none()
+            && self.radarr_url.is_none()
+            && self.sonarr_url.is_none()
+            && self.unknown.is_empty()
+    }
+}
+
+impl std::fmt::Debug for ServiceUrlSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A URL can carry credentials in userinfo or query text, so only its presence is shown.
+        formatter
+            .debug_struct("ServiceUrlSettings")
+            .field("seerr_url", &self.seerr_url.as_ref().map(|_| "<redacted>"))
+            .field(
+                "radarr_url",
+                &self.radarr_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "sonarr_url",
+                &self.sonarr_url.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Checks one service base URL: absolute `http`/`https`, a host, no userinfo, no query or
+/// fragment, and no credential text. The value is never echoed in the error.
+fn validate_service_base_url(field: &'static str, url: &str) -> Result<(), SettingsError> {
+    let invalid = |reason: &str| SettingsError::Invalid {
+        field,
+        reason: reason.to_owned(),
+    };
+    if url.is_empty() || url.chars().count() > MAX_SERVICE_URL_CHARS {
+        return Err(invalid("must be a base URL of at most 2048 characters"));
+    }
+    if url
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(rest) = lower.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        rest
+    } else {
+        return Err(invalid("must start with http:// or https://"));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err(invalid("must include a host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid("must not embed a user name or password"));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(invalid("must be a base URL without a query or fragment"));
+    }
+    if SERVICE_URL_SECRET_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return Err(invalid("must not embed an API key or token"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2759,5 +2995,144 @@ mod contrast_tests {
         assert_eq!(general.contrast, Some(ContrastLevel::from_percent(80)));
         general.set_contrast_level(ContrastLevel::DEFAULT);
         assert_eq!(general.contrast, None, "the default is an absent key");
+    }
+}
+
+#[cfg(test)]
+mod service_url_tests {
+    use super::{ServiceUrlSettings, Settings};
+    use crate::error::SettingsError;
+    use crate::store::{load_from_str, to_toml_string};
+
+    fn invalid_field(result: Result<impl std::fmt::Debug, SettingsError>) -> String {
+        match result {
+            Err(SettingsError::Invalid { field, .. }) => field.to_owned(),
+            other => panic!("expected an Invalid error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_document_without_the_section_defaults_every_url_to_none() {
+        let settings =
+            load_from_str("schema_version = 3\n[general]\nreduce_motion = false\n").expect("load");
+        assert_eq!(settings.service_urls, ServiceUrlSettings::default());
+        assert_eq!(settings.service_urls.seerr_url, None);
+        assert_eq!(settings.service_urls.radarr_url, None);
+        assert_eq!(settings.service_urls.sonarr_url, None);
+        assert!(settings.service_urls.is_unset());
+    }
+
+    #[test]
+    fn an_unset_section_is_omitted_so_a_default_document_keeps_its_shape() {
+        let text = to_toml_string(&Settings::default()).expect("default settings save");
+        assert!(!text.contains("service_urls"), "{text}");
+    }
+
+    #[test]
+    fn service_urls_round_trip_through_the_settings_store() {
+        let mut settings = Settings::default();
+        settings.service_urls.seerr_url = Some("https://seerr.example:5055".to_owned());
+        settings.service_urls.radarr_url = Some("http://127.0.0.1:7878".to_owned());
+        settings.service_urls.sonarr_url = Some("https://sonarr.example/tv".to_owned());
+
+        let text = to_toml_string(&settings).expect("service urls save");
+        assert!(text.contains("[service_urls]"), "{text}");
+        let loaded = load_from_str(&text).expect("service urls reload");
+        assert_eq!(loaded.service_urls, settings.service_urls);
+    }
+
+    #[test]
+    fn urls_with_embedded_credentials_are_refused_on_load_and_save() {
+        for bad in [
+            "https://user:pass@seerr.example",
+            "https://seerr.example/?api_key=abc",
+            "https://seerr.example/?apikey=abc",
+            "https://seerr.example/?token=abc",
+            "https://seerr.example/?auth=abc",
+        ] {
+            let text = format!("[service_urls]\nseerr_url = \"{bad}\"\n");
+            assert_eq!(
+                invalid_field(load_from_str(&text)),
+                "service_urls.seerr_url",
+                "{bad}"
+            );
+
+            let mut settings = Settings::default();
+            settings.service_urls.seerr_url = Some(bad.to_owned());
+            assert_eq!(
+                invalid_field(to_toml_string(&settings)),
+                "service_urls.seerr_url",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_absolute_http_and_https_base_urls_are_accepted() {
+        for good in [
+            "http://127.0.0.1:5055",
+            "https://seerr.example",
+            "https://seerr.example/jellyfin",
+            "HTTPS://Seerr.Example",
+        ] {
+            let mut settings = Settings::default();
+            settings.service_urls.seerr_url = Some(good.to_owned());
+            assert!(settings.service_urls.validate().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "seerr.example",
+            "ftp://seerr.example",
+            "https://",
+            "https://:5055",
+            "https://seerr.example/?page=2",
+            "https://seerr.example/#fragment",
+            "https://seerr example",
+        ] {
+            let mut settings = Settings::default();
+            settings.service_urls.seerr_url = Some(bad.to_owned());
+            assert_eq!(
+                invalid_field(settings.service_urls.validate()),
+                "service_urls.seerr_url",
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_a_service_url() {
+        let settings = ServiceUrlSettings {
+            seerr_url: Some("https://seerr.example/?api_key=sentinel-value".to_owned()),
+            radarr_url: Some("http://radarr.internal:7878".to_owned()),
+            sonarr_url: None,
+            unknown: toml::Table::new(),
+        };
+        let debug = format!("{settings:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        for needle in [
+            "seerr.example",
+            "radarr.internal",
+            "sentinel-value",
+            "http://",
+        ] {
+            assert!(!debug.contains(needle), "{debug} leaked {needle}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_inside_the_section_survive_a_round_trip() {
+        let loaded = load_from_str(
+            "[service_urls]\nseerr_url = \"https://seerr.example\"\nfuture_flag = true\n",
+        )
+        .expect("unknown service key loads");
+        assert_eq!(
+            loaded.service_urls.unknown.get("future_flag"),
+            Some(&toml::Value::Boolean(true))
+        );
+
+        let saved = to_toml_string(&loaded).expect("save with unknown service key");
+        assert!(saved.contains("future_flag = true"), "{saved}");
+        let reloaded = load_from_str(&saved).expect("reload with unknown service key");
+        assert_eq!(reloaded.service_urls, loaded.service_urls);
     }
 }

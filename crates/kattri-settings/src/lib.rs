@@ -45,11 +45,12 @@ pub use schema::{
     InputSettings, InterfaceLocale, InterfaceScale, InterfaceSize, LAYOUT_HEIGHT_PCT_DEFAULT,
     LAYOUT_HEIGHT_PCT_MAX, LAYOUT_HEIGHT_PCT_MIN, LOUDNESS_TARGET_LUFS_RANGE, LayoutHeightPercent,
     LibraryArtworkSize, LibraryLayout, LogDetail, MAX_SERIES_LANGUAGE_ENTRIES,
-    MAX_TITLE_STYLE_ENTRIES, MAX_TITLE_STYLE_ITEM_ID_CHARS, Passthrough, PlaybackSettings,
-    PluginSettings, READAHEAD_SECS_MAX, SCREENSAVER_IDLE_SECONDS_MAX, ScreenshotSettings,
-    SeriesLanguageSetting, Settings, SubtitleSettings, SyncMode, SyncSettings, ThemePreset,
-    TitleSubtitleStyleSetting, ToneMapping, TranscodePreferences, UpdateSettings, VideoSettings,
-    WindowGeometry, WindowSettings,
+    MAX_TITLE_STYLE_ENTRIES, MAX_TITLE_STYLE_ITEM_ID_CHARS, PIP_DEFAULT_HEIGHT, PIP_DEFAULT_WIDTH,
+    PIP_HEIGHT_MAX, PIP_HEIGHT_MIN, PIP_WIDTH_MAX, PIP_WIDTH_MIN, Passthrough, PipPlacementSetting,
+    PlaybackSettings, PluginSettings, READAHEAD_SECS_MAX, SCREENSAVER_IDLE_SECONDS_MAX,
+    ScreenshotSettings, SeriesLanguageSetting, Settings, SubtitleSettings, SyncMode, SyncSettings,
+    ThemePreset, TitleSubtitleStyleSetting, ToneMapping, TranscodePreferences, UpdateSettings,
+    VideoSettings, WindowGeometry, WindowSettings,
 };
 pub use store::{
     LoadWarning, load, load_from_str, load_from_str_with_report, load_with_report, save,

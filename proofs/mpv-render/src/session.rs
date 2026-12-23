@@ -290,6 +290,53 @@ impl Error for SubtitleSelectionError {
     }
 }
 
+/// The subtitle track mpv last selected and whether subtitles are shown.
+///
+/// Hiding flips mpv's `sub-visibility` only; `sid` keeps the track, so showing
+/// subtitles again reuses the open subtitle stream instead of rebuffering.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SubtitleVisibility {
+    selected_track: Option<i64>,
+    visible: bool,
+}
+
+impl SubtitleVisibility {
+    /// Record mpv's current subtitle track. A different track becomes the
+    /// selected track and is shown; the same track keeps the current
+    /// visibility choice. Returns whether the track changed.
+    pub fn observe_track(&mut self, track: Option<i64>) -> bool {
+        if track == self.selected_track {
+            return false;
+        }
+        self.selected_track = track;
+        self.visible = track.is_some();
+        true
+    }
+
+    /// The track kept selected while subtitles are hidden.
+    pub const fn selected_track(&self) -> Option<i64> {
+        self.selected_track
+    }
+
+    /// Whether subtitles are currently shown.
+    pub const fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// The visibility a toggle should write, or `None` when no track is selected.
+    pub const fn toggled(self) -> Option<bool> {
+        match self.selected_track {
+            Some(_) => Some(!self.visible),
+            None => None,
+        }
+    }
+
+    /// Commit a visibility write.
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PlaybackProperty {
     TimePosition,
@@ -736,6 +783,13 @@ impl MpvSession {
         let zero = subtitle_delay_argument(0.0)?;
         self.command(&["set", "sub-delay", &zero])
             .map_err(SubtitleDelayError::Mpv)
+    }
+
+    /// Queue the mpv `sub-visibility` flag. Hiding this way keeps the selected
+    /// track (`sid`) open, so showing subtitles again does not reopen the
+    /// subtitle stream or rebuffer. Does not wait for libmpv.
+    pub fn set_subtitle_visibility(&self, visible: bool) -> Result<CommandId, MpvError> {
+        self.command(&subtitle_visibility_arguments(visible))
     }
 
     /// Queue the primary subtitle offset as mpv `sub-delay` (M2-11). This is the one place the
@@ -1195,10 +1249,63 @@ mod subtitle_selection_tests {
             Err(SubtitleSelectionError::Rejected(_))
         ));
     }
+
+    #[test]
+    fn subtitle_visibility_writes_the_flag_without_touching_sid() {
+        assert_eq!(
+            subtitle_visibility_arguments(false),
+            ["set", "sub-visibility", "no"]
+        );
+        assert_eq!(
+            subtitle_visibility_arguments(true),
+            ["set", "sub-visibility", "yes"]
+        );
+    }
+
+    #[test]
+    fn subtitle_visibility_toggle_preserves_the_selected_track() {
+        let mut visibility = SubtitleVisibility::default();
+        assert_eq!(visibility.toggled(), None);
+        assert!(visibility.observe_track(Some(3)));
+        assert_eq!(visibility.toggled(), Some(false));
+        visibility.set_visible(false);
+        assert_eq!(visibility.selected_track(), Some(3));
+        assert!(!visibility.is_visible());
+    }
+
+    #[test]
+    fn selecting_a_new_subtitle_track_shows_subtitles() {
+        let mut visibility = SubtitleVisibility::default();
+        visibility.observe_track(Some(3));
+        visibility.set_visible(false);
+        assert!(visibility.observe_track(Some(5)));
+        assert_eq!(visibility.selected_track(), Some(5));
+        assert!(visibility.is_visible());
+    }
+
+    #[test]
+    fn hiding_then_showing_round_trips_without_reselecting_the_track() {
+        let mut visibility = SubtitleVisibility::default();
+        visibility.observe_track(Some(3));
+        let hidden = visibility.toggled();
+        assert_eq!(hidden, Some(false));
+        visibility.set_visible(false);
+        let shown = visibility.toggled();
+        assert_eq!(shown, Some(true));
+        visibility.set_visible(true);
+        assert_eq!(visibility.selected_track(), Some(3));
+        assert!(visibility.is_visible());
+    }
 }
 
 fn pause_command_arguments(paused: bool) -> [&'static str; 3] {
     ["set", "pause", if paused { "yes" } else { "no" }]
+}
+
+/// The `sub-visibility` write for one toggle. Hiding keeps `sid` selected, so
+/// the subtitle stream stays open and showing again does not rebuffer.
+fn subtitle_visibility_arguments(visible: bool) -> [&'static str; 3] {
+    ["set", "sub-visibility", if visible { "yes" } else { "no" }]
 }
 
 fn stop_speed_reset_arguments() -> [&'static str; 3] {

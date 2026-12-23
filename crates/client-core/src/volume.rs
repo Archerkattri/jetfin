@@ -79,6 +79,85 @@ pub fn step(volume: u32, notches: i32, max_percent: u32) -> u32 {
     u32::try_from(moved.min(u64::from(limit))).unwrap_or(limit)
 }
 
+/// A mouse-wheel delta as the UI reports it. Volume uses only the vertical axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelDelta {
+    pub horizontal: f32,
+    pub vertical: f32,
+}
+
+impl WheelDelta {
+    /// Whole vertical notches. Horizontal movement is ignored; fractional
+    /// trackpad deltas truncate toward zero and non-finite values count as zero.
+    pub fn vertical_notches(self) -> i32 {
+        if self.vertical.is_finite() {
+            self.vertical.trunc() as i32
+        } else {
+            0
+        }
+    }
+}
+
+/// Apply a mouse-wheel delta to the volume.
+///
+/// Only vertical notches count, each moves [`VOLUME_STEP_PERCENT`], and the
+/// result is clamped to `0..=effective_max(max_percent)`. A horizontal-only
+/// wheel leaves the volume unchanged.
+pub fn wheel_volume_step(volume: u32, wheel: WheelDelta, max_percent: u32) -> u32 {
+    step(volume, wheel.vertical_notches(), max_percent)
+}
+
+/// Points of smooth-scroll / trackpad travel that equal one volume notch.
+pub const WHEEL_POINTS_PER_NOTCH: f32 = 40.0;
+
+/// Unit reported by the windowing toolkit for a wheel event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelUnit {
+    /// Discrete mouse-wheel lines / notches.
+    Line,
+    /// Smooth-scroll points / logical pixels (for example trackpads).
+    Point,
+}
+
+/// Accumulates fractional vertical wheel travel across frames so small trackpad
+/// deltas do not each trigger a full [`VOLUME_STEP_PERCENT`] jump.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelAccumulator {
+    pending_notches: f32,
+}
+
+impl WheelAccumulator {
+    /// Convert a vertical wheel delta in `unit` into whole volume notches,
+    /// carrying the remainder into the next call. Horizontal and non-finite
+    /// values are ignored.
+    pub fn push(&mut self, delta: WheelDelta, unit: WheelUnit) -> i32 {
+        if !delta.vertical.is_finite() || delta.vertical == 0.0 {
+            return 0;
+        }
+        let notches = match unit {
+            WheelUnit::Line => delta.vertical,
+            WheelUnit::Point => delta.vertical / WHEEL_POINTS_PER_NOTCH,
+        };
+        // Reversing direction clears stale fractional travel so turning back feels immediate.
+        if (self.pending_notches > 0.0 && notches < 0.0)
+            || (self.pending_notches < 0.0 && notches > 0.0)
+        {
+            self.pending_notches = 0.0;
+        }
+        self.pending_notches += notches;
+        let whole = self.pending_notches.trunc() as i32;
+        if whole != 0 {
+            self.pending_notches -= whole as f32;
+        }
+        whole
+    }
+
+    /// Drop any accumulated fractional travel.
+    pub fn reset(&mut self) {
+        self.pending_notches = 0.0;
+    }
+}
+
 /// The smallest multiple of the step strictly above `value`.
 fn next_multiple_up(value: u32) -> u32 {
     (value / VOLUME_STEP_PERCENT + 1).saturating_mul(VOLUME_STEP_PERCENT)
@@ -191,5 +270,148 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wheel_steps_volume_five_percent_per_vertical_notch() {
+        let up = WheelDelta {
+            horizontal: 0.0,
+            vertical: 1.0,
+        };
+        let down = WheelDelta {
+            horizontal: 0.0,
+            vertical: -1.0,
+        };
+        assert_eq!(wheel_volume_step(100, up, 200), 105);
+        assert_eq!(wheel_volume_step(100, down, 200), 95);
+    }
+
+    #[test]
+    fn wheel_ignores_horizontal_scroll() {
+        let horizontal_only = WheelDelta {
+            horizontal: 3.0,
+            vertical: 0.0,
+        };
+        let mixed = WheelDelta {
+            horizontal: 3.0,
+            vertical: 1.0,
+        };
+        assert_eq!(wheel_volume_step(100, horizontal_only, 200), 100);
+        assert_eq!(wheel_volume_step(100, mixed, 200), 105);
+    }
+
+    #[test]
+    fn wheel_volume_clamps_to_zero_and_the_maximum() {
+        let up = WheelDelta {
+            horizontal: 0.0,
+            vertical: 2.0,
+        };
+        let down = WheelDelta {
+            horizontal: 0.0,
+            vertical: -2.0,
+        };
+        assert_eq!(wheel_volume_step(0, down, 200), 0);
+        assert_eq!(wheel_volume_step(5, down, 200), 0);
+        assert_eq!(wheel_volume_step(195, up, 200), 200);
+        assert_eq!(wheel_volume_step(100, up, 100), 100);
+        // A requested maximum above the boost cap still stops at the cap.
+        assert_eq!(wheel_volume_step(290, up, 400), 300);
+    }
+
+    #[test]
+    fn wheel_fractional_and_non_finite_deltas_do_not_move_volume() {
+        for vertical in [0.9, -0.9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let wheel = WheelDelta {
+                horizontal: 0.0,
+                vertical,
+            };
+            assert_eq!(wheel_volume_step(100, wheel, 200), 100, "{vertical}");
+        }
+    }
+
+    #[test]
+    fn wheel_accumulator_normalizes_points_and_resets_on_reversal() {
+        let mut acc = WheelAccumulator::default();
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: -1.0
+                },
+                WheelUnit::Point
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: -2.0
+                },
+                WheelUnit::Point
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: -37.0
+                },
+                WheelUnit::Point
+            ),
+            -1
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: -20.0
+                },
+                WheelUnit::Point
+            ),
+            0
+        );
+        // Reversing drops the stale -20pt remainder before accumulating positive travel.
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: 20.0
+                },
+                WheelUnit::Point
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: 20.0
+                },
+                WheelUnit::Point
+            ),
+            1
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 5.0,
+                    vertical: 0.0
+                },
+                WheelUnit::Line
+            ),
+            0
+        );
+        assert_eq!(
+            acc.push(
+                WheelDelta {
+                    horizontal: 0.0,
+                    vertical: f32::NAN
+                },
+                WheelUnit::Line
+            ),
+            0
+        );
     }
 }

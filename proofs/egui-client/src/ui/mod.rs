@@ -16,6 +16,7 @@ pub mod live_tv;
 mod local_playlist;
 mod localization;
 mod lyrics;
+pub(crate) mod media_requests;
 pub(crate) mod media_source;
 pub(crate) mod metadata_editor;
 pub mod music;
@@ -342,6 +343,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                 | Page::Dashboard
                 | Page::SyncPlay
                 | Page::Devices
+                | Page::Requests
                 | Page::Photos
         );
     if app.network_notice.is_some() && !showing_catalog_error_banner {
@@ -1741,6 +1743,15 @@ fn navigation_icon(painter: &egui::Painter, center: egui::Pos2, page: Page, colo
             outline([3.0, -2.0], [9.0, 8.0]);
             line([5.0, 5.0], [7.0, 5.0]);
         }
+        Page::Requests => {
+            // An inbox with a check: requests waiting to be managed.
+            outline([-9.0, -6.0], [9.0, 7.0]);
+            line([-9.0, -6.0], [-4.0, 1.0]);
+            line([-4.0, 1.0], [4.0, 1.0]);
+            line([4.0, 1.0], [9.0, -6.0]);
+            line([-3.0, 3.0], [-0.5, 5.0]);
+            line([-0.5, 5.0], [4.0, 0.0]);
+        }
         Page::Settings => {
             painter.circle_stroke(center, 5.5, stroke);
             painter.circle_stroke(center, 2.0, stroke);
@@ -2786,6 +2797,29 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     }
 }
 
+/// Requests & Manage: draw the pure view, then hand its intents to the worker.
+fn requests_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
+    if let Some(notice) = app.requests_notice.clone() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(notice).color(colors.muted).size(12.5));
+            if ui.button("Dismiss").clicked() {
+                app.requests_notice = None;
+            }
+        });
+        ui.add_space(theme::SPACE_XS);
+    }
+    if ui.button("Service Connections").clicked() {
+        settings::request_open_service_connections(ui.ctx());
+        app.navigation.page = Page::Settings;
+        return;
+    }
+    ui.add_space(theme::SPACE_XS);
+    let actions = media_requests::show(ui, &mut app.requests, colors);
+    // A tab or search change becomes one load; repeated frames are ignored.
+    app.load_requests_tab();
+    app.submit_media_requests(actions);
+}
+
 fn photos_page(ui: &mut egui::Ui, app: &mut KattriApp) {
     let mut visible_thumbnails = Vec::new();
     let folder_title = app
@@ -3019,6 +3053,10 @@ fn render_connected(
     }
     if app.navigation.page == Page::Devices {
         devices::show(ui, app, colors, gamepad_actions);
+        return;
+    }
+    if app.navigation.page == Page::Requests {
+        requests_page(ui, app, colors);
         return;
     }
     if app.navigation.page == Page::Photos {
@@ -3491,6 +3529,7 @@ fn render_connected(
             | Page::Dashboard
             | Page::SyncPlay
             | Page::Devices
+            | Page::Requests
             | Page::Settings => |_| false,
         }
     };
@@ -7078,6 +7117,7 @@ fn library_page_shown(page: Page, collection_types: Option<&[Option<&str>]>) -> 
         | Page::Dashboard
         | Page::SyncPlay
         | Page::Devices
+        | Page::Requests
         | Page::Settings => true,
     }
 }

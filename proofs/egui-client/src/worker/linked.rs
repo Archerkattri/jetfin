@@ -25,9 +25,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use kattri_client_core::linked_scope::{
-    IngestOutcome, IngestRejection, LinkedServers, MediaCopy, MediaKind, MergeIndex, ProfileKey,
-    ProviderIds, ScopeBoundary, ScopeError, ScopeRejection, ScopeTag, ScopedItemId,
-    ServerConnection, ServerKey, UserDataSnapshot,
+    IngestOutcome, IngestRejection, LinkedServers, MAX_TITLE_CHARS, MediaCopy, MediaKind,
+    MergeIndex, MergedGroup, MutationOutcome, ProfileKey, ProviderIds, ScopeBoundary, ScopeError,
+    ScopeRejection, ScopeTag, ScopedItemId, ServerConnection, ServerKey, SkipReason, SyncRejection,
+    UserDataIntent, UserDataKind, UserDataSnapshot, plan_user_data_sync,
+};
+use kattri_client_core::sync_fanout::{
+    ServerSyncEntry, ServerSyncStatus, SyncFanoutPlan, SyncFanoutSummary, plan_sync_fanout,
+    policy_from_settings,
+};
+use kattri_settings::SyncSettings;
+
+use super::linked_sync_executor::{
+    CROSS_SERVER_WRITES_ENABLED, PlannedSyncWrite, SyncFailure, SyncServerAddress, SyncSkipReason,
+    SyncTarget, SyncTargetRequest, SyncTargetResult, SyncWriteExecutor, SyncWriteSummary,
 };
 
 /// Most servers one linked read fans out to. Matches the linked-server bound.
@@ -458,6 +469,8 @@ pub enum LinkedError {
     ServerUnsigned { server: ServerKey },
     /// The server is linked but not online, so it may not receive a mutation.
     ServerNotOnline { server: ServerKey },
+    /// The server is linked but has no saved address to route a request to.
+    ServerNoAddress { server: ServerKey },
     /// The reply's tag is not the one issued for this server.
     StaleTag { server: ServerKey },
     /// The reply claims one server and carries another server's work.
@@ -506,6 +519,9 @@ impl fmt::Display for LinkedError {
             }
             Self::ServerNotOnline { server } => {
                 write!(formatter, "server {server} is not online")
+            }
+            Self::ServerNoAddress { server } => {
+                write!(formatter, "server {server} has no saved address")
             }
             Self::StaleTag { server } => {
                 write!(formatter, "reply for server {server} carries an old tag")
@@ -737,6 +753,446 @@ impl LinkedRoute {
     }
 }
 
+/// A playable merged item handed to the server that owns it.
+///
+/// The request carries identifiers only: the owning server key, that server's
+/// item id and the display title. It holds no URL, token or session text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedPlayRequest {
+    server: ServerKey,
+    item_id: String,
+    title: String,
+}
+
+impl LinkedPlayRequest {
+    pub fn server(&self) -> &ServerKey {
+        &self.server
+    }
+
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+}
+
+/// One watched/favorite change made on the active server, fanned out to the
+/// other explicitly linked servers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedSyncDispatch {
+    kind: UserDataKind,
+    origin: ServerKey,
+    item: ScopedItemId,
+    desired: bool,
+    plan: SyncFanoutPlan,
+    targets: Vec<ServerKey>,
+}
+
+impl LinkedSyncDispatch {
+    pub fn kind(&self) -> UserDataKind {
+        self.kind
+    }
+
+    pub fn origin(&self) -> &ServerKey {
+        &self.origin
+    }
+
+    pub fn item(&self) -> &ScopedItemId {
+        &self.item
+    }
+
+    pub fn desired(&self) -> bool {
+        self.desired
+    }
+
+    /// The other linked servers this change must be written to, in link order.
+    ///
+    /// The origin is excluded and every server appears once. The list is
+    /// bounded by the linked-server limit.
+    pub fn targets(&self) -> &[ServerKey] {
+        &self.targets
+    }
+
+    pub fn plan(&self) -> &SyncFanoutPlan {
+        &self.plan
+    }
+
+    /// Fold one server result into its row.
+    ///
+    /// Returns the row's new status, or `None` when the result is for another
+    /// action, an unknown server or a row that already has a result.
+    pub fn record(&mut self, outcome: &MutationOutcome) -> Option<ServerSyncStatus> {
+        if !self.plan.record(outcome) {
+            return None;
+        }
+        let server = match outcome {
+            MutationOutcome::Applied { server, .. }
+            | MutationOutcome::Failed { server, .. }
+            | MutationOutcome::Skipped { server, .. } => server,
+        };
+        self.plan.entry(server).map(ServerSyncEntry::status)
+    }
+
+    /// Whether every fan-out target has a result. The origin's own write is
+    /// reported by the caller, so it is not required here.
+    pub fn is_finished(&self) -> bool {
+        self.targets.iter().all(|server| {
+            self.plan
+                .entry(server)
+                .is_none_or(|entry| !entry.status().is_planned())
+        })
+    }
+
+    pub fn summary(&self) -> SyncFanoutSummary {
+        self.plan.summary()
+    }
+
+    pub fn summary_line(&self) -> String {
+        self.plan.summary_line()
+    }
+
+    /// The display scope of this dispatch, without the origin row.
+    pub fn scope(&self) -> LinkedSyncScope {
+        LinkedSyncScope::from_plan(self.kind, &self.origin, &self.plan)
+    }
+}
+
+/// What one sync switch covers right now, for the page description.
+///
+/// Counts are for the other linked servers only: the active server is the
+/// origin and is always written by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedSyncScope {
+    kind: UserDataKind,
+    origin: Option<ServerKey>,
+    planned: usize,
+    completed: usize,
+    failed: usize,
+    skipped: usize,
+    disabled: usize,
+}
+
+impl LinkedSyncScope {
+    fn empty(kind: UserDataKind) -> Self {
+        Self {
+            kind,
+            origin: None,
+            planned: 0,
+            completed: 0,
+            failed: 0,
+            skipped: 0,
+            disabled: 0,
+        }
+    }
+
+    fn from_plan(kind: UserDataKind, origin: &ServerKey, plan: &SyncFanoutPlan) -> Self {
+        let mut scope = Self {
+            origin: Some(origin.clone()),
+            ..Self::empty(kind)
+        };
+        for entry in plan.entries() {
+            if entry.is_origin() {
+                continue;
+            }
+            match entry.status() {
+                ServerSyncStatus::Disabled => scope.disabled += 1,
+                ServerSyncStatus::Skipped(_) => scope.skipped += 1,
+                ServerSyncStatus::Planned => scope.planned += 1,
+                ServerSyncStatus::Ok => scope.completed += 1,
+                ServerSyncStatus::Failed => scope.failed += 1,
+            }
+        }
+        scope
+    }
+
+    pub fn kind(&self) -> UserDataKind {
+        self.kind
+    }
+
+    pub fn origin(&self) -> Option<&ServerKey> {
+        self.origin.as_ref()
+    }
+
+    pub fn planned(&self) -> usize {
+        self.planned
+    }
+
+    pub fn completed(&self) -> usize {
+        self.completed
+    }
+
+    pub fn failed(&self) -> usize {
+        self.failed
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    pub fn disabled(&self) -> usize {
+        self.disabled
+    }
+
+    /// One bounded line describing the planned and completed scope.
+    pub fn label(&self) -> String {
+        let kind = match self.kind {
+            UserDataKind::Watched => "Watched",
+            UserDataKind::Favorite => "Favorites",
+        };
+        match self.origin {
+            None => format!("{kind}: no active linked server, so nothing is planned."),
+            Some(_) => format!(
+                "{kind}: {} planned, {} completed, {} failed, {} skipped, {} disabled on other linked servers.",
+                self.planned, self.completed, self.failed, self.skipped, self.disabled
+            ),
+        }
+    }
+}
+
+/// What one recorded target result did to a dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkedSyncRecord {
+    /// The result belongs to this dispatch and was stored.
+    Accepted {
+        write: PlannedSyncWrite,
+        outcome: Result<(), SyncFailure>,
+    },
+    /// This target already has a final result.
+    Duplicate,
+    /// The server is not part of this dispatch.
+    UnknownTarget,
+    /// The target's session generation moved on.
+    StaleGeneration,
+    /// The dispatch belongs to another profile.
+    StaleProfile,
+    /// The result belongs to another request id.
+    StaleRequest,
+}
+
+/// One bounded cross-server watched/favorite write batch.
+///
+/// Built only after the origin write succeeded. It carries the verified
+/// equivalent item id per target (from the merged group, never the origin id),
+/// the target session generation the plan was made under, and the per-target
+/// routing the worker needs. Results are accepted once per target and only for
+/// the same request, profile and generation.
+#[derive(Clone, Debug)]
+pub(crate) struct LinkedSyncWriteDispatch {
+    request_id: u64,
+    profile: ProfileKey,
+    origin: ServerKey,
+    origin_item_id: String,
+    kind: UserDataKind,
+    desired: bool,
+    opted_in: bool,
+    gate_enabled: bool,
+    targets: BTreeMap<ServerKey, SyncTargetRequest>,
+    results: BTreeMap<ServerKey, (SyncTargetResult, u8)>,
+    skipped: Vec<(ServerKey, SyncSkipReason)>,
+    names: BTreeMap<ServerKey, String>,
+}
+
+impl LinkedSyncWriteDispatch {
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    pub fn profile(&self) -> &ProfileKey {
+        &self.profile
+    }
+
+    pub fn origin(&self) -> &ServerKey {
+        &self.origin
+    }
+
+    pub fn origin_item_id(&self) -> &str {
+        &self.origin_item_id
+    }
+
+    pub fn kind(&self) -> UserDataKind {
+        self.kind
+    }
+
+    pub fn desired(&self) -> bool {
+        self.desired
+    }
+
+    /// Whether the user explicitly turned this sync switch on.
+    pub fn opted_in(&self) -> bool {
+        self.opted_in
+    }
+
+    /// Whether the production write gate was open when this was planned.
+    pub fn gate_enabled(&self) -> bool {
+        self.gate_enabled
+    }
+
+    pub fn target_count(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub fn has_writes(&self) -> bool {
+        !self.targets.is_empty()
+    }
+
+    pub fn skipped(&self) -> &[(ServerKey, SyncSkipReason)] {
+        &self.skipped
+    }
+
+    /// The per-target work for the worker, in server order.
+    pub fn requests(&self) -> Vec<SyncTargetRequest> {
+        self.targets.values().cloned().collect()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.targets
+            .keys()
+            .all(|server| self.results.contains_key(server))
+    }
+
+    pub fn pending(&self) -> usize {
+        self.targets.len().saturating_sub(self.results.len())
+    }
+
+    /// Record one worker result after re-checking every scope component.
+    pub fn record_result(
+        &mut self,
+        request_id: u64,
+        profile: &ProfileKey,
+        server: &ServerKey,
+        generation: u64,
+        result: SyncTargetResult,
+        attempts: u8,
+    ) -> LinkedSyncRecord {
+        if request_id != self.request_id {
+            return LinkedSyncRecord::StaleRequest;
+        }
+        if profile != &self.profile {
+            return LinkedSyncRecord::StaleProfile;
+        }
+        let Some(target) = self.targets.get(server) else {
+            return LinkedSyncRecord::UnknownTarget;
+        };
+        if target.generation() != generation {
+            return LinkedSyncRecord::StaleGeneration;
+        }
+        if self.results.contains_key(server) {
+            return LinkedSyncRecord::Duplicate;
+        }
+        self.results.insert(server.clone(), (result, attempts));
+        LinkedSyncRecord::Accepted {
+            write: PlannedSyncWrite {
+                origin: self.origin.clone(),
+                target: server.clone(),
+                kind: self.kind,
+                target_item_id: target.target_item_id().to_owned(),
+                desired: self.desired,
+                expected_generation: generation,
+            },
+            outcome: match result {
+                SyncTargetResult::Applied => Ok(()),
+                SyncTargetResult::Failed(failure) => Err(failure),
+            },
+        }
+    }
+
+    /// An honest, bounded line for the user. Names are the profile's own
+    /// server display names, already length- and control-checked.
+    pub fn summary_line(&self) -> String {
+        let action = match self.kind {
+            UserDataKind::Watched => "Watched",
+            UserDataKind::Favorite => "Favorites",
+        };
+        if self.targets.is_empty() {
+            return format!("{action}: no other linked server was changed.");
+        }
+        let applied = self
+            .results
+            .values()
+            .filter(|(result, _)| *result == SyncTargetResult::Applied)
+            .count();
+        let failed: Vec<&ServerKey> = self
+            .results
+            .iter()
+            .filter_map(|(server, (result, _))| result.failure().map(|_| server))
+            .collect();
+        let pending = self.pending();
+        let mut line = format!("{action}: {applied} updated");
+        if !failed.is_empty() {
+            line.push_str(&format!(", {} failed", failed.len()));
+        }
+        if pending > 0 {
+            line.push_str(&format!(", {pending} not confirmed"));
+        }
+        line.push('.');
+        if !failed.is_empty() {
+            line.push_str(" Failed:");
+            for (index, server) in failed.iter().enumerate() {
+                let name = self
+                    .names
+                    .get(*server)
+                    .map(String::as_str)
+                    .unwrap_or("linked server");
+                if index > 0 {
+                    line.push(',');
+                }
+                line.push(' ');
+                line.push_str(name);
+                if let Some((_, (result, attempts))) =
+                    self.results.iter().find(|(key, _)| key == server)
+                    && let Some(failure) = result.failure()
+                {
+                    line.push_str(&format!(
+                        " ({}, {} attempt{})",
+                        failure.label(),
+                        attempts,
+                        if *attempts == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+        }
+        if !failed.is_empty() || pending > 0 {
+            line.push_str(" Unconfirmed servers were left unchanged.");
+        }
+        line
+    }
+
+    /// Why nothing was sent, when nothing was.
+    pub fn notice(&self) -> Option<String> {
+        if self
+            .skipped
+            .iter()
+            .any(|(_, reason)| *reason == SyncSkipReason::ProductionGateDisabled)
+        {
+            return Some(
+                "Cross-server sync is paused until isolated two-server validation.".to_owned(),
+            );
+        }
+        if !self.opted_in {
+            return Some("Cross-server sync is off for this profile.".to_owned());
+        }
+        if self.skipped.is_empty() {
+            return None;
+        }
+        let mut line = String::from("Cross-server sync skipped:");
+        for (index, (server, reason)) in self.skipped.iter().enumerate() {
+            let name = self
+                .names
+                .get(server)
+                .map(String::as_str)
+                .unwrap_or("linked server");
+            line.push_str(if index == 0 { " " } else { ", " });
+            line.push_str(name);
+            line.push_str(" (");
+            line.push_str(reason.label());
+            line.push(')');
+        }
+        Some(line)
+    }
+}
+
 /// One request still waiting for at least one server.
 #[derive(Clone, Debug)]
 struct PendingRead {
@@ -774,6 +1230,8 @@ pub struct LinkedApp {
     /// Newest request per read kind. One search box means a new term replaces
     /// the previous search even when the text differs.
     latest: BTreeMap<LinkedReadKind, u64>,
+    /// Cross-server write state: gate, duplicate suppression and per-target results.
+    sync_executor: SyncWriteExecutor,
     generation: u64,
     now_tick: u64,
 }
@@ -789,6 +1247,7 @@ impl LinkedApp {
             containers: BTreeSet::new(),
             pending: BTreeMap::new(),
             latest: BTreeMap::new(),
+            sync_executor: SyncWriteExecutor::new(),
             generation: 0,
             now_tick: 0,
         }
@@ -834,6 +1293,8 @@ impl LinkedApp {
             self.addresses.clear();
             self.saved_scopes.clear();
             self.containers.clear();
+            // Confirmed writes are scope-bound; a new profile must not inherit them.
+            self.sync_executor = SyncWriteExecutor::new();
             // Pending reads stay so a late reply is refused with the precise
             // scope reason instead of an unknown-request error. They are
             // bounded and the oldest is dropped by the next read.
@@ -897,6 +1358,7 @@ impl LinkedApp {
         self.pending.clear();
         self.latest.clear();
         self.clear_results();
+        self.sync_executor = SyncWriteExecutor::new();
         for entry in self.links.entries().to_vec() {
             let _ = self
                 .links
@@ -911,6 +1373,7 @@ impl LinkedApp {
         let _ = self
             .links
             .set_connection(server, ServerConnection::SignInRequired);
+        self.sync_executor = SyncWriteExecutor::new();
         for read in self.pending.values_mut() {
             read.pending.remove(server);
         }
@@ -927,6 +1390,7 @@ impl LinkedApp {
         self.addresses.remove(server);
         self.saved_scopes.remove(server);
         self.containers.retain(|item| item.server() != server);
+        self.sync_executor = SyncWriteExecutor::new();
         self.index.retain_linked(&self.links);
         for read in self.pending.values_mut() {
             read.expected.remove(server);
@@ -1452,6 +1916,307 @@ impl LinkedApp {
         self.authorize(primary.item(), origin)
     }
 
+    /// Build the owner-bound play handoff for one merged item.
+    ///
+    /// `origin` is the server of the open linked library, when there is one: a
+    /// row scoped to another server is a crossed result and is refused. The
+    /// owning server must still be linked with a live session, be online and
+    /// have a saved address. The request carries only identifiers.
+    pub fn begin_playback(
+        &self,
+        item: &ScopedItemId,
+        title: &str,
+        origin: Option<&ServerKey>,
+    ) -> Result<LinkedPlayRequest, LinkedError> {
+        if let Some(origin) = origin
+            && origin != item.server()
+        {
+            return Err(LinkedError::CrossedServer {
+                expected: item.server().clone(),
+                received: origin.clone(),
+            });
+        }
+        self.authorize(item, item.server())?;
+        if !self.addresses.contains_key(item.server()) {
+            return Err(LinkedError::ServerNoAddress {
+                server: item.server().clone(),
+            });
+        }
+        let title = title.trim();
+        if title.chars().count() > MAX_TITLE_CHARS || title.chars().any(char::is_control) {
+            return Err(LinkedError::InvalidItem);
+        }
+        Ok(LinkedPlayRequest {
+            server: item.server().clone(),
+            item_id: item.item().to_owned(),
+            title: title.to_owned(),
+        })
+    }
+
+    /// Plan one watched/favorite change made on the active server.
+    ///
+    /// The origin is written by the caller. The returned dispatch names only
+    /// the other explicitly linked servers the persisted switch allows: the
+    /// plan is built from `self.links`, so an unlinked server can never be a
+    /// target, and the origin is removed and de-duplicated explicitly.
+    pub fn begin_sync(
+        &self,
+        settings: &SyncSettings,
+        kind: UserDataKind,
+        item: &ScopedItemId,
+        desired: bool,
+    ) -> Result<LinkedSyncDispatch, LinkedError> {
+        let origin = self
+            .links
+            .active()
+            .cloned()
+            .ok_or(LinkedError::NotSignedIn)?;
+        if item.server() != &origin {
+            return Err(LinkedError::CrossedServer {
+                expected: origin,
+                received: item.server().clone(),
+            });
+        }
+        if !self.boundary.has_session(&origin) {
+            return Err(LinkedError::ServerUnsigned { server: origin });
+        }
+        let plan = plan_sync_fanout(settings, &self.links, kind, &origin);
+        let mut seen = BTreeSet::new();
+        let targets = plan
+            .planned()
+            .filter(|server| *server != &origin)
+            .filter(|server| seen.insert((*server).clone()))
+            .cloned()
+            .collect();
+        Ok(LinkedSyncDispatch {
+            kind,
+            origin,
+            item: item.clone(),
+            desired,
+            plan,
+            targets,
+        })
+    }
+
+    /// Plan one cross-server write for a merged item after the origin write
+    /// succeeded. Production uses the disabled gate; `with_gate` is the seam
+    /// the isolated two-server checks drive.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_sync_write(
+        &mut self,
+        request_id: u64,
+        settings: &SyncSettings,
+        kind: UserDataKind,
+        group: &MergedGroup,
+        source: &ScopedItemId,
+        desired: bool,
+        origin_confirmed: bool,
+    ) -> Result<LinkedSyncWriteDispatch, LinkedError> {
+        self.begin_sync_write_with_gate(
+            request_id,
+            settings,
+            kind,
+            group,
+            source,
+            desired,
+            origin_confirmed,
+            CROSS_SERVER_WRITES_ENABLED,
+        )
+    }
+
+    /// The gate-explicit seam for isolated two-server checks. Production must
+    /// call [`Self::begin_sync_write`], whose gate is `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_sync_write_with_gate(
+        &mut self,
+        request_id: u64,
+        settings: &SyncSettings,
+        kind: UserDataKind,
+        group: &MergedGroup,
+        source: &ScopedItemId,
+        desired: bool,
+        origin_confirmed: bool,
+        gate_enabled: bool,
+    ) -> Result<LinkedSyncWriteDispatch, LinkedError> {
+        let profile = self.index.profile().clone();
+        let Some(boundary_profile) = self.boundary.profile().cloned() else {
+            return Err(LinkedError::NotSignedIn);
+        };
+        if boundary_profile != profile
+            || group.profile() != &profile
+            || self.links.profile() != &profile
+        {
+            return Err(LinkedError::StaleScope(ScopeRejection::Profile {
+                issued: group.profile().clone(),
+                current: self.boundary.profile().cloned(),
+            }));
+        }
+        let origin = self
+            .links
+            .active()
+            .cloned()
+            .ok_or(LinkedError::NotSignedIn)?;
+        if source.server() != &origin {
+            return Err(LinkedError::CrossedServer {
+                expected: origin.clone(),
+                received: source.server().clone(),
+            });
+        }
+        if !self.boundary.has_session(&origin) {
+            return Err(LinkedError::ServerUnsigned {
+                server: origin.clone(),
+            });
+        }
+        let intent = UserDataIntent::new(kind, source.clone(), desired);
+        let policy = policy_from_settings(settings);
+        let planned =
+            plan_user_data_sync(&self.boundary, &self.links, &policy, group, &intent, false);
+        if let Some(rejection) = planned.rejection() {
+            return Err(match rejection {
+                SyncRejection::SignedOut => LinkedError::NotSignedIn,
+                SyncRejection::ProfileMismatch => {
+                    LinkedError::StaleScope(ScopeRejection::Profile {
+                        issued: group.profile().clone(),
+                        current: self.boundary.profile().cloned(),
+                    })
+                }
+                SyncRejection::SourceNotInGroup => LinkedError::InvalidItem,
+                SyncRejection::SourceServerMismatch => LinkedError::CrossedServer {
+                    expected: origin.clone(),
+                    received: source.server().clone(),
+                },
+                SyncRejection::StaleSource => LinkedError::StaleScope(ScopeRejection::Server {
+                    issued: source.server().clone(),
+                }),
+            });
+        }
+        // Explicit opt-in: an unset switch keeps its page default for display,
+        // but a cross-server write needs the user's stored `true`.
+        let opted_in = match kind {
+            UserDataKind::Watched => settings.watched() == Some(true),
+            UserDataKind::Favorite => settings.favorites() == Some(true),
+        };
+        let mut targets = Vec::new();
+        let mut generations = BTreeMap::new();
+        let mut routes = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for mutation in planned.mutations() {
+            let server = mutation.server().clone();
+            if server == origin {
+                continue;
+            }
+            let generation = mutation.target().epoch().get();
+            if self.boundary.epoch_for(&server) != Some(mutation.target().epoch()) {
+                skipped.push((server, SyncSkipReason::StaleSessionGeneration));
+                continue;
+            }
+            let Some(address) = self.addresses.get(&server) else {
+                skipped.push((server, SyncSkipReason::NoAddress));
+                continue;
+            };
+            let address =
+                SyncServerAddress::new(address.server_url(), address.allow_insecure_remote_http())
+                    .map_err(|_| LinkedError::InvalidTarget)?;
+            let saved_scope = self
+                .saved_scopes
+                .get(&server)
+                .cloned()
+                .unwrap_or_else(|| saved_scope_for(&profile));
+            let request = SyncTargetRequest::new(
+                request_id,
+                profile.clone(),
+                origin.clone(),
+                source.item(),
+                kind,
+                desired,
+                server.clone(),
+                mutation.item().item(),
+                generation,
+                mutation.target().clone(),
+                address,
+                &saved_scope,
+            )
+            .map_err(|_| LinkedError::InvalidTarget)?;
+            routes.insert(server.clone(), request);
+            generations.insert(server.clone(), generation);
+            targets.push(SyncTarget {
+                server,
+                // The merged group is the proof: this is the copy's own id on
+                // that server, never the origin id.
+                equivalent_item_id: Some(mutation.item().item().to_owned()),
+                authenticated: true,
+                session_generation: generation,
+            });
+        }
+        for skip in planned.skipped() {
+            skipped.push((skip.server().clone(), map_plan_skip(skip.reason())));
+        }
+        let plan = self.sync_executor.plan_with_gate(
+            gate_enabled,
+            &origin,
+            origin_confirmed,
+            opted_in,
+            kind,
+            desired,
+            &generations,
+            &targets,
+        );
+        let mut dispatched = BTreeMap::new();
+        for write in &plan.writes {
+            if let Some(request) = routes.remove(&write.target) {
+                dispatched.insert(write.target.clone(), request);
+            }
+        }
+        skipped.extend(plan.skipped);
+        let names = self
+            .links
+            .entries()
+            .iter()
+            .map(|entry| (entry.server().clone(), entry.display_name().to_owned()))
+            .collect();
+        Ok(LinkedSyncWriteDispatch {
+            request_id,
+            profile,
+            origin,
+            origin_item_id: source.item().to_owned(),
+            kind,
+            desired,
+            opted_in,
+            gate_enabled,
+            targets: dispatched,
+            results: BTreeMap::new(),
+            skipped,
+            names,
+        })
+    }
+
+    /// Fold one worker result into the executor's duplicate and retry state.
+    pub(crate) fn record_sync_write(
+        &mut self,
+        write: PlannedSyncWrite,
+        outcome: Result<(), String>,
+    ) -> SyncWriteSummary {
+        self.sync_executor.record_results(vec![(write, outcome)])
+    }
+
+    /// Forget duplicate suppression after a batch was abandoned. Writes are
+    /// idempotent absolute state, so a later duplicate is safe; a stuck
+    /// in-flight entry would suppress a needed retry forever.
+    pub(crate) fn reset_sync_executor(&mut self) {
+        self.sync_executor = SyncWriteExecutor::new();
+    }
+
+    /// Resolve one switch's current fan-out scope for the page description.
+    pub fn sync_scope(&self, settings: &SyncSettings, kind: UserDataKind) -> LinkedSyncScope {
+        match self.links.active() {
+            Some(origin) => {
+                let plan = plan_sync_fanout(settings, &self.links, kind, origin);
+                LinkedSyncScope::from_plan(kind, origin, &plan)
+            }
+            None => LinkedSyncScope::empty(kind),
+        }
+    }
+
     /// Route a group to a specific copy, for a badge press.
     pub fn route_copy(&self, copy: &MediaCopy) -> Result<LinkedRoute, LinkedError> {
         self.route_item(copy.item())
@@ -1467,6 +2232,22 @@ fn linked_entry(
         .map_err(LinkedError::Invalid)
 }
 
+/// Fold a planner skip into the executor's fixed skip vocabulary.
+fn map_plan_skip(reason: SkipReason) -> SyncSkipReason {
+    match reason {
+        SkipReason::SyncDisabled => SyncSkipReason::NotOptedIn,
+        SkipReason::NotTargeted => SyncSkipReason::NotTargeted,
+        SkipReason::NotLinked => SyncSkipReason::TargetNotAuthenticated,
+        SkipReason::Offline => SyncSkipReason::Offline,
+        SkipReason::ConnectionUnknown => SyncSkipReason::ConnectionUnknown,
+        SkipReason::SignInRequired => SyncSkipReason::SignInRequired,
+        SkipReason::AlreadyInState => SyncSkipReason::AlreadyInState,
+        SkipReason::Duplicate => SyncSkipReason::DuplicateWrite,
+        SkipReason::StaleSession => SyncSkipReason::StaleSession,
+        SkipReason::PlanLimit => SyncSkipReason::PlanLimit,
+    }
+}
+
 /// The saved sign-in scope for a profile. The worker appends the server id and
 /// origin binding when it builds the credential key.
 pub fn saved_scope_for(profile: &ProfileKey) -> String {
@@ -1476,7 +2257,7 @@ pub fn saved_scope_for(profile: &ProfileKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kattri_client_core::linked_scope::{GroupKey, ProviderKind};
+    use kattri_client_core::linked_scope::{GroupKey, MutationFailure, ProviderKind};
 
     const GUID_A: &str = "11111111-2222-4333-8444-555555555555";
     const GUID_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -2372,5 +3153,370 @@ mod tests {
             .is_err()
         );
         assert!(app.groups().is_empty());
+    }
+
+    fn sync_item(server: &ServerKey, id: &str) -> ScopedItemId {
+        ScopedItemId::new(server.clone(), id).expect("scoped item")
+    }
+
+    fn applied(server: &ServerKey, kind: UserDataKind) -> MutationOutcome {
+        MutationOutcome::Applied {
+            server: server.clone(),
+            item: sync_item(server, "item-1"),
+            kind,
+            state: UserDataSnapshot::new(true, true),
+        }
+    }
+
+    #[test]
+    fn a_watched_mutation_plans_only_the_other_linked_servers() {
+        let (a, b, c) = (server(GUID_A), server(GUID_B), server(GUID_C));
+        let mut app = signed_in_app(&[&a, &b]);
+        app.set_active(&a).expect("active");
+        let item = sync_item(&a, "item-1");
+        let dispatch = app
+            .begin_sync(&SyncSettings::default(), UserDataKind::Watched, &item, true)
+            .expect("dispatch");
+        assert_eq!(dispatch.origin(), &a);
+        assert_eq!(dispatch.item(), &item);
+        assert!(dispatch.desired());
+        assert_eq!(dispatch.targets().to_vec(), vec![b.clone()]);
+        assert!(!dispatch.targets().contains(&a), "origin is excluded");
+        assert!(
+            !dispatch.targets().contains(&c),
+            "an unlinked server is never a target"
+        );
+        assert_eq!(dispatch.scope().planned(), 1);
+        assert_eq!(dispatch.scope().completed(), 0);
+        assert_eq!(
+            dispatch.summary().planned,
+            2,
+            "the plan still shows the origin row"
+        );
+    }
+
+    #[test]
+    fn a_favorite_toggle_respects_its_own_switch() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        app.set_active(&a).expect("active");
+        let item = sync_item(&a, "item-1");
+        let mut settings = SyncSettings::default();
+        settings.set_watched(false);
+        settings.set_favorites(true);
+
+        let watched = app
+            .begin_sync(&settings, UserDataKind::Watched, &item, true)
+            .expect("watched");
+        assert!(watched.targets().is_empty(), "watched switch is off");
+        let favorite = app
+            .begin_sync(&settings, UserDataKind::Favorite, &item, true)
+            .expect("favorite");
+        assert_eq!(favorite.targets().to_vec(), vec![b.clone()]);
+
+        // Mirror: favorites off, watched on.
+        settings.set_watched(true);
+        settings.set_favorites(false);
+        let watched = app
+            .begin_sync(&settings, UserDataKind::Watched, &item, true)
+            .expect("watched");
+        assert_eq!(watched.targets().to_vec(), vec![b]);
+        let favorite = app
+            .begin_sync(&settings, UserDataKind::Favorite, &item, true)
+            .expect("favorite");
+        assert!(favorite.targets().is_empty(), "favorite switch is off");
+    }
+
+    #[test]
+    fn an_unlinked_server_is_never_targeted_and_cannot_record() {
+        let (a, b, c) = (server(GUID_A), server(GUID_B), server(GUID_C));
+        let mut app = signed_in_app(&[&a, &b]);
+        app.set_active(&a).expect("active");
+        let item = sync_item(&a, "item-1");
+        let mut dispatch = app
+            .begin_sync(&SyncSettings::default(), UserDataKind::Watched, &item, true)
+            .expect("dispatch");
+        assert!(dispatch.plan().entry(&c).is_none());
+        assert_eq!(
+            dispatch.record(&applied(&c, UserDataKind::Watched)),
+            None,
+            "a server outside the linked plan is refused"
+        );
+
+        app.unlink(&b).expect("unlink");
+        let dispatch = app
+            .begin_sync(&SyncSettings::default(), UserDataKind::Watched, &item, true)
+            .expect("dispatch");
+        assert!(dispatch.targets().is_empty());
+        assert_eq!(dispatch.scope().planned(), 0);
+    }
+
+    #[test]
+    fn recorded_outcomes_fold_into_the_dispatch() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        app.set_active(&a).expect("active");
+        let item = sync_item(&a, "item-1");
+        let mut dispatch = app
+            .begin_sync(&SyncSettings::default(), UserDataKind::Watched, &item, true)
+            .expect("dispatch");
+        assert!(!dispatch.is_finished());
+
+        let ok = applied(&b, UserDataKind::Watched);
+        assert_eq!(dispatch.record(&ok), Some(ServerSyncStatus::Ok));
+        assert_eq!(dispatch.scope().completed(), 1);
+        assert_eq!(dispatch.scope().planned(), 0);
+        assert!(dispatch.is_finished());
+        assert_eq!(dispatch.record(&ok), None, "a second result is refused");
+
+        let failed = MutationOutcome::Failed {
+            server: b.clone(),
+            item: sync_item(&b, "item-1"),
+            kind: UserDataKind::Watched,
+            failure: MutationFailure::Unreachable,
+        };
+        assert_eq!(dispatch.record(&failed), None, "the row is already final");
+        assert_eq!(
+            dispatch.record(&applied(&b, UserDataKind::Favorite)),
+            None,
+            "the other switch is a different plan"
+        );
+    }
+
+    fn merged_two_server_group(app: &mut LinkedApp, a: &ServerKey, b: &ServerKey) -> MergedGroup {
+        let dispatch = search(app, 1, "movie");
+        let tag_a = target_tag(app, &dispatch, a);
+        let tag_b = target_tag(app, &dispatch, b);
+        accept(
+            app,
+            1,
+            &tag_a,
+            vec![item("a-1", Some("Movie"), Some("603"), "A")],
+        )
+        .expect("page a");
+        accept(
+            app,
+            1,
+            &tag_b,
+            vec![item("b-1", Some("Movie"), Some("603"), "B")],
+        )
+        .expect("page b");
+        let group = app.groups().first().cloned().expect("merged group");
+        assert_eq!(group.copies().len(), 2);
+        group
+    }
+
+    fn explicit_watched() -> SyncSettings {
+        let mut settings = SyncSettings::default();
+        settings.set_watched(true);
+        settings
+    }
+
+    #[test]
+    fn production_sync_planning_stays_disabled() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        let group = merged_two_server_group(&mut app, &a, &b);
+        let source = ScopedItemId::new(a.clone(), "a-1").expect("source");
+        let dispatch = app
+            .begin_sync_write(
+                1,
+                &explicit_watched(),
+                UserDataKind::Watched,
+                &group,
+                &source,
+                true,
+                true,
+            )
+            .expect("plan");
+        assert!(!dispatch.gate_enabled());
+        assert!(!dispatch.has_writes());
+        assert!(dispatch.requests().is_empty());
+        assert!(
+            dispatch
+                .skipped()
+                .contains(&(b.clone(), SyncSkipReason::ProductionGateDisabled))
+        );
+        assert!(
+            dispatch
+                .notice()
+                .is_some_and(|notice| notice.contains("two-server validation"))
+        );
+    }
+
+    #[test]
+    fn a_gated_sync_uses_the_equivalent_target_item_and_guards_results() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        let group = merged_two_server_group(&mut app, &a, &b);
+        let source = ScopedItemId::new(a.clone(), "a-1").expect("source");
+        let mut dispatch = app
+            .begin_sync_write_with_gate(
+                7,
+                &explicit_watched(),
+                UserDataKind::Watched,
+                &group,
+                &source,
+                true,
+                true,
+                true,
+            )
+            .expect("plan");
+        assert!(dispatch.gate_enabled());
+        assert!(dispatch.opted_in());
+        assert_eq!(dispatch.target_count(), 1);
+        let requests = dispatch.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].server(), &b);
+        assert_eq!(requests[0].target_item_id(), "b-1");
+        assert_eq!(requests[0].origin_item_id(), "a-1");
+        assert_ne!(requests[0].target_item_id(), requests[0].origin_item_id());
+        assert_eq!(requests[0].saved_scope(), "default");
+        let generation = requests[0].generation();
+        let profile = dispatch.profile().clone();
+
+        // A stale request, profile or generation is refused before storing.
+        assert_eq!(
+            dispatch.record_result(8, &profile, &b, generation, SyncTargetResult::Applied, 1),
+            LinkedSyncRecord::StaleRequest
+        );
+        let other = ProfileKey::parse("kids").expect("profile");
+        assert_eq!(
+            dispatch.record_result(7, &other, &b, generation, SyncTargetResult::Applied, 1),
+            LinkedSyncRecord::StaleProfile
+        );
+        assert_eq!(
+            dispatch.record_result(
+                7,
+                &profile,
+                &b,
+                generation + 1,
+                SyncTargetResult::Applied,
+                1
+            ),
+            LinkedSyncRecord::StaleGeneration
+        );
+        let recorded =
+            dispatch.record_result(7, &profile, &b, generation, SyncTargetResult::Applied, 1);
+        assert!(matches!(recorded, LinkedSyncRecord::Accepted { .. }));
+        assert!(dispatch.is_finished());
+        assert_eq!(
+            dispatch.record_result(7, &profile, &b, generation, SyncTargetResult::Applied, 1),
+            LinkedSyncRecord::Duplicate
+        );
+        assert!(dispatch.summary_line().contains("1 updated"));
+    }
+
+    #[test]
+    fn a_gated_sync_needs_the_explicit_switch_value() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        let group = merged_two_server_group(&mut app, &a, &b);
+        let source = ScopedItemId::new(a, "a-1").expect("source");
+        // The default is effective-on for display, but not an explicit opt-in.
+        let dispatch = app
+            .begin_sync_write_with_gate(
+                1,
+                &SyncSettings::default(),
+                UserDataKind::Watched,
+                &group,
+                &source,
+                true,
+                true,
+                true,
+            )
+            .expect("plan");
+        assert!(!dispatch.opted_in());
+        assert!(!dispatch.has_writes());
+        assert_eq!(
+            dispatch.notice().as_deref(),
+            Some("Cross-server sync is off for this profile.")
+        );
+    }
+
+    #[test]
+    fn a_gated_sync_requires_the_origin_write_to_be_confirmed() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let mut app = signed_in_app(&[&a, &b]);
+        let group = merged_two_server_group(&mut app, &a, &b);
+        let source = ScopedItemId::new(a, "a-1").expect("source");
+        let dispatch = app
+            .begin_sync_write_with_gate(
+                1,
+                &explicit_watched(),
+                UserDataKind::Watched,
+                &group,
+                &source,
+                true,
+                false,
+                true,
+            )
+            .expect("plan");
+        assert!(!dispatch.has_writes());
+        assert!(
+            dispatch
+                .skipped()
+                .contains(&(b, SyncSkipReason::OriginNotConfirmed))
+        );
+    }
+
+    #[test]
+    fn the_play_handoff_is_bound_to_the_owning_server() {
+        let (a, b) = (server(GUID_A), server(GUID_B));
+        let app = signed_in_app(&[&a, &b]);
+        let item = sync_item(&b, "b-1");
+        let request = app.begin_playback(&item, " Movie ", None).expect("handoff");
+        assert_eq!(request.server(), &b);
+        assert_eq!(request.item_id(), "b-1");
+        assert_eq!(request.title(), "Movie");
+
+        // The open library's origin matches only when it is the owner.
+        assert!(app.begin_playback(&item, "Movie", Some(&b)).is_ok());
+        assert_eq!(
+            app.begin_playback(&item, "Movie", Some(&a)),
+            Err(LinkedError::CrossedServer {
+                expected: b.clone(),
+                received: a.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_play_handoff_rejects_unlinked_and_unsigned_items() {
+        let (a, b, c) = (server(GUID_A), server(GUID_B), server(GUID_C));
+        let mut app = signed_in_app(&[&a, &b]);
+        let orphan = sync_item(&c, "c-1");
+        assert_eq!(
+            app.begin_playback(&orphan, "Orphan", None),
+            Err(LinkedError::ServerNotLinked { server: c.clone() })
+        );
+
+        app.server_expired(&b);
+        let item = sync_item(&b, "b-1");
+        assert_eq!(
+            app.begin_playback(&item, "Movie", None),
+            Err(LinkedError::ServerUnsigned { server: b.clone() })
+        );
+
+        let offline = sync_item(&a, "a-1");
+        app.set_connection(&a, ServerConnection::Offline)
+            .expect("set connection");
+        assert_eq!(
+            app.begin_playback(&offline, "Movie", None),
+            Err(LinkedError::ServerNotOnline { server: a })
+        );
+    }
+
+    #[test]
+    fn the_play_handoff_requires_a_saved_address() {
+        let a = server(GUID_A);
+        let mut app = LinkedApp::new(profile("default"));
+        app.sign_in(a.clone(), "Bedroom", None, ServerConnection::Online)
+            .expect("sign in");
+        let item = sync_item(&a, "a-1");
+        assert_eq!(
+            app.begin_playback(&item, "Movie", None),
+            Err(LinkedError::ServerNoAddress { server: a })
+        );
     }
 }

@@ -12,6 +12,8 @@ pub(crate) mod downloads;
 pub(crate) mod downloads_batch;
 /// FM-01 linked-server read scope and merge state.
 pub(crate) mod linked;
+pub(crate) mod linked_sync_executor;
+pub(crate) mod media_requests;
 pub(crate) mod played_offline;
 pub(crate) mod release_check;
 mod saved_sign_in;
@@ -22,6 +24,9 @@ use scheduler::{CommandQueue, EVENT_CAPACITY};
 pub use scheduler::{WorkerShutdownReport, WorkerSubmitError};
 use std::thread::JoinHandle;
 
+use self::linked_sync_executor::{
+    MAX_SYNC_ATTEMPTS_PER_TARGET, SyncFailure, SyncTargetRequest, SyncTargetResult,
+};
 use crate::ui::admin::{AdminLoad, AdminSnapshot, AdminUserMutationKind};
 use crate::ui::downloads::DownloadIntent;
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
@@ -37,7 +42,7 @@ use jellyfin_api::{
 };
 use jellyfin_playback_relay::{RelayHandle, RelayPlaybackUrl};
 use kattri_client_core::epoch::Epoch;
-use kattri_client_core::linked_scope::{ScopeTag, ServerKey};
+use kattri_client_core::linked_scope::{ProfileKey, ScopeTag, ServerKey, UserDataKind};
 use kattri_client_core::playback_plan::{PlaybackMethod as PlanMethod, StreamBitrateCap};
 use kattri_client_core::playback_reporting::{PlaybackReportAction, PlaybackReportMetadata};
 use kattri_client_core::played_offline::{OutboxScope, PlayedEdit};
@@ -631,6 +636,32 @@ pub enum WorkerEvent {
         #[allow(dead_code)] // FM-01: carried for upcoming request_id completion matching.
         request_id: u64,
         epoch: Epoch,
+    },
+    /// One cross-server watched/favorite target finished, after bounded retries.
+    /// The app re-checks the request, profile and target generation before it
+    /// records anything.
+    LinkedSyncTargetFinished {
+        request_id: u64,
+        epoch: Epoch,
+        profile: ProfileKey,
+        server: ServerKey,
+        generation: u64,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync matching/logging.
+        origin_item_id: String,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync matching/logging.
+        target_item_id: String,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync matching/logging.
+        kind: UserDataKind,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync matching/logging.
+        desired: bool,
+        attempts: u8,
+        result: linked_sync_executor::SyncTargetResult,
+    },
+    /// Every target of one cross-server write batch has answered.
+    LinkedSyncFinished {
+        request_id: u64,
+        epoch: Epoch,
+        profile: ProfileKey,
     },
     ItemDetailsLoaded {
         request_id: u64,
@@ -1358,6 +1389,17 @@ pub enum WorkerEvent {
         item_id: Option<String>,
         message: String,
     },
+    /// One Requests & Manage command finished. It carries rows and already-safe
+    /// error text, never a URL, header, or API key.
+    MediaRequests {
+        event: media_requests::MediaRequestsEvent,
+    },
+    /// The Requests & Manage clients were rebuilt from a new configuration.
+    /// `services` says which ones are usable; the keys stay in the worker.
+    MediaRequestsConfigured {
+        request_id: u64,
+        services: media_requests::ConfiguredServices,
+    },
 }
 impl WorkerEvent {
     /// The session generation this event belongs to, when it is session-scoped.
@@ -1372,6 +1414,8 @@ impl WorkerEvent {
             | Self::LinkedPage { epoch, .. }
             | Self::LinkedPageFailed { epoch, .. }
             | Self::LinkedReadFinished { epoch, .. }
+            | Self::LinkedSyncTargetFinished { epoch, .. }
+            | Self::LinkedSyncFinished { epoch, .. }
             | Self::ItemDetailsLoaded { epoch, .. }
             | Self::ItemDetailsFailed { epoch, .. }
             | Self::PlaybackInfoLoaded { epoch, .. }
@@ -1635,6 +1679,23 @@ pub(crate) enum WorkerCommand {
         limit: u32,
         include_item_types: Vec<String>,
         targets: Vec<linked::LinkedServerTarget>,
+    },
+    /// Cross-server watched/favorite writes planned from a merged item after
+    /// the origin write succeeded. Each target carries its own saved sign-in
+    /// scope and verified equivalent item id; production stays gated off.
+    LinkedSyncWrite {
+        request_id: u64,
+        epoch: Epoch,
+        profile: ProfileKey,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync dispatch.
+        origin: ServerKey,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync dispatch.
+        origin_item_id: String,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync dispatch.
+        kind: UserDataKind,
+        #[allow(dead_code)] // FM-03: carried for gated cross-server sync dispatch.
+        desired: bool,
+        targets: Vec<linked_sync_executor::SyncTargetRequest>,
     },
     /// The server's suggestions for the user's movies library (`GET /Items/Suggestions`).
     ListLibrarySuggestions {
@@ -2155,6 +2216,15 @@ pub(crate) enum WorkerCommand {
         download_url: String,
         sha256_url: Option<String>,
     },
+    /// One Requests & Manage action or list load.
+    MediaRequests {
+        command: media_requests::MediaRequestsCommand,
+    },
+    /// Replace the Seerr/Radarr/Sonarr clients. The keys move into the worker.
+    ConfigureMediaRequests {
+        request_id: u64,
+        config: media_requests::MediaRequestsConfig,
+    },
     Shutdown,
 }
 
@@ -2311,6 +2381,32 @@ impl ApiWorker {
             start_index,
             limit,
             include_item_types,
+            targets,
+        })
+    }
+
+    /// Send one planned cross-server write batch. The caller has already
+    /// verified the origin write and built each target from the merged group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linked_sync_write(
+        &self,
+        request_id: u64,
+        epoch: Epoch,
+        profile: ProfileKey,
+        origin: ServerKey,
+        origin_item_id: String,
+        kind: UserDataKind,
+        desired: bool,
+        targets: Vec<linked_sync_executor::SyncTargetRequest>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::LinkedSyncWrite {
+            request_id,
+            epoch,
+            profile,
+            origin,
+            origin_item_id,
+            kind,
+            desired,
             targets,
         })
     }
@@ -3632,6 +3728,27 @@ impl ApiWorker {
             .send(WorkerCommand::QuickConnectCancel { request_id })
     }
 
+    /// Queue one Requests & Manage action or list load.
+    pub(crate) fn send_media_requests(
+        &self,
+        command: media_requests::MediaRequestsCommand,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::MediaRequests { command })
+    }
+
+    /// Replace the Seerr/Radarr/Sonarr clients. The app keeps only indicators.
+    // Settings integration is the first non-test caller; until then the bridge
+    // is exercised by its unit tests.
+    #[allow(dead_code)]
+    pub(crate) fn configure_media_requests(
+        &self,
+        request_id: u64,
+        config: media_requests::MediaRequestsConfig,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(WorkerCommand::ConfigureMediaRequests { request_id, config })
+    }
+
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         let mut events = self.events.lock().ok()?;
         for _ in 0..EVENT_CAPACITY {
@@ -3971,6 +4088,11 @@ struct WorkerState {
     saved_sign_in: Option<SavedEntry>,
     /// Shared HTTP client reused across playback relays so TLS/TCP pools stay warm.
     relay_http: Option<jellyfin_playback_relay::HttpClient>,
+    /// Seerr, Radarr, and Sonarr clients. API keys live in here, not in the app.
+    ///
+    /// It is shared with read snapshots as one immutable set, so a background
+    /// read never observes a half-replaced configuration or an empty default.
+    media_requests: Arc<media_requests::MediaRequestsServices>,
 }
 
 impl WorkerState {
@@ -3979,6 +4101,10 @@ impl WorkerState {
             client: self.client.clone(),
             session: self.session.clone(),
             server: self.server.clone(),
+            // The clients are immutable once built; reads share the set instead
+            // of dropping it. A later configuration replaces the worker's Arc
+            // and leaves this snapshot on the configuration it was issued for.
+            media_requests: Arc::clone(&self.media_requests),
             ..Self::default()
         }
     }
@@ -4146,6 +4272,7 @@ async fn execute_command(
         mut clock_sampler,
         mut saved_sign_in,
         mut relay_http,
+        mut media_requests,
     } = std::mem::take(state);
     if session_boundary {
         quality_info_cache = None;
@@ -4611,6 +4738,24 @@ async fn execute_command(
                     events,
                     ctx,
                     WorkerEvent::LinkedReadFinished { request_id, epoch },
+                )
+                .await;
+            }
+            WorkerCommand::LinkedSyncWrite {
+                request_id,
+                epoch,
+                profile,
+                targets,
+                ..
+            } => {
+                run_linked_sync(
+                    request_id,
+                    epoch,
+                    profile,
+                    targets,
+                    linked_sync_executor::CROSS_SERVER_WRITES_ENABLED,
+                    events,
+                    device_id,
                 )
                 .await;
             }
@@ -8374,6 +8519,26 @@ async fn execute_command(
                 )
                 .await;
             }
+            WorkerCommand::ConfigureMediaRequests { request_id, config } => {
+                // Build the replacement set off to the side and publish it in
+                // one Arc swap. Reads already running keep the old set alive.
+                let mut services = media_requests::MediaRequestsServices::default();
+                let configured = services.configure(config);
+                media_requests = Arc::new(services);
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::MediaRequestsConfigured {
+                        request_id,
+                        services: configured,
+                    },
+                )
+                .await;
+            }
+            WorkerCommand::MediaRequests { command } => {
+                let event = media_requests::execute(command, &media_requests).await;
+                send_event(events, ctx, WorkerEvent::MediaRequests { event }).await;
+            }
             WorkerCommand::Shutdown => (),
         }
     }
@@ -8395,6 +8560,7 @@ async fn execute_command(
         clock_sampler,
         saved_sign_in,
         relay_http,
+        media_requests,
     };
 }
 
@@ -10655,6 +10821,179 @@ async fn linked_read_one(
     Ok((origin, identity, page))
 }
 
+/// Execute one cross-server write batch. `gate_enabled` is the production
+/// constant; tests pass `true` to exercise the path without enabling it.
+async fn run_linked_sync(
+    request_id: u64,
+    epoch: Epoch,
+    profile: ProfileKey,
+    targets: Vec<SyncTargetRequest>,
+    gate_enabled: bool,
+    events: &WorkerSink,
+    device_id: &str,
+) {
+    if !gate_enabled {
+        for target in &targets {
+            send_event(
+                events,
+                &events.ctx,
+                WorkerEvent::LinkedSyncTargetFinished {
+                    request_id,
+                    epoch,
+                    profile: profile.clone(),
+                    server: target.server().clone(),
+                    generation: target.generation(),
+                    origin_item_id: target.origin_item_id().to_owned(),
+                    target_item_id: target.target_item_id().to_owned(),
+                    kind: target.kind(),
+                    desired: target.desired(),
+                    attempts: 0,
+                    result: SyncTargetResult::Failed(SyncFailure::ProductionGateDisabled),
+                },
+            )
+            .await;
+        }
+    } else {
+        let mut tasks = tokio::task::JoinSet::new();
+        for target in targets {
+            let sink = events.clone();
+            let device = device_id.to_owned();
+            tasks.spawn(async move {
+                let attempt = linked_sync_one(&target, &sink.saved_sign_in, &device).await;
+                send_event(
+                    &sink,
+                    &sink.ctx,
+                    WorkerEvent::LinkedSyncTargetFinished {
+                        request_id,
+                        epoch,
+                        profile: target.profile().clone(),
+                        server: target.server().clone(),
+                        generation: target.generation(),
+                        origin_item_id: target.origin_item_id().to_owned(),
+                        target_item_id: target.target_item_id().to_owned(),
+                        kind: target.kind(),
+                        desired: target.desired(),
+                        attempts: attempt.attempts,
+                        result: attempt.result,
+                    },
+                )
+                .await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+    send_event(
+        events,
+        &events.ctx,
+        WorkerEvent::LinkedSyncFinished {
+            request_id,
+            epoch,
+            profile,
+        },
+    )
+    .await;
+}
+
+/// One target's final result after bounded retries.
+struct LinkedSyncAttempt {
+    result: SyncTargetResult,
+    attempts: u8,
+}
+
+/// Retry only an idempotent absolute-state write whose failure proves it never
+/// reached the server. The loop is bounded by
+/// [`MAX_SYNC_ATTEMPTS_PER_TARGET`] and has no unbounded backoff.
+async fn linked_sync_one(
+    target: &SyncTargetRequest,
+    saved_sign_in: &SavedSignInStore,
+    device_id: &str,
+) -> LinkedSyncAttempt {
+    let mut attempts = 1;
+    loop {
+        let result = linked_sync_attempt(target, saved_sign_in, device_id).await;
+        if result.retryable() && attempts < MAX_SYNC_ATTEMPTS_PER_TARGET {
+            attempts = attempts.saturating_add(1);
+            continue;
+        }
+        return LinkedSyncAttempt { result, attempts };
+    }
+}
+
+/// One target write with that target's own address, saved token and session.
+async fn linked_sync_attempt(
+    target: &SyncTargetRequest,
+    saved_sign_in: &SavedSignInStore,
+    device_id: &str,
+) -> SyncTargetResult {
+    let address = target.address();
+    let client = match build_client(
+        address.url(),
+        address.allow_insecure_remote_http(),
+        device_id,
+    ) {
+        Ok(client) => client,
+        // A malformed address or TLS configuration is not a transient outage.
+        Err(_) => return SyncTargetResult::Failed(SyncFailure::Refused),
+    };
+    let public_info = match client.public_system_info().await {
+        Ok(info) => info,
+        Err(error) => return SyncTargetResult::Failed(classify_sync_error(error)),
+    };
+    let identity = server_identity(&public_info);
+    let Some(origin) = identity
+        .id
+        .as_deref()
+        .and_then(|id| ServerKey::from_guid(id).ok())
+    else {
+        return SyncTargetResult::Failed(SyncFailure::InvalidResponse);
+    };
+    if &origin != target.server() {
+        // The configured address answered as another server.
+        return SyncTargetResult::Failed(SyncFailure::InvalidResponse);
+    }
+    let Some(key) = identity
+        .id
+        .as_deref()
+        .and_then(|id| saved_sign_in::credential_key(target.saved_scope(), id, &client))
+    else {
+        return SyncTargetResult::Failed(SyncFailure::NoSavedSignIn);
+    };
+    let Some(token) = saved_sign_in.load(&key) else {
+        return SyncTargetResult::Failed(SyncFailure::NoSavedSignIn);
+    };
+    let resumed = client.resume_session(token.as_str()).await;
+    drop(token);
+    let session = match resumed {
+        Ok(session) => session,
+        Err(error) => return SyncTargetResult::Failed(classify_sync_error(error)),
+    };
+    let result = match target.kind() {
+        UserDataKind::Watched => client
+            .set_played(&session, target.target_item_id(), target.desired())
+            .await
+            .map(|data| data.played),
+        UserDataKind::Favorite => client
+            .set_favorite(&session, target.target_item_id(), target.desired())
+            .await
+            .map(|data| data.is_favorite),
+    };
+    match result {
+        Ok(Some(value)) if value == target.desired() => SyncTargetResult::Applied,
+        Ok(_) => SyncTargetResult::Failed(SyncFailure::NotApplied),
+        Err(error) => SyncTargetResult::Failed(classify_sync_error(error)),
+    }
+}
+
+/// Fold an API error into the fixed sync failure vocabulary. Only a failure
+/// classified retryable is retried; a refused token or a server error is final.
+fn classify_sync_error(error: ApiError) -> SyncFailure {
+    match error {
+        ApiError::ReauthenticationRequired => SyncFailure::Expired,
+        error if error.classify().is_retryable() => SyncFailure::Unavailable,
+        _ => SyncFailure::Refused,
+    }
+}
+
 fn server_identity(info: &PublicSystemInfo) -> ServerIdentity {
     let verdict = kattri_client_core::server_compat::ServerCompatibility::shipped()
         .classify(info.version.as_deref())
@@ -12488,5 +12827,633 @@ mod devices_command_tests {
         assert_eq!(request_id, 9);
         assert_eq!(target_session_id, "target");
         assert_eq!(result, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod media_requests_snapshot_tests {
+    use super::{
+        WorkerCommand, WorkerEvent, WorkerSink, WorkerState, execute_command, media_requests,
+    };
+    use std::sync::Arc;
+
+    fn access() -> media_requests::ServiceAccess {
+        media_requests::ServiceAccess {
+            base_url: "http://127.0.0.1:1".to_owned(),
+            api_key: zeroize::Zeroizing::new("local-disposable-placeholder".to_owned()),
+            allow_insecure_remote_http: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_services_survive_read_snapshot() {
+        let mut state = WorkerState::default();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let events = WorkerSink::for_test(sender);
+        execute_command(
+            WorkerCommand::ConfigureMediaRequests {
+                request_id: 7,
+                config: media_requests::MediaRequestsConfig {
+                    seerr: Some(access()),
+                    radarr: Some(access()),
+                    sonarr: Some(access()),
+                },
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        let event = receiver.recv().await.expect("configured event");
+        let WorkerEvent::MediaRequestsConfigured {
+            request_id,
+            services,
+        } = event
+        else {
+            panic!("expected MediaRequestsConfigured");
+        };
+        assert_eq!(request_id, 7);
+        assert!(services.seerr() && services.radarr() && services.sonarr());
+
+        let snapshot = state.read_snapshot();
+        let ready = snapshot.media_requests.configured();
+        assert_eq!(
+            [ready.seerr(), ready.radarr(), ready.sonarr()],
+            [true, true, true]
+        );
+        assert!(
+            Arc::ptr_eq(&state.media_requests, &snapshot.media_requests),
+            "the snapshot shares the immutable service set"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_configuration_it_was_issued_for() {
+        let mut services = media_requests::MediaRequestsServices::default();
+        services.configure(media_requests::MediaRequestsConfig {
+            seerr: Some(access()),
+            ..media_requests::MediaRequestsConfig::default()
+        });
+        let mut state = WorkerState {
+            media_requests: Arc::new(services),
+            ..WorkerState::default()
+        };
+        let snapshot = state.read_snapshot();
+
+        state.media_requests = Arc::new(media_requests::MediaRequestsServices::default());
+        assert!(snapshot.media_requests.configured().seerr());
+        assert!(!state.media_requests.configured().seerr());
+    }
+}
+
+#[cfg(test)]
+mod linked_sync_loopback_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use jellyfin_api::{ClientConfig, JellyfinClient};
+    use kattri_client_core::epoch::Epoch;
+    use kattri_client_core::linked_scope::{ProfileKey, ScopeTag, ServerKey, UserDataKind};
+    use kattri_platform::CredentialStore;
+    use kattri_platform::memory::MemoryCredentialStore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
+
+    use super::linked_sync_executor::{
+        SyncFailure, SyncServerAddress, SyncTargetRequest, SyncTargetResult,
+    };
+    use super::saved_sign_in::SavedSignInStore;
+    use super::{WorkerEvent, WorkerSink, run_linked_sync};
+
+    const GUID_A: &str = "11111111-2222-4333-8444-555555555555";
+    const GUID_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const TOKEN_A: &str = "sentinel-token-a";
+    const TOKEN_B: &str = "sentinel-token-b";
+
+    struct LoopbackServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for LoopbackServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_server(guid: &str, user: &str, token: &str) -> LoopbackServer {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind disposable loopback server");
+        let address = listener.local_addr().expect("loopback address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let guid = guid.to_owned();
+        let user = user.to_owned();
+        let token = token.to_owned();
+        // First write attempt is refused with a retryable 503, then succeeds.
+        let fail_first_write = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let captured = captured.clone();
+                let guid = guid.clone();
+                let user = user.clone();
+                let token = token.clone();
+                let fail_first_write = fail_first_write.clone();
+                tokio::spawn(async move {
+                    serve(stream, &guid, &user, &token, &fail_first_write, &captured).await;
+                });
+            }
+        });
+        LoopbackServer {
+            base_url: format!("http://{address}"),
+            requests,
+            task,
+        }
+    }
+
+    async fn serve(
+        mut stream: TcpStream,
+        guid: &str,
+        user: &str,
+        token: &str,
+        fail_first_write: &AtomicBool,
+        requests: &Mutex<Vec<String>>,
+    ) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let Ok(read) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let request_line = headers.lines().next().unwrap_or_default();
+        let method = request_line.split_whitespace().next().unwrap_or_default();
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let authorization = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default();
+        let authenticated = authorization.contains(&format!("Token=\"{token}\""));
+        if let Ok(mut captured) = requests.lock() {
+            captured.push(format!("{method} {path} authenticated={authenticated}"));
+        }
+        let route = path.split('?').next().unwrap_or_default();
+        let (status, body) = if route == "/System/Info/Public" {
+            (
+                200,
+                format!(r#"{{"Id":"{guid}","ServerName":"Loopback {guid}","Version":"10.9.0"}}"#),
+            )
+        } else if route == "/Users/Me" {
+            if authenticated {
+                (
+                    200,
+                    format!(r#"{{"Id":"{user}","ServerId":"{guid}","Name":"{user}"}}"#),
+                )
+            } else {
+                (401, r#"{"Message":"refused"}"#.to_owned())
+            }
+        } else if route.starts_with("/UserPlayedItems/") || route.starts_with("/UserFavoriteItems/")
+        {
+            if !authenticated {
+                (401, r#"{"Message":"refused"}"#.to_owned())
+            } else if fail_first_write.swap(false, Ordering::SeqCst) {
+                (503, r#"{"Message":"transient"}"#.to_owned())
+            } else {
+                let desired = method.eq_ignore_ascii_case("POST");
+                (
+                    200,
+                    format!(
+                        r#"{{"Played":{desired},"IsFavorite":{desired},"PlaybackPositionTicks":0}}"#
+                    ),
+                )
+            }
+        } else {
+            (404, r#"{"Message":"not found"}"#.to_owned())
+        };
+        let reason = match status {
+            200 => "OK",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            503 => "Service Unavailable",
+            _ => "Error",
+        };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+    }
+
+    fn profile() -> ProfileKey {
+        ProfileKey::parse("default").expect("profile")
+    }
+
+    fn server(guid: &str) -> ServerKey {
+        ServerKey::from_guid(guid).expect("server")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target(
+        url: &str,
+        server: &ServerKey,
+        item: &str,
+        origin: &ServerKey,
+        kind: UserDataKind,
+        desired: bool,
+    ) -> SyncTargetRequest {
+        SyncTargetRequest::new(
+            5,
+            profile(),
+            origin.clone(),
+            "origin-item",
+            kind,
+            desired,
+            server.clone(),
+            item,
+            1,
+            ScopeTag::new(profile(), server.clone(), Epoch::FIRST),
+            SyncServerAddress::new(url, false).expect("loopback address"),
+            "default",
+        )
+        .expect("target")
+    }
+
+    fn signed_in_store(servers: &[(&str, &str, &str)]) -> SavedSignInStore {
+        let inner = Arc::new(Mutex::new(MemoryCredentialStore::new()));
+        let shared: Arc<Mutex<dyn CredentialStore + Send>> = inner;
+        let store = SavedSignInStore::shared(shared);
+        for (url, guid, token) in servers {
+            let client = JellyfinClient::new(
+                ClientConfig::new(url, "test", "test", "device", "1").expect("client config"),
+            )
+            .expect("client");
+            let key = super::saved_sign_in::credential_key("default", guid, &client)
+                .expect("credential key");
+            assert!(store.save(&key, token), "saved token for {guid}");
+        }
+        store
+    }
+
+    struct Collected {
+        results: Vec<(ServerKey, SyncTargetResult, u8)>,
+    }
+
+    async fn run(store: SavedSignInStore, targets: Vec<SyncTargetRequest>) -> Collected {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let sink = WorkerSink {
+            saved_sign_in: store,
+            ..WorkerSink::for_test(sender)
+        };
+        run_linked_sync(5, Epoch::FIRST, profile(), targets, true, &sink, "device").await;
+        let mut results = Vec::new();
+        loop {
+            match receiver.recv().await.expect("worker event") {
+                WorkerEvent::LinkedSyncTargetFinished {
+                    server,
+                    result,
+                    attempts,
+                    ..
+                } => results.push((server, result, attempts)),
+                WorkerEvent::LinkedSyncFinished { .. } => break,
+                _ => {}
+            }
+        }
+        Collected { results }
+    }
+
+    #[tokio::test]
+    async fn each_target_uses_its_own_saved_token_and_equivalent_item_id() {
+        let a = spawn_server(GUID_A, "user-a", TOKEN_A).await;
+        let b = spawn_server(GUID_B, "user-b", TOKEN_B).await;
+        let store = signed_in_store(&[
+            (&a.base_url, GUID_A, TOKEN_A),
+            (&b.base_url, GUID_B, TOKEN_B),
+        ]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let collected = run(
+            store,
+            vec![
+                target(
+                    &a.base_url,
+                    &key_a,
+                    "a-item",
+                    &key_a,
+                    UserDataKind::Watched,
+                    true,
+                ),
+                target(
+                    &b.base_url,
+                    &key_b,
+                    "b-item",
+                    &key_a,
+                    UserDataKind::Watched,
+                    true,
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(collected.results.len(), 2);
+        // The 503 on each server's first write is retried once.
+        for (server, result, attempts) in &collected.results {
+            assert_eq!(*result, SyncTargetResult::Applied, "{server}");
+            assert_eq!(*attempts, 2, "{server}");
+        }
+        let a_requests = a
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let b_requests = b
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            a_requests
+                .iter()
+                .any(|line| line.contains("authenticated=true"))
+        );
+        assert!(
+            b_requests
+                .iter()
+                .any(|line| line.contains("authenticated=true"))
+        );
+        assert!(
+            b_requests
+                .iter()
+                .any(|line| line.contains("/UserPlayedItems/b-item"))
+        );
+        assert!(
+            !a_requests
+                .iter()
+                .any(|line| line.contains("/UserPlayedItems/b-item"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_fails_only_that_target() {
+        let a = spawn_server(GUID_A, "user-a", TOKEN_A).await;
+        let b = spawn_server(GUID_B, "user-b", TOKEN_B).await;
+        // B's saved token is wrong, so only B is refused.
+        let store = signed_in_store(&[
+            (&a.base_url, GUID_A, TOKEN_A),
+            (&b.base_url, GUID_B, "wrong-token"),
+        ]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let collected = run(
+            store,
+            vec![
+                target(
+                    &a.base_url,
+                    &key_a,
+                    "a-item",
+                    &key_a,
+                    UserDataKind::Favorite,
+                    true,
+                ),
+                target(
+                    &b.base_url,
+                    &key_b,
+                    "b-item",
+                    &key_a,
+                    UserDataKind::Favorite,
+                    true,
+                ),
+            ],
+        )
+        .await;
+        let result_for = |server: &ServerKey| {
+            collected
+                .results
+                .iter()
+                .find(|(candidate, ..)| candidate == server)
+                .map(|(_, result, attempts)| (*result, *attempts))
+                .expect("result")
+        };
+        assert_eq!(result_for(&key_a).0, SyncTargetResult::Applied);
+        assert!(matches!(
+            result_for(&key_b),
+            (SyncTargetResult::Failed(_), 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unwatch_and_unfavorite_send_delete_and_verify_false() {
+        let a = spawn_server(GUID_A, "user-a", TOKEN_A).await;
+        let b = spawn_server(GUID_B, "user-b", TOKEN_B).await;
+        let store = signed_in_store(&[
+            (&a.base_url, GUID_A, TOKEN_A),
+            (&b.base_url, GUID_B, TOKEN_B),
+        ]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let collected = run(
+            store,
+            vec![
+                target(
+                    &a.base_url,
+                    &key_a,
+                    "a-item",
+                    &key_a,
+                    UserDataKind::Watched,
+                    false,
+                ),
+                target(
+                    &b.base_url,
+                    &key_b,
+                    "b-item",
+                    &key_a,
+                    UserDataKind::Favorite,
+                    false,
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(collected.results.len(), 2);
+        for (server, result, attempts) in &collected.results {
+            assert_eq!(*result, SyncTargetResult::Applied, "{server}");
+            assert_eq!(*attempts, 2, "{server}");
+        }
+        let a_reqs = a
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let b_reqs = b
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            a_reqs
+                .iter()
+                .any(|line| line.starts_with("DELETE /UserPlayedItems/a-item"))
+        );
+        assert!(
+            b_reqs
+                .iter()
+                .any(|line| line.starts_with("DELETE /UserFavoriteItems/b-item"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_target_server_guid_refuses_before_sending_token() {
+        // B's endpoint answers with GUID_A instead of GUID_B.
+        let spoofed_b = spawn_server(GUID_A, "user-b", TOKEN_B).await;
+        let store = signed_in_store(&[(&spoofed_b.base_url, GUID_B, TOKEN_B)]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let collected = run(
+            store,
+            vec![target(
+                &spoofed_b.base_url,
+                &key_b,
+                "b-item",
+                &key_a,
+                UserDataKind::Watched,
+                true,
+            )],
+        )
+        .await;
+        assert_eq!(collected.results.len(), 1);
+        assert_eq!(
+            collected.results[0].1,
+            SyncTargetResult::Failed(SyncFailure::InvalidResponse)
+        );
+        assert_eq!(collected.results[0].2, 1);
+        let reqs = spoofed_b
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(
+            !reqs.iter().any(|line| line.contains("authenticated=true")),
+            "token must never be sent to a mismatched server GUID"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_disabled_sends_zero_requests_to_either_server() {
+        let a = spawn_server(GUID_A, "user-a", TOKEN_A).await;
+        let b = spawn_server(GUID_B, "user-b", TOKEN_B).await;
+        let store = signed_in_store(&[
+            (&a.base_url, GUID_A, TOKEN_A),
+            (&b.base_url, GUID_B, TOKEN_B),
+        ]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let sink = WorkerSink {
+            saved_sign_in: store,
+            ..WorkerSink::for_test(sender)
+        };
+        run_linked_sync(
+            9,
+            Epoch::FIRST,
+            profile(),
+            vec![
+                target(
+                    &a.base_url,
+                    &key_a,
+                    "a-item",
+                    &key_a,
+                    UserDataKind::Watched,
+                    true,
+                ),
+                target(
+                    &b.base_url,
+                    &key_b,
+                    "b-item",
+                    &key_a,
+                    UserDataKind::Favorite,
+                    true,
+                ),
+            ],
+            false,
+            &sink,
+            "device",
+        )
+        .await;
+        let mut results = Vec::new();
+        loop {
+            match receiver.recv().await.expect("worker event") {
+                WorkerEvent::LinkedSyncTargetFinished {
+                    server,
+                    result,
+                    attempts,
+                    ..
+                } => results.push((server, result, attempts)),
+                WorkerEvent::LinkedSyncFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(results.len(), 2);
+        for (_, result, attempts) in results {
+            assert_eq!(
+                result,
+                SyncTargetResult::Failed(SyncFailure::ProductionGateDisabled)
+            );
+            assert_eq!(attempts, 0);
+        }
+        assert!(
+            a.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(
+            b.requests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_saved_sign_in_skips_mutation_without_auth_header() {
+        let b = spawn_server(GUID_B, "user-b", TOKEN_B).await;
+        let store = signed_in_store(&[]);
+        let (key_a, key_b) = (server(GUID_A), server(GUID_B));
+        let collected = run(
+            store,
+            vec![target(
+                &b.base_url,
+                &key_b,
+                "b-item",
+                &key_a,
+                UserDataKind::Watched,
+                true,
+            )],
+        )
+        .await;
+        assert_eq!(collected.results.len(), 1);
+        assert_eq!(
+            collected.results[0].1,
+            SyncTargetResult::Failed(SyncFailure::NoSavedSignIn)
+        );
+        assert_eq!(collected.results[0].2, 1);
+        let reqs = b
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(!reqs.iter().any(|line| line.contains("/UserPlayedItems/")));
     }
 }

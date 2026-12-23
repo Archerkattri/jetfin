@@ -1,9 +1,11 @@
 //! Profiles & Servers page (FM-02): this device's settings profiles and the
 //! saved Jellyfin servers, with switch, create, rename, delete, and sign-in.
 //!
-//! FM-03 adds the per-profile watched/favorite sync switches. They edit the
-//! running profile's `SyncSettings`, the same values `plan_user_data_sync`
-//! reads, so no new worker command or store is introduced.
+//! FM-03 shows the per-profile watched/favorite sync preferences. The switches
+//! stay read-only until multi-server dispatch, retry, and per-server result
+//! reporting exist; they still display the persisted `SyncSettings` values
+//! that `plan_user_data_sync` reads, so no new worker command or store is
+//! introduced.
 //!
 //! Opened from the top-bar account menu or the Server settings page. Every
 //! button calls an existing command: `ProfileStore` for the profiles, and the
@@ -26,6 +28,11 @@ use egui::{RichText, Ui};
 
 const STATE_ID: &str = "kattri_profiles_servers_page_state";
 const OPEN_REQUEST_ID: &str = "kattri_profiles_servers_open_request";
+
+/// Shown under the watched/favorites sync switches. Keep it truthful: the
+/// switches save preferences, and cross-server writes stay paused until
+/// isolated two-server validation.
+const SYNC_READ_ONLY_NOTE: &str = "Saved preferences only: cross-server writes are paused until isolated two-server validation, so Jetfin does not write watched or favorite changes to other servers yet; changes stay on the active server.";
 
 /// Ask the Settings page to open this sub-page on its next frame. The request
 /// survives until the Settings page is drawn, so the top bar can navigate to
@@ -515,7 +522,7 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     muted(
         ui,
         colors,
-        "Linked servers join this profile's cross-server search and library. Unlinking keeps a server saved but out of the merged view.",
+        "Linked servers join this profile's cross-server search and library. Opening an item from another server is a manual handoff: Jetfin switches to that server's saved sign-in and selects the item after you sign in; it does not start playback automatically. Unlinking keeps a server saved but out of the merged view.",
         12.0,
     );
     if let Some(notice) = app.linked_store.notice() {
@@ -539,27 +546,30 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     if let Some(action) = action {
         apply(app, action, &mut state);
     }
-    // Save any sync-switch change and show a failed save where the page is drawn.
+    // Commit any settings change and show a failed save where the page is drawn.
     finish_page(ui, app, colors, &before_settings);
     save_state(&ctx, &state);
 }
 
-/// Per-profile watched/favorite sync switches (FM-03).
+/// Per-profile watched/favorite sync preferences (FM-03).
 ///
 /// The rows resolve the stored choice with the same linked-server rule as
 /// `SyncSettings::watched_effective` and `favorites_effective`. The default is
 /// shown instead of hidden, because it depends on the link count: unset is off
 /// with zero or one linked server and on with two or more.
+///
+/// The controls save the preference. Production fan-out stays behind the
+/// executor gate until isolated two-server validation, and the note says so.
 fn sync_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let linked_servers = app.linked.as_ref().map_or(0, |linked| linked.links().len());
     let running = app.settings.running_name().map(str::to_owned);
-    heading(ui, "Sync across linked servers", colors);
+    heading(ui, "Watched and favorites sync", colors);
     card(ui, colors, |ui| {
         if let Some(running) = &running {
             muted(
                 ui,
                 colors,
-                &format!("These switches belong to the running profile `{running}`."),
+                &format!("These preferences belong to the running profile `{running}`."),
                 12.0,
             );
         }
@@ -585,34 +595,39 @@ fn sync_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ),
         ];
         let mut choice = None;
-        // Keep the switches read-only until end-to-end multi-server mutation
-        // dispatch and per-server result reporting are wired in the app.
-        let _ = running;
-        ui.add_enabled_ui(false, |ui| {
-            for (kind, label, switch) in rows.iter_mut() {
-                ui.horizontal_wrapped(|ui| {
-                    let mut enabled = switch.effective();
-                    if ui.checkbox(&mut enabled, *label).changed() {
-                        choice = Some((*kind, Some(enabled)));
-                    }
-                    muted(ui, colors, switch.state_label(), 12.0);
-                    if !switch.is_default() && ui.small_button("Use default").clicked() {
-                        choice = Some((*kind, None));
-                    }
-                });
+        // The switches are saved preferences. Cross-server writes stay behind
+        // the executor's production gate until two-server validation.
+        for (kind, label, switch) in rows.iter_mut() {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = switch.effective();
+                if ui.checkbox(&mut enabled, *label).changed() {
+                    choice = Some((*kind, Some(enabled)));
+                }
+                muted(ui, colors, switch.state_label(), 12.0);
+                if !switch.is_default() && ui.small_button("Use default").clicked() {
+                    choice = Some((*kind, None));
+                }
+            });
+            // What the persisted choice covers for the current linked servers.
+            if let Some(scope) = app
+                .linked
+                .as_ref()
+                .map(|linked| linked.sync_scope(&sync, (*kind).user_data_kind()))
+            {
+                muted(
+                    ui,
+                    colors,
+                    &format!("Current scope: {}", scope.label()),
+                    12.0,
+                );
             }
-        });
+        }
         if let Some((kind, value)) = choice {
             model::apply_sync_choice(&mut app.settings.settings_mut().sync, kind, value);
         }
 
         ui.add_space(6.0);
-        muted(
-            ui,
-            colors,
-            "Unavailable until multi-server sync dispatch is enabled. Saved preferences are preserved and unlinked servers are never touched.",
-            12.0,
-        );
+        muted(ui, colors, SYNC_READ_ONLY_NOTE, 12.0);
     });
 }
 
@@ -853,5 +868,23 @@ mod tests {
         request_open(&ctx);
         assert!(take_open_request(&ctx));
         assert!(!take_open_request(&ctx));
+    }
+
+    #[test]
+    fn sync_switch_note_is_honest_about_cross_server_writes() {
+        let note = SYNC_READ_ONLY_NOTE.to_ascii_lowercase();
+        for honest in [
+            "saved preferences",
+            "two-server validation",
+            "does not write",
+            "other servers",
+            "yet",
+            "active server",
+        ] {
+            assert!(note.contains(honest), "missing: {honest}");
+        }
+        for overclaim in ["fan out", "always written first", "syncs to"] {
+            assert!(!note.contains(overclaim), "overclaims: {overclaim}");
+        }
     }
 }
