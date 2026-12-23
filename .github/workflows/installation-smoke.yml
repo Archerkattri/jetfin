@@ -273,7 +273,7 @@ jobs:
   macos:
     name: Mount DMG and launch universal app
     if: github.event.workflow_run.name == 'Release macOS universal' && github.event.workflow_run.conclusion == 'success'
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - name: Check out source

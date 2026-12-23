@@ -31,7 +31,7 @@ permissions:
 jobs:
   macos-universal:
     name: macOS universal (arm64 + x86_64)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Check out source
