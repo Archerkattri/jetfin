@@ -1599,6 +1599,7 @@ fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     ui.label("Remote fallback URL:");
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut draft)
+                            .id(draft_id.with("editor"))
                             .hint_text("https://jellyfin.example.com")
                             .desired_width(260.0),
                     );
@@ -1801,6 +1802,7 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 ui.label("Base URL");
                 ui.add(
                     egui::TextEdit::singleline(&mut url)
+                        .id(url_id.with("editor"))
                         .hint_text(&hint)
                         .desired_width(300.0),
                 );
@@ -1809,6 +1811,7 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 ui.label("API key ");
                 ui.add(
                     egui::TextEdit::singleline(&mut *api_key)
+                        .id(key_id.with("editor"))
                         .password(true)
                         .hint_text("Stored in OS keyring")
                         .desired_width(300.0),
@@ -1924,6 +1927,7 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 .unwrap_or_default();
             ui.add(
                 egui::TextEdit::singleline(&mut *stream_addon_url)
+                    .id(stream_addon_id.with("editor"))
                     .password(true)
                     .hint_text("https://addon.example.com/manifest.json")
                     .desired_width(360.0),

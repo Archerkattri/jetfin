@@ -251,6 +251,7 @@ fn path_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     ui.label(RichText::new(label).size(14.0));
     ui.add(
         egui::TextEdit::singleline(value)
+            .id(egui::Id::unique(("update-path-field", label)))
             .hint_text(hint)
             .desired_width(f32::INFINITY),
     );

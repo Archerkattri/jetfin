@@ -67,6 +67,7 @@ fn dialog_body(ui: &mut egui::Ui, open: &mut OpenUrlState) -> DialogAction {
     ui.add_space(8.0);
     let field = ui.add(
         egui::TextEdit::singleline(&mut open.input)
+            .id(egui::Id::unique("open-url-input"))
             .hint_text(ui_text(ids::OPEN_URL_HINT))
             .desired_width(f32::INFINITY),
     );

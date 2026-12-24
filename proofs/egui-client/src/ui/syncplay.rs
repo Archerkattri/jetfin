@@ -239,8 +239,8 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
         let input = ui.add_sized(
             [(ui.available_width() - 170.0).clamp(100.0, 320.0), 38.0],
             egui::TextEdit::singleline(&mut app.sync_play_ui.group_name)
-                .hint_text("Group name")
-                .id_salt("syncplay_group_name"),
+                .id(egui::Id::unique("syncplay-group-name"))
+                .hint_text("Group name"),
         );
         input.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Group name"));
         let create = ui.add_enabled(

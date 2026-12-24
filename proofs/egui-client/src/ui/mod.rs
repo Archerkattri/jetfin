@@ -1125,6 +1125,8 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 let search = ui.add_sized(
                     [search_width, 36.0],
                     egui::TextEdit::singleline(&mut app.search.query)
+                        // The TV keyboard dock changes auto IDs; keep this editor's focus stable.
+                        .id(egui::Id::unique("topbar-search"))
                         .hint_text(ui_text(ids::BROWSE_SEARCH_HINT))
                         .align(direction::text_edit_anchor())
                         .margin(egui::Margin {
@@ -1134,6 +1136,15 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                             bottom: 9,
                         }),
                 );
+                if search.has_focus() {
+                    #[cfg(target_os = "android")]
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            egui::Id::unique("tv_active_text_preview"),
+                            ("Search".to_owned(), app.search.query.clone(), None::<usize>),
+                        );
+                    });
+                }
                 search_icon(ui.painter(), search.rect, colors.muted);
                 search_changed = search.changed();
                 search.widget_info(|| {
@@ -1199,6 +1210,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 ui.add_enabled(
                     !pending,
                     egui::TextEdit::singleline(&mut *app.quick_connect_approval_code)
+                        .id(egui::Id::unique("quick-connect-approval-code"))
                         .char_limit(6)
                         .hint_text(ui_text(ids::QUICK_CONNECT_APPROVAL_CODE)),
                 )
@@ -1303,6 +1315,7 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
             ui.horizontal(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut draft)
+                        .id(egui::Id::unique("metadata-manager-search-input"))
                         .hint_text(ui_text(ids::METADATA_FIND))
                         .char_limit(128),
                 );
@@ -1471,6 +1484,7 @@ fn account_preferences_window(ctx: &egui::Context, app: &mut KattriApp) {
                             ui.label(ui_text(ids::ACCOUNT_AUDIO));
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.audio_language)
+                                    .id(egui::Id::unique("account-audio-language"))
                                     .hint_text("eng")
                                     .desired_width(140.0)
                                     .char_limit(16),
@@ -1479,6 +1493,7 @@ fn account_preferences_window(ctx: &egui::Context, app: &mut KattriApp) {
                             ui.label(ui_text(ids::ACCOUNT_SUBTITLE));
                             ui.add(
                                 egui::TextEdit::singleline(&mut draft.subtitle_language)
+                                    .id(egui::Id::unique("account-subtitle-language"))
                                     .hint_text("eng")
                                     .desired_width(140.0)
                                     .char_limit(16),
@@ -1975,6 +1990,7 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
             ui.add_sized(
                 [ui.available_width(), 34.0],
                 egui::TextEdit::singleline(&mut app.avatar_custom_path_input)
+                    .id(egui::Id::unique("avatar-custom-path"))
                     .hint_text("C:\\path\\to\\avatar.png"),
             );
             ui.horizontal(|ui| {

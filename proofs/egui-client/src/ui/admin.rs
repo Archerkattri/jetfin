@@ -1013,6 +1013,11 @@ fn show_sessions_section(
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut draft)
+                                .id(egui::Id::unique((
+                                    "admin-session-message-input",
+                                    &session_id,
+                                    index,
+                                )))
                                 .desired_width(220.0)
                                 .hint_text("Send message to device"),
                         );

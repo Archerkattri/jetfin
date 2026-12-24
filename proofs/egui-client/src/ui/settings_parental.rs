@@ -170,6 +170,7 @@ pub(super) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     let caption = ui.label(ui_text(ids::PARENTAL_LABEL_PIN));
                     ui.add(
                         egui::TextEdit::singleline(&mut session.pin_entry)
+                            .id(egui::Id::unique("parental-pin-entry"))
                             .password(true)
                             .char_limit(8),
                     )
@@ -253,6 +254,7 @@ fn new_pin_form(ui: &mut Ui, session: &mut ParentalSession, colors: Palette, tit
         let caption = ui.label(ui_text(ids::PARENTAL_LABEL_NEW_PIN));
         ui.add(
             egui::TextEdit::singleline(&mut session.new_pin)
+                .id(egui::Id::unique("parental-new-pin"))
                 .password(true)
                 .char_limit(8),
         )
@@ -262,6 +264,7 @@ fn new_pin_form(ui: &mut Ui, session: &mut ParentalSession, colors: Palette, tit
         let caption = ui.label(ui_text(ids::PARENTAL_LABEL_REPEAT_PIN));
         ui.add(
             egui::TextEdit::singleline(&mut session.confirm_pin)
+                .id(egui::Id::unique("parental-confirm-pin"))
                 .password(true)
                 .char_limit(8),
         )

@@ -635,6 +635,10 @@ fn user_row(
                         ui.label(RichText::new("New password").color(colors.muted));
                         let field = ui.add(
                             egui::TextEdit::singleline(&mut *draft.new_password)
+                                .id(egui::Id::unique((
+                                    "admin-user-reset-password",
+                                    draft.user_id.as_str(),
+                                )))
                                 .password(true)
                                 .char_limit(MAX_PASSWORD_BYTES)
                                 .hint_text("New password"),
@@ -721,6 +725,7 @@ fn draw_create_dialog(
         ui.label("User name");
         let name = ui.add(
             egui::TextEdit::singleline(&mut state.create_name)
+                .id(egui::Id::unique("admin-user-create-name"))
                 .char_limit(MAX_USER_NAME_BYTES)
                 .hint_text("Name shown on the server"),
         );
@@ -733,6 +738,7 @@ fn draw_create_dialog(
         ui.label("Password");
         let password = ui.add(
             egui::TextEdit::singleline(&mut *state.create_password)
+                .id(egui::Id::unique("admin-user-create-password"))
                 .password(true)
                 .char_limit(MAX_PASSWORD_BYTES)
                 .hint_text("Initial password"),
@@ -803,6 +809,7 @@ fn draw_rename_dialog(
         ui.label("New user name");
         let field = ui.add(
             egui::TextEdit::singleline(&mut draft.name)
+                .id(egui::Id::unique("admin-user-rename-name"))
                 .char_limit(MAX_USER_NAME_BYTES)
                 .hint_text("User name"),
         );
@@ -1022,6 +1029,7 @@ fn draw_delete_dialog(
         ui.label(format!("Type {} to confirm.", draft.target_name));
         let confirmation = ui.add(
             egui::TextEdit::singleline(&mut draft.typed_name)
+                .id(egui::Id::unique("admin-user-delete-confirm-name"))
                 .char_limit(draft.target_name.chars().count().max(1))
                 .hint_text("Exact user name"),
         );

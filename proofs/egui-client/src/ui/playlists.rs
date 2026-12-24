@@ -218,6 +218,7 @@ fn create_playlist_controls(
     ui.horizontal_wrapped(|ui| {
         let name_input = ui.add(
             egui::TextEdit::singleline(&mut state.create_name)
+                .id(egui::Id::unique("playlists-create-name"))
                 .char_limit(MAX_PLAYLIST_NAME_CHARS)
                 .hint_text(ui_text(ids::PLAYLISTS_HINT_NAME)),
         );

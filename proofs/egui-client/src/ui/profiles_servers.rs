@@ -302,6 +302,10 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     ui.horizontal(|ui| {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut rename.draft)
+                                .id(egui::Id::unique((
+                                    "profiles-rename-input",
+                                    row.name.as_str(),
+                                )))
                                 .hint_text("new-profile-name")
                                 .char_limit(model::PROFILE_NAME_MAX_LEN),
                         );
@@ -347,6 +351,7 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     ui.horizontal(|ui| {
         let edit = ui.add(
             egui::TextEdit::singleline(&mut state.create_draft)
+                .id(egui::Id::unique("profiles-create-name"))
                 .hint_text("kids")
                 .char_limit(model::PROFILE_NAME_MAX_LEN),
         );
@@ -479,6 +484,10 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     ui.horizontal(|ui| {
                         let edit = ui.add(
                             egui::TextEdit::singleline(&mut rename.draft)
+                                .id(egui::Id::unique((
+                                    "saved-servers-rename-input",
+                                    row.base_url.as_str(),
+                                )))
                                 .hint_text("Living room")
                                 .char_limit(model::SERVER_NAME_MAX_LEN),
                         );

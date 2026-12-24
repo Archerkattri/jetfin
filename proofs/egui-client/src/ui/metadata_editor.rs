@@ -685,6 +685,7 @@ impl MetadataEditor {
         ui.label(ui_text(ids::METADATA_FIELD_OVERVIEW));
         ui.add(
             egui::TextEdit::multiline(&mut draft.overview)
+                .id(egui::Id::unique("metadata-editor-overview"))
                 .desired_rows(5)
                 .desired_width(f32::INFINITY),
         );
@@ -743,7 +744,14 @@ impl MetadataEditor {
                 text_row(ui, ids::METADATA_FIELD_YEAR, &mut self.search_year);
                 for (provider, value) in &mut self.search_ids {
                     ui.label(provider.as_str());
-                    ui.add(egui::TextEdit::singleline(value).desired_width(320.0));
+                    ui.add(
+                        egui::TextEdit::singleline(value)
+                            .id(egui::Id::unique((
+                                "metadata-search-provider-id",
+                                provider.as_str(),
+                            )))
+                            .desired_width(320.0),
+                    );
                     ui.end_row();
                 }
             });
@@ -1081,7 +1089,11 @@ impl MetadataEditor {
 
 fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.label(ui_text(label));
-    ui.add(egui::TextEdit::singleline(value).desired_width(360.0));
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .id(egui::Id::unique(("metadata-text-row", label)))
+            .desired_width(360.0),
+    );
     ui.end_row();
 }
 

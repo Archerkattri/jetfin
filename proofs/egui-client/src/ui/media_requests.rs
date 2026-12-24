@@ -1732,6 +1732,7 @@ fn search_row(ui: &mut Ui, state: &mut MediaRequestsState) {
         let mut text = state.query().to_owned();
         let response = ui.add(
             egui::TextEdit::singleline(&mut text)
+                .id(egui::Id::unique("media-requests-search-title"))
                 .hint_text("Title")
                 .desired_width(260.0),
         );
