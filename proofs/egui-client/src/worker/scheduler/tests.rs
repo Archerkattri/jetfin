@@ -257,8 +257,7 @@ impl Gate {
 
 #[derive(Default)]
 struct HttpControl {
-    gate_path: Mutex<Option<String>>,
-    gate: Mutex<Option<Arc<Gate>>>,
+    pauses: Mutex<Vec<(String, Arc<Gate>)>>,
     active_reads: AtomicUsize,
     max_reads: AtomicUsize,
     entered: Mutex<Vec<String>>,
@@ -305,8 +304,11 @@ impl LocalServer {
 
     fn pause(&self, path_fragment: &str) -> Arc<Gate> {
         let gate = Arc::new(Gate::new());
-        *self.control.gate_path.lock().expect("gate path lock") = Some(path_fragment.into());
-        *self.control.gate.lock().expect("gate lock") = Some(gate.clone());
+        self.control
+            .pauses
+            .lock()
+            .expect("pauses lock")
+            .push((path_fragment.into(), gate.clone()));
         gate
     }
 
@@ -336,10 +338,10 @@ impl LocalServer {
 
 impl Drop for LocalServer {
     fn drop(&mut self) {
-        if let Ok(gate) = self.control.gate.lock()
-            && let Some(gate) = gate.as_ref()
-        {
-            gate.release();
+        if let Ok(pauses) = self.control.pauses.lock() {
+            for (_, gate) in pauses.iter() {
+                gate.release();
+            }
         }
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
@@ -396,16 +398,15 @@ fn serve_one(mut stream: TcpStream, control: Arc<HttpControl>) {
         .push(path.clone());
     control.entered_changed.notify_all();
 
-    let should_pause = control
-        .gate_path
+    let gates: Vec<Arc<Gate>> = control
+        .pauses
         .lock()
-        .expect("gate path lock")
-        .as_ref()
-        .is_some_and(|fragment| fragment == "READ" && is_read || path.contains(fragment));
-    // Clone the gate out first: a guard held across wait() would block LocalServer::drop
-    // when an assertion fails before the test releases the gate.
-    let gate = control.gate.lock().expect("gate lock").clone();
-    if should_pause && let Some(gate) = gate {
+        .expect("pauses lock")
+        .iter()
+        .filter(|(fragment, _)| fragment == "READ" && is_read || path.contains(fragment))
+        .map(|(_, gate)| gate.clone())
+        .collect();
+    for gate in gates {
         gate.wait();
     }
     if is_read {
@@ -805,6 +806,7 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
 
     server.control.entered.lock().expect("entered lock").clear();
     let inflight_gate = server.pause("/Sessions/Playing");
+    let control_gate = server.pause("/UserFavoriteItems");
     queue
         .send(WorkerCommand::ReportPlayback {
             request_id: 20,
@@ -813,8 +815,17 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
             ),
         })
         .expect("start slow protected playback report");
-    server.wait_entered(1);
+    // Occupy the control lane too so the follow-up SetPlayed is deterministically queued.
+    queue
+        .send(WorkerCommand::SetFavorite {
+            request_id: 19,
+            item_id: "in-flight-favorite".into(),
+            favorite: true,
+        })
+        .expect("start slow protected favorite mutation");
+    server.wait_entered(2);
     inflight_gate.wait_until_entered();
+    control_gate.wait_until_entered();
     queue
         .send(WorkerCommand::SetPlayed {
             request_id: 21,
@@ -845,11 +856,17 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
         .expect("queue reconnect after disconnect barrier");
 
     let mut inflight_failed = false;
+    let mut inflight_control_failed = false;
     let mut queued_failed = false;
     let mut queued_report_failed = false;
     let mut reconnected = false;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !(inflight_failed && queued_failed && queued_report_failed && reconnected) {
+    while !(inflight_failed
+        && inflight_control_failed
+        && queued_failed
+        && queued_report_failed
+        && reconnected)
+    {
         assert!(
             Instant::now() < deadline,
             "disconnect did not report cancellations and run post-barrier connect"
@@ -861,6 +878,14 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
             }) => {
                 assert!(message.contains("server operation may already have completed"));
                 inflight_failed = true;
+            }
+            Ok(WorkerEvent::FavoriteStateFailed {
+                request_id: 19,
+                message,
+                ..
+            }) => {
+                assert!(message.contains("server operation may already have completed"));
+                inflight_control_failed = true;
             }
             Ok(WorkerEvent::WatchedStateFailed {
                 request_id: 21,
@@ -883,6 +908,11 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
     }
     let paths = server.control.entered.lock().expect("entered lock").clone();
     assert!(paths.iter().any(|path| path.contains("/Sessions/Playing")));
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.contains("/UserFavoriteItems/in-flight-favorite"))
+    );
     assert!(!paths.iter().any(|path| path.contains("queued-item")));
     assert_eq!(
         paths
@@ -892,6 +922,7 @@ fn disconnect_cancels_inflight_and_queued_controls_then_retains_work_after_barri
         1
     );
 
+    control_gate.release();
     inflight_gate.release();
     queue.shutdown();
     assert_eq!(
