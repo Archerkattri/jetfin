@@ -29,6 +29,7 @@ ignore = [
     { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.5 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
     { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.1 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.1 unmaintained; no safe upgrade; Linux accessibility path via atspi/zbus 5. Re-check by 2027-01-22." },
+    { id = "RUSTSEC-2026-0293", reason = "ringbuf 0.4.8 Consumer::skip/clear panic-safety; pulled in via librqbit-utp 0.7.0 -> librqbit 9.1.0 (latest on crates.io, no safe upgrade yet). Re-check by 2027-01-22." },
 ]
 
 [licenses]
