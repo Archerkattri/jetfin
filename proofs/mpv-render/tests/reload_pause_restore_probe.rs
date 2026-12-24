@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn wait_for(session: &MpvSession, predicate: impl Fn(&MpvEvent) -> bool) -> MpvEvent {
+fn wait_for(session: &MpvSession, mut predicate: impl FnMut(&MpvEvent) -> bool) -> MpvEvent {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(event) = session.try_event()
@@ -26,12 +26,16 @@ fn wait_for(session: &MpvSession, predicate: impl Fn(&MpvEvent) -> bool) -> MpvE
     }
 }
 
-fn command(session: &MpvSession, args: &[&str]) {
+fn command(session: &MpvSession, args: &[&str]) -> bool {
     let id = session.command(args).expect("command queued");
+    let mut file_loaded = false;
     let reply = wait_for(session, |event| {
+        // FileLoaded can arrive while a command reply is still pending.
+        file_loaded |= event.kind == EventKind::FileLoaded;
         event.request_id == id.get() && event.kind == EventKind::CommandReply
     });
     assert_eq!(reply.error, 0, "command {args:?}");
+    file_loaded
 }
 
 fn run_case(session: &MpvSession, unpause_after_load: bool) -> (f64, Vec<bool>) {
@@ -41,17 +45,12 @@ fn run_case(session: &MpvSession, unpause_after_load: bool) -> (f64, Vec<bool>) 
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/clip-h264-aac.mkv"
     );
-    let load = session
-        .command(&["loadfile", clip, "replace"])
-        .expect("load queued");
-    wait_for(session, |event| {
-        event.request_id == load.get() && event.kind == EventKind::CommandReply
-    });
-    if unpause_after_load {
+    let loaded_before_unpause = command(session, &["loadfile", clip, "replace"]);
+    if unpause_after_load && !loaded_before_unpause {
         wait_for(session, |event| event.kind == EventKind::FileLoaded);
     }
-    command(session, &["set", "pause", "no"]);
-    if !unpause_after_load {
+    let loaded_during_unpause = command(session, &["set", "pause", "no"]);
+    if !(unpause_after_load || loaded_before_unpause || loaded_during_unpause) {
         wait_for(session, |event| event.kind == EventKind::FileLoaded);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
