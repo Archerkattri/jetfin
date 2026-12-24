@@ -389,7 +389,7 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            reduce_motion: true,
+            reduce_motion: false,
             brand_display: BrandDisplay::default(),
             theme_preset: ThemePreset::default(),
             custom_theme_enabled: false,
@@ -2675,6 +2675,16 @@ mod theme_preset_tests {
         let parsed: GeneralSettings =
             toml::from_str("reduce_motion = false\n").expect("partial general parses");
         assert_eq!(parsed.theme_preset, ThemePreset::JellyfinDark);
+    }
+
+    #[test]
+    fn new_profiles_keep_interface_motion_enabled_unless_requested() {
+        let default = GeneralSettings::default();
+        assert!(!default.reduce_motion);
+        assert!(default.home_hero_auto_rotate);
+        let reduced: GeneralSettings =
+            toml::from_str("reduce_motion = true\n").expect("explicit reduce motion parses");
+        assert!(reduced.reduce_motion);
     }
 }
 
