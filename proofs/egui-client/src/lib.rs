@@ -13,6 +13,7 @@ mod saved_servers;
 mod service_credentials;
 mod settings_state;
 mod sign_in;
+mod stream_launch;
 mod theme;
 mod trickplay;
 mod ui;

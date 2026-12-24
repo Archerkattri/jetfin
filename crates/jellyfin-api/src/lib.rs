@@ -37,6 +37,7 @@ pub mod segments;
 mod series;
 pub mod session_reporting;
 pub mod sonarr;
+pub mod stream_addon;
 mod syncplay;
 pub mod system_time;
 mod theme_media;

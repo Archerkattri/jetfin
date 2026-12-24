@@ -1673,6 +1673,46 @@ fn clear_service_connection_key_drafts(ctx: &egui::Context) {
     });
 }
 
+/// Build a placeholder URL for a companion service (Seerr/Radarr/Sonarr)
+/// sharing the active Jellyfin server's scheme and host.
+fn service_url_hint(jellyfin_url: &str, default_port: u16) -> String {
+    let trimmed = jellyfin_url.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && matches!(scheme, "http" | "https")
+    {
+        let authority = rest.split('/').next().unwrap_or("");
+        let authority = authority.split('?').next().unwrap_or("");
+        let authority = authority.split('#').next().unwrap_or("");
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if authority.starts_with('[') {
+            authority
+                .find(']')
+                .map(|end| &authority[..=end])
+                .unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if !host.is_empty() {
+            return format!("{scheme}://{host}:{default_port}");
+        }
+    }
+    format!("http://127.0.0.1:{default_port}")
+}
+
+/// Build the clickable browser link to a service's API-key settings page.
+/// Accepts only `http`/`https` URLs and refuses userinfo, queries, or fragments.
+fn service_settings_link(base_url: &str, settings_path: &str) -> Option<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    Some(format!("{trimmed}{settings_path}"))
+}
+
 fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     use super::media_requests::Service;
 
@@ -1705,11 +1745,30 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         }
 
         let services = [
-            (Service::Seerr, "Seerr", "http://127.0.0.1:5055"),
-            (Service::Radarr, "Radarr", "http://127.0.0.1:7878"),
-            (Service::Sonarr, "Sonarr", "http://127.0.0.1:8989"),
+            (
+                Service::Seerr,
+                "Seerr",
+                5055_u16,
+                "/settings/main",
+                "API key: Settings \u{2192} General \u{2192} API Key (requires an admin account).",
+            ),
+            (
+                Service::Radarr,
+                "Radarr",
+                7878_u16,
+                "/settings/general",
+                "API key: Settings \u{2192} General \u{2192} Security \u{2192} API Key.",
+            ),
+            (
+                Service::Sonarr,
+                "Sonarr",
+                8989_u16,
+                "/settings/general",
+                "API key: Settings \u{2192} General \u{2192} Security \u{2192} API Key.",
+            ),
         ];
-        for (service, label, hint) in services {
+        for (service, label, default_port, settings_path, key_hint) in services {
+            let hint = service_url_hint(&app.server_url, default_port);
             ui.separator();
             ui.add_space(6.0);
             let configured = app.requests.services().configured(service);
@@ -1742,7 +1801,7 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 ui.label("Base URL");
                 ui.add(
                     egui::TextEdit::singleline(&mut url)
-                        .hint_text(hint)
+                        .hint_text(&hint)
                         .desired_width(300.0),
                 );
             });
@@ -1754,6 +1813,25 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                         .hint_text("Stored in OS keyring")
                         .desired_width(300.0),
                 );
+            });
+            let settings_link = service_settings_link(
+                if url.trim().is_empty() {
+                    &hint
+                } else {
+                    url.trim()
+                },
+                settings_path,
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(key_hint).color(colors.muted).size(11.5));
+                if let Some(link) = settings_link
+                    && ui
+                        .link(RichText::new("Open settings \u{2197}").size(11.5))
+                        .on_hover_text(&link)
+                        .clicked()
+                {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                }
             });
             ui.horizontal(|ui| {
                 if ui
@@ -1813,6 +1891,83 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             });
             ui.add_space(6.0);
         }
+
+        ui.separator();
+        ui.add_space(6.0);
+        ui.collapsing("Advanced: External Stream Source URL (optional)", |ui| {
+            let stream_addon_configured = app.requests.services().stream_addon_configured();
+            let stream_addon_busy = app.stream_addon_busy();
+            let stream_addon_status = app.stream_addon_status();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(stream_addon_status)
+                        .color(if stream_addon_configured && !stream_addon_busy {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        })
+                        .size(12.0),
+                );
+            });
+            muted(
+                ui,
+                colors,
+                "Not needed for Radarr/Sonarr torrent streaming (use Find Torrents right on any \
+                 missing movie or episode). Only paste a URL here if you want an extra external \
+                 stream source. Stored exclusively in the OS keyring.",
+                12.0,
+            );
+            let stream_addon_id = egui::Id::unique(("svc_conn_stream_addon_url",));
+            let stream_addon_err_id = egui::Id::unique(("svc_conn_stream_addon_err",));
+            let mut stream_addon_url = ui
+                .data(|data| data.get_temp::<zeroize::Zeroizing<String>>(stream_addon_id))
+                .unwrap_or_default();
+            ui.add(
+                egui::TextEdit::singleline(&mut *stream_addon_url)
+                    .password(true)
+                    .hint_text("https://addon.example.com/manifest.json")
+                    .desired_width(360.0),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!stream_addon_busy, egui::Button::new("Save addon"))
+                    .clicked()
+                {
+                    let raw = stream_addon_url.trim().to_owned();
+                    match app.save_stream_addon(&raw) {
+                        Ok(()) => {
+                            stream_addon_url.clear();
+                            ui.data_mut(|data| data.remove::<String>(stream_addon_err_id));
+                        }
+                        Err(err) => {
+                            ui.data_mut(|data| data.insert_temp(stream_addon_err_id, err));
+                        }
+                    }
+                }
+                if stream_addon_configured
+                    && ui
+                        .add_enabled(!stream_addon_busy, egui::Button::new("Disconnect addon"))
+                        .clicked()
+                {
+                    app.disconnect_stream_addon();
+                    ui.data_mut(|data| data.remove::<String>(stream_addon_err_id));
+                }
+            });
+            let stream_addon_err = app
+                .stream_addon_error()
+                .map(str::to_owned)
+                .or_else(|| ui.data(|data| data.get_temp::<String>(stream_addon_err_id)));
+            if let Some(err) = stream_addon_err {
+                ui.label(RichText::new(err).color(colors.danger).size(12.0));
+            }
+            ui.data_mut(|data| {
+                if stream_addon_url.is_empty() {
+                    data.remove::<zeroize::Zeroizing<String>>(stream_addon_id);
+                } else {
+                    data.insert_temp(stream_addon_id, stream_addon_url);
+                }
+            });
+        });
     });
 }
 
@@ -2726,5 +2881,39 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn service_url_hint_follows_jellyfin_host_and_scheme() {
+        assert_eq!(
+            super::service_url_hint("http://192.0.2.10:8096", 5055),
+            "http://192.0.2.10:5055"
+        );
+        assert_eq!(
+            super::service_url_hint("https://media.example.com/jellyfin", 7878),
+            "https://media.example.com:7878"
+        );
+        assert_eq!(
+            super::service_url_hint("http://[::1]:8096/", 8989),
+            "http://[::1]:8989"
+        );
+        assert_eq!(super::service_url_hint("", 5055), "http://127.0.0.1:5055");
+    }
+
+    #[test]
+    fn service_settings_link_validates_http_and_appends_path() {
+        assert_eq!(
+            super::service_settings_link("http://192.0.2.10:5055/", "/settings/main"),
+            Some("http://192.0.2.10:5055/settings/main".to_owned())
+        );
+        assert_eq!(
+            super::service_settings_link("https://radarr.example", "/settings/general"),
+            Some("https://radarr.example/settings/general".to_owned())
+        );
+        assert!(super::service_settings_link("javascript:alert(1)", "/settings/main").is_none());
+        assert!(
+            super::service_settings_link("http://user:pw@host:5055", "/settings/main").is_none()
+        );
+        assert!(super::service_settings_link("http://host:5055?a=1", "/settings/main").is_none());
     }
 }

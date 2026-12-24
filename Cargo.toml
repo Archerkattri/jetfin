@@ -5,6 +5,7 @@ members = [
     "crates/playback-relay",
     "crates/kattri-settings",
     "crates/kattri-downloads",
+    "crates/kattri-torrent-stream",
     "crates/kattri-guard",
     "crates/kattri-logging",
     "crates/kattri-i18n",

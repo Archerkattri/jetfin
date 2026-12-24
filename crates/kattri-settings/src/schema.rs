@@ -463,7 +463,7 @@ impl GeneralSettings {
         self.interface_locale = locale;
     }
 
-    /// The combined Continue Watching + Next Up row switch (Wholphin parity).
+    /// The combined Continue Watching + Next Up row switch.
     ///
     /// This is the same stored value as the `home_combine_continue_next_up` key, exposed
     /// under the feature's name. There is exactly one key, so the two names can never

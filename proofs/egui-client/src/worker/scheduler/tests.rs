@@ -1211,6 +1211,24 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
             },
         ),
         (
+            STREAM_LAUNCH_KEY,
+            WorkerCommand::StartExternalStream {
+                generation: 42,
+                title: String::new(),
+                url: Default::default(),
+                headers: Vec::new(),
+            },
+        ),
+        (
+            STREAM_LAUNCH_KEY,
+            WorkerCommand::StartTorrentStream {
+                generation: 43,
+                title: String::new(),
+                magnet_or_hash: Default::default(),
+                file_idx: None,
+            },
+        ),
+        (
             MEDIA_REQUESTS_READ_KEY,
             WorkerCommand::MediaRequests {
                 command: MediaRequestsCommand::LoadDiscover {

@@ -11,24 +11,27 @@ use std::fmt;
 use std::time::Duration;
 
 use jellyfin_api::radarr::{
-    MoviesSearchCommand, RadarrClient, RadarrConfig, RadarrError, RadarrMovie, RadarrQueueItem,
-    ToggleMonitoredRequest,
+    MoviesSearchCommand, RadarrClient, RadarrConfig, RadarrError, RadarrMovie, RadarrMoviePage,
+    RadarrQueueItem, RadarrRelease, ToggleMonitoredRequest,
 };
 use jellyfin_api::seerr::{
-    MAX_SEERR_RESPONSE_BYTES, SeerrConfig, SeerrError, SeerrRequestPayload, SeerrRequestResponse,
-    SeerrSearchResponse, SeerrSearchResult, decode as decode_seerr,
+    MAX_SEERR_RESPONSE_BYTES, SeerrConfig, SeerrDiscoverFeed, SeerrError, SeerrRequestPayload,
+    SeerrRequestResponse, SeerrSearchResponse, SeerrSearchResult, decode as decode_seerr,
 };
 use jellyfin_api::sonarr::{
     SonarrClient, SonarrCommand, SonarrConfig, SonarrError, SonarrQueueItem,
     SonarrSeasonPassRequest, SonarrSeries, SonarrSeriesEditorRequest,
+};
+use jellyfin_api::stream_addon::{
+    StreamAddonClient, StreamAddonConfig, StreamAddonError, StreamAddonStream,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::ui::media_requests::{
-    MediaRequestsAction, MediaRequestsState, QueueSnapshot, QueueStatus, RequestsTab,
-    SeerrSearchRequest,
+    MediaRequestsAction, MediaRequestsState, QueueSnapshot, QueueStatus, ReleaseSnapshot,
+    RequestsTab, SeerrSearchRequest, StreamMediaType, TorrentReleaseRow,
 };
 
 /// Header that carries the Seerr API key. The key is never a query parameter.
@@ -44,6 +47,7 @@ pub(crate) struct ConfiguredServices {
     seerr: bool,
     radarr: bool,
     sonarr: bool,
+    stream_addon: bool,
 }
 
 impl ConfiguredServices {
@@ -52,7 +56,13 @@ impl ConfiguredServices {
             seerr,
             radarr,
             sonarr,
+            stream_addon: false,
         }
+    }
+
+    pub(crate) const fn with_stream_addon(mut self, stream_addon: bool) -> Self {
+        self.stream_addon = stream_addon;
+        self
     }
 
     pub(crate) const fn seerr(self) -> bool {
@@ -67,11 +77,16 @@ impl ConfiguredServices {
         self.sonarr
     }
 
+    pub(crate) const fn stream_addon(self) -> bool {
+        self.stream_addon
+    }
+
     const fn has(self, service: MediaRequestsService) -> bool {
         match service {
             MediaRequestsService::Seerr => self.seerr,
             MediaRequestsService::Radarr => self.radarr,
             MediaRequestsService::Sonarr => self.sonarr,
+            MediaRequestsService::StreamAddon => self.stream_addon,
         }
     }
 }
@@ -82,6 +97,7 @@ pub(crate) enum MediaRequestsService {
     Seerr,
     Radarr,
     Sonarr,
+    StreamAddon,
 }
 
 impl MediaRequestsService {
@@ -90,6 +106,7 @@ impl MediaRequestsService {
             Self::Seerr => "Seerr",
             Self::Radarr => "Radarr",
             Self::Sonarr => "Sonarr",
+            Self::StreamAddon => "Stream addon",
         }
     }
 }
@@ -102,6 +119,7 @@ pub(crate) enum MediaRequestsError {
     Seerr(SeerrClientError),
     Radarr(RadarrError),
     Sonarr(SonarrError),
+    StreamAddon(StreamAddonError),
 }
 
 impl fmt::Display for MediaRequestsError {
@@ -116,7 +134,14 @@ impl fmt::Display for MediaRequestsError {
             Self::Seerr(error) => write!(formatter, "{error}"),
             Self::Radarr(error) => write!(formatter, "{error}"),
             Self::Sonarr(error) => write!(formatter, "{error}"),
+            Self::StreamAddon(error) => write!(formatter, "{error}"),
         }
+    }
+}
+
+impl From<StreamAddonError> for MediaRequestsError {
+    fn from(error: StreamAddonError) -> Self {
+        Self::StreamAddon(error)
     }
 }
 
@@ -147,6 +172,11 @@ pub(crate) enum MediaRequestsCommand {
         request_id: u64,
         search: SeerrSearchRequest,
     },
+    LoadDiscoverFeed {
+        request_id: u64,
+        feed: SeerrDiscoverFeed,
+        page: u32,
+    },
     LoadRequests {
         request_id: u64,
     },
@@ -154,6 +184,12 @@ pub(crate) enum MediaRequestsCommand {
         request_id: u64,
     },
     LoadSeries {
+        request_id: u64,
+    },
+    LoadCalendar {
+        request_id: u64,
+    },
+    LoadWanted {
         request_id: u64,
     },
     LoadQueue {
@@ -193,15 +229,36 @@ pub(crate) enum MediaRequestsCommand {
         series_id: i64,
         season_number: i64,
     },
+    LoadStreams {
+        request_id: u64,
+        media_type: StreamMediaType,
+        imdb_id: String,
+        title: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+    },
+    LoadMovieReleases {
+        request_id: u64,
+        movie_id: i64,
+        title: String,
+    },
+    LoadEpisodeReleases {
+        request_id: u64,
+        episode_id: i64,
+        title: String,
+    },
 }
 
 impl MediaRequestsCommand {
     pub(crate) fn request_id(&self) -> u64 {
         match self {
             Self::LoadDiscover { request_id, .. }
+            | Self::LoadDiscoverFeed { request_id, .. }
             | Self::LoadRequests { request_id }
             | Self::LoadMovies { request_id }
             | Self::LoadSeries { request_id }
+            | Self::LoadCalendar { request_id }
+            | Self::LoadWanted { request_id }
             | Self::LoadQueue { request_id }
             | Self::RequestMovie { request_id, .. }
             | Self::RequestSeries { request_id, .. }
@@ -209,7 +266,10 @@ impl MediaRequestsCommand {
             | Self::SearchMovie { request_id, .. }
             | Self::ToggleSeriesMonitored { request_id, .. }
             | Self::ToggleSeasonMonitored { request_id, .. }
-            | Self::SearchSeason { request_id, .. } => *request_id,
+            | Self::SearchSeason { request_id, .. }
+            | Self::LoadStreams { request_id, .. }
+            | Self::LoadMovieReleases { request_id, .. }
+            | Self::LoadEpisodeReleases { request_id, .. } => *request_id,
         }
     }
 
@@ -218,20 +278,30 @@ impl MediaRequestsCommand {
         matches!(
             self,
             Self::LoadDiscover { .. }
+                | Self::LoadDiscoverFeed { .. }
                 | Self::LoadRequests { .. }
                 | Self::LoadMovies { .. }
                 | Self::LoadSeries { .. }
+                | Self::LoadCalendar { .. }
+                | Self::LoadWanted { .. }
                 | Self::LoadQueue { .. }
+                | Self::LoadStreams { .. }
+                | Self::LoadMovieReleases { .. }
+                | Self::LoadEpisodeReleases { .. }
         )
     }
 
     /// The tab a load refreshes. Mutations return `None`: they do not own list state.
     pub(crate) fn tab(&self) -> Option<RequestsTab> {
         match self {
-            Self::LoadDiscover { .. } => Some(RequestsTab::Discover),
+            Self::LoadDiscover { .. } | Self::LoadDiscoverFeed { .. } => {
+                Some(RequestsTab::Discover)
+            }
             Self::LoadRequests { .. } => Some(RequestsTab::Requests),
             Self::LoadMovies { .. } => Some(RequestsTab::Movies),
             Self::LoadSeries { .. } => Some(RequestsTab::Series),
+            Self::LoadCalendar { .. } => Some(RequestsTab::Calendar),
+            Self::LoadWanted { .. } => Some(RequestsTab::Wanted),
             Self::LoadQueue { .. } => Some(RequestsTab::Queue),
             _ => None,
         }
@@ -257,6 +327,14 @@ pub(crate) enum MediaRequestsEvent {
         request_id: u64,
         series: Vec<SonarrSeries>,
     },
+    CalendarLoaded {
+        request_id: u64,
+        calendar: ReleaseSnapshot,
+    },
+    WantedLoaded {
+        request_id: u64,
+        wanted: ReleaseSnapshot,
+    },
     QueueLoaded {
         request_id: u64,
         queue: QueueSnapshot,
@@ -264,6 +342,16 @@ pub(crate) enum MediaRequestsEvent {
     ActionFinished {
         request_id: u64,
         action: MediaRequestsAction,
+    },
+    StreamsLoaded {
+        request_id: u64,
+        title: String,
+        streams: Vec<StreamAddonStream>,
+    },
+    ReleasesLoaded {
+        request_id: u64,
+        title: String,
+        releases: Vec<TorrentReleaseRow>,
     },
     Failed {
         request_id: u64,
@@ -280,8 +368,12 @@ impl MediaRequestsEvent {
             | Self::RequestsLoaded { request_id, .. }
             | Self::MoviesLoaded { request_id, .. }
             | Self::SeriesLoaded { request_id, .. }
+            | Self::CalendarLoaded { request_id, .. }
+            | Self::WantedLoaded { request_id, .. }
             | Self::QueueLoaded { request_id, .. }
             | Self::ActionFinished { request_id, .. }
+            | Self::StreamsLoaded { request_id, .. }
+            | Self::ReleasesLoaded { request_id, .. }
             | Self::Failed { request_id, .. } => *request_id,
         }
     }
@@ -294,8 +386,12 @@ impl MediaRequestsEvent {
             Self::RequestsLoaded { .. } => Some(RequestsTab::Requests),
             Self::MoviesLoaded { .. } => Some(RequestsTab::Movies),
             Self::SeriesLoaded { .. } => Some(RequestsTab::Series),
+            Self::CalendarLoaded { .. } => Some(RequestsTab::Calendar),
+            Self::WantedLoaded { .. } => Some(RequestsTab::Wanted),
             Self::QueueLoaded { .. } => Some(RequestsTab::Queue),
-            Self::ActionFinished { .. } => None,
+            Self::ActionFinished { .. }
+            | Self::StreamsLoaded { .. }
+            | Self::ReleasesLoaded { .. } => None,
             Self::Failed { tab, .. } => *tab,
         }
     }
@@ -326,12 +422,32 @@ pub(crate) fn apply_event(
             state.set_series(series);
             None
         }
+        MediaRequestsEvent::CalendarLoaded { calendar, .. } => {
+            let notice = calendar.failure_notice();
+            state.set_calendar(calendar);
+            notice
+        }
+        MediaRequestsEvent::WantedLoaded { wanted, .. } => {
+            let notice = wanted.failure_notice();
+            state.set_wanted(wanted);
+            notice
+        }
         MediaRequestsEvent::QueueLoaded { queue, .. } => {
             // A partial queue stays loaded: one service's failure must not
             // hide the other service's rows. The notice names the failure.
             let notice = queue.failure_notice();
             state.set_queue(queue);
             notice
+        }
+        MediaRequestsEvent::StreamsLoaded { title, streams, .. } => {
+            state.set_stream_results(title, streams);
+            None
+        }
+        MediaRequestsEvent::ReleasesLoaded {
+            title, releases, ..
+        } => {
+            state.set_release_results(title, releases);
+            None
         }
         MediaRequestsEvent::ActionFinished { action, .. } => Some(match action {
             MediaRequestsAction::RequestMovie { .. }
@@ -343,6 +459,9 @@ pub(crate) fn apply_event(
             | MediaRequestsAction::ToggleSeriesMonitored { .. }
             | MediaRequestsAction::ToggleSeasonMonitored { .. } => "Monitoring updated.".to_owned(),
             MediaRequestsAction::RefreshQueue => "Queue refreshed.".to_owned(),
+            MediaRequestsAction::LoadStreams { .. } => "Streams loaded.".to_owned(),
+            MediaRequestsAction::FindMovieTorrents { .. }
+            | MediaRequestsAction::FindEpisodeTorrents { .. } => "Torrents loaded.".to_owned(),
         }),
         MediaRequestsEvent::Failed { tab, error, .. } => {
             if let Some(tab) = tab {
@@ -436,26 +555,67 @@ pub(crate) fn dispatch(
             }
             MediaRequestsCommand::LoadQueue { request_id }
         }
+        MediaRequestsAction::LoadStreams {
+            media_type,
+            imdb_id,
+            title,
+            season,
+            episode,
+        } => {
+            require(configured, MediaRequestsService::StreamAddon)?;
+            MediaRequestsCommand::LoadStreams {
+                request_id,
+                media_type,
+                imdb_id,
+                title,
+                season,
+                episode,
+            }
+        }
+        MediaRequestsAction::FindMovieTorrents { movie_id, title } => {
+            require(configured, MediaRequestsService::Radarr)?;
+            MediaRequestsCommand::LoadMovieReleases {
+                request_id,
+                movie_id,
+                title,
+            }
+        }
+        MediaRequestsAction::FindEpisodeTorrents { episode_id, title } => {
+            require(configured, MediaRequestsService::Sonarr)?;
+            MediaRequestsCommand::LoadEpisodeReleases {
+                request_id,
+                episode_id,
+                title,
+            }
+        }
     };
     Ok(command)
 }
 
-/// The load a tab wants, if any. Discover waits for search text; a tab whose
-/// service is missing is refused with the same safe error as an action.
+/// The load a tab wants, if any. Discover loads the selected feed when search
+/// is empty, or runs a search when query text is present.
 pub(crate) fn load_for_tab(
     request_id: u64,
     tab: RequestsTab,
     search: Option<SeerrSearchRequest>,
+    discover_feed: SeerrDiscoverFeed,
+    discover_page: u32,
     configured: ConfiguredServices,
 ) -> Result<Option<MediaRequestsCommand>, MediaRequestsError> {
     let command = match tab {
-        RequestsTab::Discover => match search {
-            Some(search) => {
-                require(configured, MediaRequestsService::Seerr)?;
-                Some(MediaRequestsCommand::LoadDiscover { request_id, search })
+        RequestsTab::Discover => {
+            require(configured, MediaRequestsService::Seerr)?;
+            match search {
+                Some(search) if !search.query.trim().is_empty() => {
+                    Some(MediaRequestsCommand::LoadDiscover { request_id, search })
+                }
+                _ => Some(MediaRequestsCommand::LoadDiscoverFeed {
+                    request_id,
+                    feed: discover_feed,
+                    page: discover_page.max(1),
+                }),
             }
-            None => None,
-        },
+        }
         RequestsTab::Requests => {
             require(configured, MediaRequestsService::Seerr)?;
             Some(MediaRequestsCommand::LoadRequests { request_id })
@@ -467,6 +627,22 @@ pub(crate) fn load_for_tab(
         RequestsTab::Series => {
             require(configured, MediaRequestsService::Sonarr)?;
             Some(MediaRequestsCommand::LoadSeries { request_id })
+        }
+        RequestsTab::Calendar => {
+            if !configured.has(MediaRequestsService::Radarr)
+                && !configured.has(MediaRequestsService::Sonarr)
+            {
+                return Err(MediaRequestsError::QueueNotConfigured);
+            }
+            Some(MediaRequestsCommand::LoadCalendar { request_id })
+        }
+        RequestsTab::Wanted => {
+            if !configured.has(MediaRequestsService::Radarr)
+                && !configured.has(MediaRequestsService::Sonarr)
+            {
+                return Err(MediaRequestsError::QueueNotConfigured);
+            }
+            Some(MediaRequestsCommand::LoadWanted { request_id })
         }
         RequestsTab::Queue => {
             if !configured.has(MediaRequestsService::Radarr)
@@ -541,12 +717,43 @@ impl ServiceAccess {
     }
 }
 
+/// Redacted manifest URL for a user-configured stream addon.
+pub(crate) struct StreamAddonAccess {
+    pub(crate) manifest_url: Zeroizing<String>,
+    pub(crate) allow_insecure_remote_http: bool,
+}
+
+impl fmt::Debug for StreamAddonAccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamAddonAccess")
+            .field("manifest_url", &"[REDACTED]")
+            .field(
+                "allow_insecure_remote_http",
+                &self.allow_insecure_remote_http,
+            )
+            .finish()
+    }
+}
+
+impl StreamAddonAccess {
+    pub(crate) fn stream_addon_client(self) -> Result<StreamAddonClient, StreamAddonError> {
+        let config = if self.allow_insecure_remote_http {
+            StreamAddonConfig::with_insecure_remote_http(&self.manifest_url)?
+        } else {
+            StreamAddonConfig::new(&self.manifest_url)?
+        };
+        StreamAddonClient::new(config)
+    }
+}
+
 /// Addresses and keys for the three services. The app never keeps this.
 #[derive(Debug, Default)]
 pub(crate) struct MediaRequestsConfig {
     pub(crate) seerr: Option<ServiceAccess>,
     pub(crate) radarr: Option<ServiceAccess>,
     pub(crate) sonarr: Option<ServiceAccess>,
+    pub(crate) stream_addon: Option<StreamAddonAccess>,
 }
 
 /// The clients owned by the API worker thread.
@@ -555,6 +762,7 @@ pub(crate) struct MediaRequestsServices {
     seerr: Option<SeerrClient>,
     radarr: Option<RadarrClient>,
     sonarr: Option<SonarrClient>,
+    stream_addon: Option<StreamAddonClient>,
 }
 
 impl MediaRequestsServices {
@@ -566,6 +774,9 @@ impl MediaRequestsServices {
         self.seerr = config.seerr.and_then(|access| access.seerr_client().ok());
         self.radarr = config.radarr.and_then(|access| access.radarr_client().ok());
         self.sonarr = config.sonarr.and_then(|access| access.sonarr_client().ok());
+        self.stream_addon = config
+            .stream_addon
+            .and_then(|access| access.stream_addon_client().ok());
         self.configured()
     }
 
@@ -575,6 +786,15 @@ impl MediaRequestsServices {
             self.radarr.is_some(),
             self.sonarr.is_some(),
         )
+        .with_stream_addon(self.stream_addon.is_some())
+    }
+
+    fn stream_addon(&self) -> Result<&StreamAddonClient, MediaRequestsError> {
+        self.stream_addon
+            .as_ref()
+            .ok_or(MediaRequestsError::NotConfigured(
+                MediaRequestsService::StreamAddon,
+            ))
     }
 
     fn seerr(&self) -> Result<&SeerrClient, MediaRequestsError> {
@@ -600,14 +820,16 @@ impl MediaRequestsServices {
     }
 }
 
-/// Run one command off the UI thread and turn its outcome into an event.
-pub(crate) async fn execute(
+/// Run one command with an optional independently configured stream addon client
+/// so updating the addon never resets Seerr, Radarr, or Sonarr.
+pub(crate) async fn execute_with_addon(
     command: MediaRequestsCommand,
     services: &MediaRequestsServices,
+    stream_addon: Option<&StreamAddonClient>,
 ) -> MediaRequestsEvent {
     let request_id = command.request_id();
     let tab = command.tab();
-    match run(command, services).await {
+    match run(command, services, stream_addon).await {
         Ok(event) => event,
         Err(error) => MediaRequestsEvent::Failed {
             request_id,
@@ -620,10 +842,22 @@ pub(crate) async fn execute(
 async fn run(
     command: MediaRequestsCommand,
     services: &MediaRequestsServices,
+    stream_addon: Option<&StreamAddonClient>,
 ) -> Result<MediaRequestsEvent, MediaRequestsError> {
     Ok(match command {
         MediaRequestsCommand::LoadDiscover { request_id, search } => {
             let response = services.seerr()?.search(&search.query, search.page).await?;
+            MediaRequestsEvent::DiscoverLoaded {
+                request_id,
+                results: response.results,
+            }
+        }
+        MediaRequestsCommand::LoadDiscoverFeed {
+            request_id,
+            feed,
+            page,
+        } => {
+            let response = services.seerr()?.discover(feed, page).await?;
             MediaRequestsEvent::DiscoverLoaded {
                 request_id,
                 results: response.results,
@@ -643,6 +877,17 @@ async fn run(
         MediaRequestsCommand::LoadSeries { request_id } => {
             let series = services.sonarr()?.series().await?;
             MediaRequestsEvent::SeriesLoaded { request_id, series }
+        }
+        MediaRequestsCommand::LoadCalendar { request_id } => {
+            let calendar = load_releases(services, ReleaseList::Calendar).await?;
+            MediaRequestsEvent::CalendarLoaded {
+                request_id,
+                calendar,
+            }
+        }
+        MediaRequestsCommand::LoadWanted { request_id } => {
+            let wanted = load_releases(services, ReleaseList::Wanted).await?;
+            MediaRequestsEvent::WantedLoaded { request_id, wanted }
         }
         MediaRequestsCommand::LoadQueue { request_id } => {
             let queue = load_queue(services).await?;
@@ -761,6 +1006,61 @@ async fn run(
                 },
             }
         }
+        MediaRequestsCommand::LoadStreams {
+            request_id,
+            media_type,
+            imdb_id,
+            title,
+            season,
+            episode,
+        } => {
+            let client = match stream_addon {
+                Some(client) => client,
+                None => services.stream_addon()?,
+            };
+            let streams = match media_type {
+                StreamMediaType::Movie => client.fetch_movie_streams(&imdb_id).await?,
+                StreamMediaType::Series => {
+                    client
+                        .fetch_series_streams(&imdb_id, season.unwrap_or(1), episode.unwrap_or(1))
+                        .await?
+                }
+            };
+            MediaRequestsEvent::StreamsLoaded {
+                request_id,
+                title,
+                streams,
+            }
+        }
+        MediaRequestsCommand::LoadMovieReleases {
+            request_id,
+            movie_id,
+            title,
+        } => {
+            let releases = load_radarr_releases(services.radarr()?, movie_id).await?;
+            MediaRequestsEvent::ReleasesLoaded {
+                request_id,
+                title,
+                releases,
+            }
+        }
+        MediaRequestsCommand::LoadEpisodeReleases {
+            request_id,
+            episode_id,
+            title,
+        } => {
+            let raw = services.sonarr()?.releases_for_episode(episode_id).await?;
+            let releases = normalize_torrent_releases(raw.into_iter().map(|r| {
+                let is_torrent = r.is_torrent();
+                let magnet = r.magnet_uri();
+                (r.title, r.indexer, r.size, r.seeders, is_torrent, magnet)
+            }));
+            MediaRequestsEvent::ReleasesLoaded {
+                request_id,
+                title,
+                releases,
+            }
+        }
     })
 }
 
@@ -776,20 +1076,169 @@ async fn list_movies(radarr: &RadarrClient) -> Result<Vec<RadarrMovie>, MediaReq
     Ok(radarr.send_json(request).await?)
 }
 
+/// Convert UNIX epoch days to a `YYYY-MM-DD` civil date (Howard Hinnant's algorithm).
+fn days_to_iso_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn calendar_window_iso() -> (String, String) {
+    let now_days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    (days_to_iso_date(now_days), days_to_iso_date(now_days + 30))
+}
+
+enum ReleaseList {
+    Calendar,
+    Wanted,
+}
+
+fn service_rows<T>(result: Option<Result<Vec<T>, MediaRequestsError>>) -> (Vec<T>, QueueStatus) {
+    match result {
+        None => (Vec::new(), QueueStatus::NotConfigured),
+        Some(Ok(rows)) => (rows, QueueStatus::Loaded),
+        Some(Err(error)) => (Vec::new(), QueueStatus::failed(error.to_string())),
+    }
+}
+
+async fn load_releases(
+    services: &MediaRequestsServices,
+    list: ReleaseList,
+) -> Result<ReleaseSnapshot, MediaRequestsError> {
+    if services.radarr.is_none() && services.sonarr.is_none() {
+        return Err(MediaRequestsError::QueueNotConfigured);
+    }
+    let window = matches!(list, ReleaseList::Calendar).then(calendar_window_iso);
+    let (radarr, sonarr) = tokio::join!(
+        async {
+            let client = services.radarr.as_ref()?;
+            Some(match &window {
+                Some((start, end)) => load_radarr_calendar(client, start, end).await,
+                None => load_radarr_wanted(client).await,
+            })
+        },
+        async {
+            let client = services.sonarr.as_ref()?;
+            Some(
+                match &window {
+                    Some((start, end)) => client.calendar(start, end).await,
+                    None => client.wanted_missing(50).await,
+                }
+                .map_err(MediaRequestsError::from),
+            )
+        }
+    );
+    let (movies, radarr_status) = service_rows(radarr);
+    let (episodes, sonarr_status) = service_rows(sonarr);
+    Ok(ReleaseSnapshot {
+        movies,
+        episodes,
+        radarr_status,
+        sonarr_status,
+    })
+}
+
+async fn load_radarr_calendar(
+    radarr: &RadarrClient,
+    start: &str,
+    end: &str,
+) -> Result<Vec<RadarrMovie>, MediaRequestsError> {
+    let request = radarr
+        .request(reqwest::Method::GET, &["calendar"])?
+        .query(&[("start", start), ("end", end)]);
+    Ok(radarr.send_json(request).await?)
+}
+
+async fn load_radarr_wanted(radarr: &RadarrClient) -> Result<Vec<RadarrMovie>, MediaRequestsError> {
+    let request = radarr
+        .request(reqwest::Method::GET, &["wanted", "missing"])?
+        .query(&[("pageSize", "50")]);
+    let page: RadarrMoviePage = radarr.send_json(request).await?;
+    Ok(page.records)
+}
+
+async fn load_radarr_releases(
+    radarr: &RadarrClient,
+    movie_id: i64,
+) -> Result<Vec<TorrentReleaseRow>, MediaRequestsError> {
+    let request = radarr
+        .request(reqwest::Method::GET, &["release"])?
+        .query(&[("movieId", movie_id.to_string())]);
+    let raw: Vec<RadarrRelease> = radarr.send_json(request).await?;
+    Ok(normalize_torrent_releases(raw.into_iter().map(|r| {
+        let is_torrent = r.is_torrent();
+        let magnet = r.magnet_uri();
+        (r.title, r.indexer, r.size, r.seeders, is_torrent, magnet)
+    })))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.0} MB", bytes as f64 / MIB)
+    } else if bytes > 0 {
+        format!("{bytes} B")
+    } else {
+        "?".to_owned()
+    }
+}
+
+fn normalize_torrent_releases(
+    items: impl Iterator<Item = (String, String, u64, Option<u32>, bool, Option<String>)>,
+) -> Vec<TorrentReleaseRow> {
+    let mut rows: Vec<TorrentReleaseRow> = items
+        .filter_map(|(title, indexer, size, seeders, is_torrent, magnet)| {
+            if !is_torrent {
+                return None;
+            }
+            let magnet = magnet?;
+            Some(TorrentReleaseRow {
+                title,
+                indexer,
+                size_label: format_bytes(size),
+                seeders: seeders.unwrap_or(0),
+                magnet_or_hash: Zeroizing::new(magnet),
+            })
+        })
+        .collect();
+    rows.sort_by_key(|a| std::cmp::Reverse(a.seeders));
+    rows.truncate(30);
+    rows
+}
+
 async fn load_queue(services: &MediaRequestsServices) -> Result<QueueSnapshot, MediaRequestsError> {
     if services.radarr.is_none() && services.sonarr.is_none() {
         return Err(MediaRequestsError::QueueNotConfigured);
     }
     // Each service is read independently: a failure marks that service and
     // keeps the other service's rows.
-    let radarr = match &services.radarr {
-        Some(radarr) => Some(load_radarr_queue(radarr).await),
-        None => None,
-    };
-    let sonarr = match &services.sonarr {
-        Some(sonarr) => Some(sonarr.queue().await.map_err(MediaRequestsError::from)),
-        None => None,
-    };
+    let (radarr, sonarr) = tokio::join!(
+        async { Some(load_radarr_queue(services.radarr.as_ref()?).await) },
+        async {
+            Some(
+                services
+                    .sonarr
+                    .as_ref()?
+                    .queue()
+                    .await
+                    .map_err(MediaRequestsError::from),
+            )
+        }
+    );
     Ok(merge_queue(radarr, sonarr))
 }
 
@@ -811,26 +1260,14 @@ fn merge_queue(
     radarr: Option<Result<Vec<RadarrQueueItem>, MediaRequestsError>>,
     sonarr: Option<Result<Vec<SonarrQueueItem>, MediaRequestsError>>,
 ) -> QueueSnapshot {
-    let mut queue = QueueSnapshot::default();
-    if let Some(result) = radarr {
-        match result {
-            Ok(rows) => {
-                queue.radarr = rows;
-                queue.radarr_status = QueueStatus::Loaded;
-            }
-            Err(error) => queue.radarr_status = QueueStatus::failed(error.to_string()),
-        }
+    let (radarr, radarr_status) = service_rows(radarr);
+    let (sonarr, sonarr_status) = service_rows(sonarr);
+    QueueSnapshot {
+        radarr,
+        sonarr,
+        radarr_status,
+        sonarr_status,
     }
-    if let Some(result) = sonarr {
-        match result {
-            Ok(rows) => {
-                queue.sonarr = rows;
-                queue.sonarr_status = QueueStatus::Loaded;
-            }
-            Err(error) => queue.sonarr_status = QueueStatus::failed(error.to_string()),
-        }
-    }
-    queue
 }
 
 async fn toggle_movie_monitored(
@@ -936,6 +1373,23 @@ impl SeerrClient {
         url.query_pairs_mut()
             .append_pair("query", query)
             .append_pair("page", &page);
+        self.send(self.http.get(url)).await
+    }
+
+    async fn discover(
+        &self,
+        feed: SeerrDiscoverFeed,
+        page: u32,
+    ) -> Result<SeerrSearchResponse, SeerrClientError> {
+        let segments: Vec<&str> = feed
+            .api_path()
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut url = self.endpoint(&segments)?;
+        let page = page.max(1).to_string();
+        url.query_pairs_mut().append_pair("page", &page);
         self.send(self.http.get(url)).await
     }
 
@@ -1089,6 +1543,76 @@ impl From<SeerrError> for SeerrClientError {
     }
 }
 
+/// Maximum bytes accepted for a single external poster/backdrop image (2 MiB).
+pub(crate) const MAX_EXTERNAL_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validate an external artwork URL before fetching it: absolute `https://`
+/// (or loopback/local `http://` for local Radarr/Sonarr media covers and tests),
+/// with no userinfo or credentials.
+pub(crate) fn validate_external_artwork_url(raw: &str) -> Result<reqwest::Url, ()> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| ())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(());
+    }
+    let host = url.host_str().ok_or(())?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if is_local_artwork_host(host) => Ok(url),
+        _ => Err(()),
+    }
+}
+
+fn is_local_artwork_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        };
+    }
+    false
+}
+
+/// Download a bounded external artwork image (TMDB poster/backdrop or local
+/// Radarr/Sonarr MediaCover). Sends no API keys, refuses redirects, and caps
+/// the response body at [`MAX_EXTERNAL_ARTWORK_BYTES`].
+pub(crate) async fn fetch_external_artwork(raw_url: &str) -> Result<Vec<u8>, ()> {
+    let url = validate_external_artwork_url(raw_url)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|_| ())?;
+    let mut response = client.get(url).send().await.map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_EXTERNAL_ARTWORK_BYTES as u64)
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if chunk.len() > MAX_EXTERNAL_ARTWORK_BYTES.saturating_sub(bytes.len()) {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err(());
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,18 +1750,32 @@ mod tests {
     }
 
     #[test]
-    fn tab_loads_validate_the_service_and_need_search_text() {
+    fn tab_loads_validate_the_service_and_auto_load_discover_feed() {
         let none = ConfiguredServices::default();
         assert_eq!(
-            load_for_tab(1, RequestsTab::Movies, None, none)
-                .expect_err("Radarr missing")
-                .to_string(),
+            load_for_tab(
+                1,
+                RequestsTab::Movies,
+                None,
+                SeerrDiscoverFeed::Trending,
+                1,
+                none
+            )
+            .expect_err("Radarr missing")
+            .to_string(),
             "Radarr is not configured."
         );
         assert_eq!(
-            load_for_tab(2, RequestsTab::Queue, None, none)
-                .expect_err("queue missing")
-                .to_string(),
+            load_for_tab(
+                2,
+                RequestsTab::Queue,
+                None,
+                SeerrDiscoverFeed::Trending,
+                1,
+                none
+            )
+            .expect_err("queue missing")
+            .to_string(),
             "Radarr and Sonarr are not configured."
         );
         assert_eq!(
@@ -1245,10 +1783,16 @@ mod tests {
                 3,
                 RequestsTab::Discover,
                 None,
+                SeerrDiscoverFeed::PopularMovies,
+                2,
                 configured(true, false, false)
             )
             .expect("configured"),
-            None
+            Some(MediaRequestsCommand::LoadDiscoverFeed {
+                request_id: 3,
+                feed: SeerrDiscoverFeed::PopularMovies,
+                page: 2,
+            })
         );
         let search = SeerrSearchRequest {
             query: "Dune".to_owned(),
@@ -1259,6 +1803,8 @@ mod tests {
                 4,
                 RequestsTab::Discover,
                 Some(search.clone()),
+                SeerrDiscoverFeed::Trending,
+                1,
                 configured(true, false, false)
             )
             .expect("configured"),
@@ -1267,6 +1813,17 @@ mod tests {
                 search,
             })
         );
+    }
+
+    #[test]
+    fn external_artwork_url_validation_blocks_remote_http_and_userinfo() {
+        assert!(validate_external_artwork_url("https://image.tmdb.org/t/p/w500/abc.jpg").is_ok());
+        assert!(
+            validate_external_artwork_url("http://127.0.0.1:7878/MediaCover/1/poster.jpg").is_ok()
+        );
+        assert!(validate_external_artwork_url("http://192.0.2.10:7878/poster.jpg").is_err());
+        assert!(validate_external_artwork_url("https://user:pass@image.tmdb.org/a.jpg").is_err());
+        assert!(validate_external_artwork_url("file:///etc/passwd").is_err());
     }
 
     fn seerr_hit(id: i64) -> SeerrSearchResult {

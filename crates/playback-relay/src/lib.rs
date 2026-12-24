@@ -401,6 +401,7 @@ where
             shutdown_sender: Some(shutdown_sender),
             completion: Some(completion_receiver),
             task: Some(relay_task),
+            upstream: None,
         }),
         Ok(Err(error)) => {
             let _ = completion_receiver.recv();
@@ -443,9 +444,17 @@ pub struct RelayHandle {
     shutdown_sender: Option<watch::Sender<bool>>,
     completion: Option<mpsc::Receiver<Result<(), RelayError>>>,
     task: Option<tokio::task::JoinHandle<()>>,
+    upstream: Option<Box<dyn Send>>,
 }
 
 impl RelayHandle {
+    /// Tie the lifetime of a local upstream to this playback, including stale
+    /// ready events, failed loads, and normal relay shutdown.
+    pub fn with_upstream(mut self, owner: impl Send + 'static) -> Self {
+        self.upstream = Some(Box::new(owner));
+        self
+    }
+
     /// Stop the local listener and cancel outstanding relay requests. If a downstream client
     /// stops reading and blocks graceful connection shutdown, force-cancel the server task so
     /// the listener and sockets are released promptly instead of hanging for the full timeout.
@@ -479,6 +488,7 @@ impl RelayHandle {
             shutdown_sender: None,
             completion: None,
             task: None,
+            upstream: None,
         }
     }
 }
@@ -1522,6 +1532,19 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use tokio::{sync::oneshot, time::sleep};
+
+    #[test]
+    fn stale_relay_drop_releases_only_its_own_upstream() {
+        let (tx, mut old) = oneshot::channel();
+        let stale = RelayHandle::for_test().with_upstream(DropSignal(Some(tx)));
+        let (tx, mut current) = oneshot::channel();
+        let live = RelayHandle::for_test().with_upstream(DropSignal(Some(tx)));
+        drop(stale);
+        assert_eq!(old.try_recv(), Ok(()));
+        assert_eq!(current.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        live.shutdown().unwrap();
+        assert_eq!(current.try_recv(), Ok(()));
+    }
 
     struct DropSignal(Option<oneshot::Sender<()>>);
 

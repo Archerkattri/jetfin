@@ -19,6 +19,7 @@ pub(crate) mod release_check;
 mod saved_sign_in;
 mod scheduler;
 mod session_socket;
+pub(crate) mod torrent_stream;
 pub(crate) mod update;
 use scheduler::{CommandQueue, EVENT_CAPACITY};
 pub use scheduler::{WorkerShutdownReport, WorkerSubmitError};
@@ -1400,6 +1401,35 @@ pub enum WorkerEvent {
         request_id: u64,
         services: media_requests::ConfiguredServices,
     },
+    /// Decoded external poster/backdrop artwork for Requests & Manage.
+    ExternalArtworkLoaded {
+        key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    /// Fetching or decoding external Requests artwork failed.
+    ExternalArtworkFailed {
+        key: String,
+    },
+    /// The standalone external stream addon client was updated without touching
+    /// Seerr, Radarr, or Sonarr.
+    StreamAddonConfigured {
+        configured: bool,
+    },
+    /// A loopback capability URL from `jellyfin-playback-relay` is ready for
+    /// a direct HTTP/HTTPS external stream. Carries no Jellyfin report metadata.
+    ExternalStreamReady {
+        generation: u64,
+        title: String,
+        relay_url: jellyfin_playback_relay::RelayPlaybackUrl,
+        relay: jellyfin_playback_relay::RelayHandle,
+    },
+    /// Starting the relay for an external direct HTTP/HTTPS stream failed.
+    ExternalStreamFailed {
+        generation: u64,
+        message: String,
+    },
 }
 impl WorkerEvent {
     /// The session generation this event belongs to, when it is session-scoped.
@@ -2224,6 +2254,31 @@ pub(crate) enum WorkerCommand {
     ConfigureMediaRequests {
         request_id: u64,
         config: media_requests::MediaRequestsConfig,
+    },
+    /// Fetch and decode a bounded external poster/backdrop image for Requests & Manage.
+    LoadExternalArtwork {
+        key: String,
+        url: String,
+    },
+    /// Replace only the external stream addon client without touching Seerr/Radarr/Sonarr.
+    ConfigureStreamAddon {
+        config: Option<media_requests::StreamAddonAccess>,
+    },
+    /// Start an isolated loopback relay for a direct HTTP/HTTPS external stream.
+    /// Upstream URLs and proxy headers stay inside Rust and never touch libmpv directly.
+    StartExternalStream {
+        generation: u64,
+        title: String,
+        url: zeroize::Zeroizing<String>,
+        headers: Vec<(String, String)>,
+    },
+    /// Resolve the magnet in the embedded engine and hand its local URL
+    /// to the playback relay without Jellyfin watch reporting.
+    StartTorrentStream {
+        generation: u64,
+        title: String,
+        magnet_or_hash: zeroize::Zeroizing<String>,
+        file_idx: Option<u32>,
     },
     Shutdown,
 }
@@ -3749,6 +3804,57 @@ impl ApiWorker {
             .send(WorkerCommand::ConfigureMediaRequests { request_id, config })
     }
 
+    /// Queue a bounded external artwork fetch (TMDB poster/backdrop or local MediaCover).
+    pub(crate) fn load_external_artwork(
+        &self,
+        key: String,
+        url: String,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(WorkerCommand::LoadExternalArtwork { key, url })
+    }
+
+    /// Start an embedded loopback torrent stream.
+    pub(crate) fn start_torrent_stream(
+        &self,
+        generation: u64,
+        title: String,
+        magnet_or_hash: zeroize::Zeroizing<String>,
+        file_idx: Option<u32>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::StartTorrentStream {
+            generation,
+            title,
+            magnet_or_hash,
+            file_idx,
+        })
+    }
+
+    /// Replace only the external stream addon client without wiping Seerr/Radarr/Sonarr.
+    pub(crate) fn configure_stream_addon(
+        &self,
+        config: Option<media_requests::StreamAddonAccess>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(WorkerCommand::ConfigureStreamAddon { config })
+    }
+
+    /// Start an isolated loopback relay for a direct HTTP/HTTPS external stream.
+    pub(crate) fn start_external_stream(
+        &self,
+        generation: u64,
+        title: String,
+        url: zeroize::Zeroizing<String>,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::StartExternalStream {
+            generation,
+            title,
+            url,
+            headers,
+        })
+    }
+
     pub fn try_recv(&self) -> Option<WorkerEvent> {
         let mut events = self.events.lock().ok()?;
         for _ in 0..EVENT_CAPACITY {
@@ -4093,6 +4199,8 @@ struct WorkerState {
     /// It is shared with read snapshots as one immutable set, so a background
     /// read never observes a half-replaced configuration or an empty default.
     media_requests: Arc<media_requests::MediaRequestsServices>,
+    /// Standalone stream addon client updated independently of Seerr/Radarr/Sonarr.
+    stream_addon: Option<Arc<jellyfin_api::stream_addon::StreamAddonClient>>,
 }
 
 impl WorkerState {
@@ -4105,6 +4213,7 @@ impl WorkerState {
             // of dropping it. A later configuration replaces the worker's Arc
             // and leaves this snapshot on the configuration it was issued for.
             media_requests: Arc::clone(&self.media_requests),
+            stream_addon: self.stream_addon.clone(),
             ..Self::default()
         }
     }
@@ -4273,6 +4382,7 @@ async fn execute_command(
         mut saved_sign_in,
         mut relay_http,
         mut media_requests,
+        mut stream_addon,
     } = std::mem::take(state);
     if session_boundary {
         quality_info_cache = None;
@@ -8536,8 +8646,92 @@ async fn execute_command(
                 .await;
             }
             WorkerCommand::MediaRequests { command } => {
-                let event = media_requests::execute(command, &media_requests).await;
+                let event = media_requests::execute_with_addon(
+                    command,
+                    &media_requests,
+                    stream_addon.as_deref(),
+                )
+                .await;
                 send_event(events, ctx, WorkerEvent::MediaRequests { event }).await;
+            }
+            WorkerCommand::ConfigureStreamAddon { config } => {
+                stream_addon = config
+                    .and_then(|access| access.stream_addon_client().ok())
+                    .map(Arc::new);
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::StreamAddonConfigured {
+                        configured: stream_addon.is_some(),
+                    },
+                )
+                .await;
+            }
+            WorkerCommand::StartExternalStream {
+                generation,
+                title,
+                url,
+                headers,
+            } => {
+                let event = match start_external_stream_relay(url.as_str(), headers) {
+                    Ok((relay_url, relay)) => WorkerEvent::ExternalStreamReady {
+                        generation,
+                        title,
+                        relay_url,
+                        relay,
+                    },
+                    Err(message) => WorkerEvent::ExternalStreamFailed {
+                        generation,
+                        message: message.to_owned(),
+                    },
+                };
+                send_event(events, ctx, event).await;
+            }
+            WorkerCommand::StartTorrentStream {
+                generation,
+                title,
+                magnet_or_hash,
+                file_idx,
+            } => {
+                let target = torrent_stream::TorrentStreamTarget {
+                    title: title.clone(),
+                    magnet_or_hash,
+                    file_idx,
+                };
+                let event = match torrent_stream::start_embedded_stream(&target).await {
+                    Ok(active) => match start_external_stream_relay(active.local_url(), vec![]) {
+                        Ok((relay_url, relay)) => WorkerEvent::ExternalStreamReady {
+                            generation,
+                            title,
+                            relay_url,
+                            relay: relay.with_upstream(active),
+                        },
+                        Err(message) => WorkerEvent::ExternalStreamFailed {
+                            generation,
+                            message: message.to_owned(),
+                        },
+                    },
+                    Err(message) => WorkerEvent::ExternalStreamFailed {
+                        generation,
+                        message,
+                    },
+                };
+                send_event(events, ctx, event).await;
+            }
+            WorkerCommand::LoadExternalArtwork { key, url } => {
+                let event = match media_requests::fetch_external_artwork(&url).await {
+                    Ok(bytes) => match decode_artwork(bytes, false, events).await {
+                        Ok((width, height, rgba)) => WorkerEvent::ExternalArtworkLoaded {
+                            key,
+                            width: width as usize,
+                            height: height as usize,
+                            rgba,
+                        },
+                        Err(()) => WorkerEvent::ExternalArtworkFailed { key },
+                    },
+                    Err(()) => WorkerEvent::ExternalArtworkFailed { key },
+                };
+                send_event(events, ctx, event).await;
             }
             WorkerCommand::Shutdown => (),
         }
@@ -8561,7 +8755,40 @@ async fn execute_command(
         saved_sign_in,
         relay_http,
         media_requests,
+        stream_addon,
     };
+}
+
+fn start_external_stream_relay(
+    raw_url: &str,
+    headers: Vec<(String, String)>,
+) -> Result<
+    (
+        jellyfin_playback_relay::RelayPlaybackUrl,
+        jellyfin_playback_relay::RelayHandle,
+    ),
+    &'static str,
+> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|_| "Invalid external stream URL.")?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("External stream URL must be HTTP(S) without credentials.");
+    }
+    let origin = parsed.origin().ascii_serialization();
+    let source_headers: Vec<(String, String)> = headers
+        .into_iter()
+        .take(32)
+        .filter(|(k, v)| !k.trim().is_empty() && !v.contains('\r') && !v.contains('\n'))
+        .collect();
+    let source_request = jellyfin_api::PlaybackSourceRequest::from_external(
+        raw_url.trim().to_owned(),
+        source_headers,
+    );
+    jellyfin_playback_relay::start_relay(&origin, source_request)
+        .map_err(|_| "Could not start the local playback relay for this stream.")
 }
 
 async fn run_metadata_op(
@@ -12857,6 +13084,7 @@ mod media_requests_snapshot_tests {
                     seerr: Some(access()),
                     radarr: Some(access()),
                     sonarr: Some(access()),
+                    stream_addon: None,
                 },
             },
             &mut state,

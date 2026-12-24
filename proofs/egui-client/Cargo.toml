@@ -35,6 +35,7 @@ directories = "6"
 libc = "0.2"
 jellyfin-api = { path = "../../crates/jellyfin-api" }
 kattri-downloads = { path = "../../crates/kattri-downloads" }
+kattri-torrent-stream = { path = "../../crates/kattri-torrent-stream" }
 kattri-client-core = { path = "../../crates/client-core" }
 kattri-logging = { path = "../../crates/kattri-logging" }
 jellyfin-playback-relay = { path = "../../crates/playback-relay" }

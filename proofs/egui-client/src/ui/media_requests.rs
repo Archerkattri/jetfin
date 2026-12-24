@@ -7,14 +7,17 @@
 //! [`MediaRequestsAction`] for the app to hand to the API worker, so the UI
 //! thread never waits on a server.
 
-// The screen is not routed from the app yet; the view model and its tests are
-// the only users until the worker wiring lands.
-#![allow(dead_code)]
+use std::collections::{HashMap, HashSet};
 
-use egui::{RichText, Ui};
+use egui::{Color32, CornerRadius, RichText, Stroke, Ui, Vec2};
 use jellyfin_api::radarr::{RadarrMovie, RadarrQueueItem};
-use jellyfin_api::seerr::{SeerrMediaStatus, SeerrRequestResponse, SeerrSearchResult};
-use jellyfin_api::sonarr::{SonarrQueueItem, SonarrSeason, SonarrSeasonStats, SonarrSeries};
+use jellyfin_api::seerr::{
+    SeerrDiscoverFeed, SeerrMediaStatus, SeerrRequestResponse, SeerrSearchResult,
+};
+use jellyfin_api::sonarr::{
+    SonarrCalendarEpisode, SonarrQueueItem, SonarrSeason, SonarrSeasonStats, SonarrSeries,
+};
+use jellyfin_api::stream_addon::StreamAddonStream;
 
 use crate::theme::{self, Palette};
 
@@ -29,11 +32,120 @@ pub(crate) const MAX_TITLE_CHARS: usize = 160;
 /// Loading label. The ellipsis is an explicit code point so an encoding
 /// round-trip cannot corrupt it again.
 const LOADING_TEXT: &str = "Loading\u{2026}";
+/// Maximum decoded external artwork textures retained by the Requests screen.
+const MAX_ARTWORK_TEXTURES: usize = 80;
+/// Maximum external artwork downloads queued in flight at once.
+const MAX_CONCURRENT_ARTWORK: usize = 6;
+/// Maximum failed fetch attempts per artwork URL before stopping retries.
+const MAX_ARTWORK_RETRIES: u8 = 3;
+/// Card poster width/height (2:3 ratio).
+const CARD_POSTER_W: f32 = 148.0;
+const CARD_POSTER_H: f32 = 222.0;
 
-/// The five pages of Requests & Manage.
+/// Bounded texture cache for external TMDB and MediaCover artwork.
+#[derive(Default)]
+struct ArtworkCache {
+    textures: HashMap<String, egui::TextureHandle>,
+    order: Vec<String>,
+    in_flight: HashSet<String>,
+    failures: HashMap<String, u8>,
+    pending: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ArtworkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtworkCache")
+            .field("textures", &self.textures.len())
+            .field("in_flight", &self.in_flight.len())
+            .field("failures", &self.failures.len())
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
+impl Clone for ArtworkCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ArtworkCache {
+    fn texture_or_request(&mut self, key: &str, url: Option<&str>) -> Option<egui::TextureId> {
+        if let Some(handle) = self.textures.get(key) {
+            return Some(handle.id());
+        }
+        let url = url?;
+        if self.in_flight.contains(key)
+            || self.in_flight.len() >= MAX_CONCURRENT_ARTWORK
+            || self
+                .failures
+                .get(key)
+                .is_some_and(|count| *count >= MAX_ARTWORK_RETRIES)
+        {
+            return None;
+        }
+        self.in_flight.insert(key.to_owned());
+        self.pending.push((key.to_owned(), url.to_owned()));
+        None
+    }
+
+    fn store(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) {
+        self.in_flight.remove(&key);
+        self.failures.remove(&key);
+        if width == 0 || height == 0 || rgba.len() != width.saturating_mul(height).saturating_mul(4)
+        {
+            self.record_failure(&key);
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+        let handle = ctx.load_texture(
+            format!("requests-art:{key}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        if !self.textures.contains_key(&key) {
+            self.order.push(key.clone());
+        }
+        self.textures.insert(key, handle);
+        while self.textures.len() > MAX_ARTWORK_TEXTURES {
+            let Some(oldest) = self.order.first().cloned() else {
+                break;
+            };
+            self.order.remove(0);
+            self.textures.remove(&oldest);
+        }
+    }
+
+    fn record_failure(&mut self, key: &str) {
+        self.in_flight.remove(key);
+        let count = self.failures.entry(key.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    fn take_pending(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn clear(&mut self) {
+        self.textures.clear();
+        self.order.clear();
+        self.in_flight.clear();
+        self.failures.clear();
+        self.pending.clear();
+    }
+}
+
+/// The seven pages of Requests & Manage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum RequestsTab {
-    /// Seerr search: find a movie or series to request.
+    /// Seerr discovery feeds and search: find a movie or series to request.
     #[default]
     Discover,
     /// Seerr requests already made.
@@ -42,16 +154,22 @@ pub(crate) enum RequestsTab {
     Movies,
     /// Sonarr library.
     Series,
+    /// Upcoming Radarr movies and Sonarr episodes.
+    Calendar,
+    /// Missing Radarr movies and Sonarr episodes.
+    Wanted,
     /// Combined Radarr and Sonarr download queue.
     Queue,
 }
 
 impl RequestsTab {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Discover,
         Self::Requests,
         Self::Movies,
         Self::Series,
+        Self::Calendar,
+        Self::Wanted,
         Self::Queue,
     ];
 
@@ -61,6 +179,8 @@ impl RequestsTab {
             Self::Requests => "Requests",
             Self::Movies => "Movies",
             Self::Series => "Series",
+            Self::Calendar => "Calendar",
+            Self::Wanted => "Wanted",
             Self::Queue => "Queue",
         }
     }
@@ -71,7 +191,7 @@ impl RequestsTab {
             Self::Discover | Self::Requests => services.configured(Service::Seerr),
             Self::Movies => services.configured(Service::Radarr),
             Self::Series => services.configured(Service::Sonarr),
-            Self::Queue => {
+            Self::Calendar | Self::Wanted | Self::Queue => {
                 services.configured(Service::Radarr) || services.configured(Service::Sonarr)
             }
         }
@@ -83,17 +203,19 @@ impl RequestsTab {
             Self::Discover | Self::Requests => "Seerr is not configured.",
             Self::Movies => "Radarr is not configured.",
             Self::Series => "Sonarr is not configured.",
-            Self::Queue => "Radarr and Sonarr are not configured.",
+            Self::Calendar | Self::Wanted | Self::Queue => "Radarr and Sonarr are not configured.",
         }
     }
 
     /// The tab after this one, wrapping at the end.
+    #[cfg(test)]
     pub(crate) fn next_in_order(self) -> Self {
         let index = Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
     /// The tab before this one, wrapping at the start.
+    #[cfg(test)]
     pub(crate) fn previous_in_order(self) -> Self {
         let index = Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0);
         Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
@@ -160,16 +282,23 @@ pub(crate) struct ServiceConfig {
     seerr: ConfigIndicator,
     radarr: ConfigIndicator,
     sonarr: ConfigIndicator,
+    stream_addon: ConfigIndicator,
 }
 
 impl ServiceConfig {
     /// `true` means a key is present. The key itself is never passed here.
+    #[cfg(test)]
     pub(crate) fn new(seerr: bool, radarr: bool, sonarr: bool) -> Self {
         Self {
             seerr: seerr.into(),
             radarr: radarr.into(),
             sonarr: sonarr.into(),
+            stream_addon: ConfigIndicator::NotConfigured,
         }
+    }
+
+    pub(crate) fn stream_addon_configured(self) -> bool {
+        self.stream_addon.is_configured()
     }
 
     pub(crate) fn indicator(self, service: Service) -> ConfigIndicator {
@@ -184,6 +313,7 @@ impl ServiceConfig {
         self.indicator(service).is_configured()
     }
 
+    #[cfg(test)]
     pub(crate) fn any(self) -> bool {
         Service::ALL
             .into_iter()
@@ -221,10 +351,12 @@ impl<T> LoadState<T> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_loading(&self) -> bool {
         matches!(self, Self::Loading)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_failed(&self) -> bool {
         matches!(self, Self::Failed)
     }
@@ -237,10 +369,6 @@ impl<T> LoadState<Vec<T>> {
             Self::Loaded(rows) => rows,
             _ => &[],
         }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.rows().is_empty()
     }
 }
 
@@ -271,16 +399,6 @@ impl SearchQuery {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.needle.is_empty()
-    }
-
-    /// The trimmed, lowercased query, ready for cached comparisons.
-    pub(crate) fn needle(&self) -> &str {
-        &self.needle
-    }
-
-    /// Case-insensitive containment; an empty query matches everything.
-    pub(crate) fn matches(&self, text: &str) -> bool {
-        self.needle.is_empty() || self.matches_lower(&text.to_lowercase())
     }
 
     /// Case-insensitive containment for text that is already lowercased.
@@ -389,6 +507,7 @@ impl QueueStatus {
         Self::Failed(reason.into())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_loaded(&self) -> bool {
         matches!(self, Self::Loaded)
     }
@@ -406,6 +525,32 @@ impl QueueStatus {
     }
 }
 
+/// Movie and episode results for either the calendar or missing media.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ReleaseSnapshot {
+    pub(crate) movies: Vec<RadarrMovie>,
+    pub(crate) episodes: Vec<SonarrCalendarEpisode>,
+    pub(crate) radarr_status: QueueStatus,
+    pub(crate) sonarr_status: QueueStatus,
+}
+
+impl ReleaseSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.movies.is_empty() && self.episodes.is_empty()
+    }
+
+    pub(crate) fn failure_notice(&self) -> Option<String> {
+        let reasons: Vec<&str> = [&self.radarr_status, &self.sonarr_status]
+            .into_iter()
+            .filter_map(QueueStatus::reason)
+            .collect();
+        if reasons.is_empty() {
+            return None;
+        }
+        Some(reasons.join("; "))
+    }
+}
+
 /// Both download queues as received from the worker, with one status per
 /// service so a failed service is not mistaken for an empty queue.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -417,6 +562,7 @@ pub(crate) struct QueueSnapshot {
 }
 
 impl QueueSnapshot {
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.radarr.is_empty() && self.sonarr.is_empty()
     }
@@ -441,6 +587,7 @@ impl QueueSnapshot {
     }
 
     /// Services whose read failed, in display order.
+    #[cfg(test)]
     pub(crate) fn failed_sources(&self) -> Vec<QueueSource> {
         [QueueSource::Radarr, QueueSource::Sonarr]
             .into_iter()
@@ -604,6 +751,66 @@ pub(crate) fn can_request_series(status: SeerrMediaStatus) -> bool {
     )
 }
 
+/// Media kind for an external stream addon stream lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamMediaType {
+    Movie,
+    Series,
+}
+
+/// Launch payload for a direct HTTP/HTTPS external external stream.
+/// Upstream URL is zeroized and redacted in `Debug`.
+#[derive(Clone)]
+pub(crate) struct ExternalStreamLaunch {
+    pub(crate) title: String,
+    pub(crate) url: zeroize::Zeroizing<String>,
+    pub(crate) headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for ExternalStreamLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalStreamLaunch")
+            .field("title", &self.title)
+            .field("url", &"<redacted>")
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
+}
+
+/// One torrent release ready to stream via the local loopback torrent engine.
+/// Magnet URIs / infoHashes are zeroized and redacted in `Debug`.
+#[derive(Clone)]
+pub(crate) struct TorrentReleaseRow {
+    pub(crate) title: String,
+    pub(crate) indexer: String,
+    pub(crate) size_label: String,
+    pub(crate) seeders: u32,
+    pub(crate) magnet_or_hash: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for TorrentReleaseRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TorrentReleaseRow")
+            .field("title", &self.title)
+            .field("indexer", &self.indexer)
+            .field("size_label", &self.size_label)
+            .field("seeders", &self.seeders)
+            .field("magnet_or_hash", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Active stream-picker panel state for a torrent release or addon lookup.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamPickerState {
+    pub(crate) title: String,
+    pub(crate) streams: LoadState<Vec<StreamAddonStream>>,
+    pub(crate) releases: LoadState<Vec<TorrentReleaseRow>>,
+    pub(crate) selected_notice: Option<String>,
+    pub(crate) pending_launch: Option<ExternalStreamLaunch>,
+    pub(crate) pending_torrent: Option<(String, zeroize::Zeroizing<String>)>,
+}
+
 /// A click in Requests & Manage, ready for the API worker.
 ///
 /// The enum carries ids and desired values only: no URL, header, or key.
@@ -638,6 +845,21 @@ pub(crate) enum MediaRequestsAction {
         season_number: i64,
     },
     RefreshQueue,
+    LoadStreams {
+        media_type: StreamMediaType,
+        imdb_id: String,
+        title: String,
+        season: Option<u32>,
+        episode: Option<u32>,
+    },
+    FindMovieTorrents {
+        movie_id: i64,
+        title: String,
+    },
+    FindEpisodeTorrents {
+        episode_id: i64,
+        title: String,
+    },
 }
 
 impl MediaRequestsAction {
@@ -658,10 +880,13 @@ impl MediaRequestsAction {
             Self::SearchMovie { .. } => "Search",
             Self::SearchSeason { .. } => "Search season",
             Self::RefreshQueue => "Refresh queue",
+            Self::LoadStreams { .. } => "Stream now",
+            Self::FindMovieTorrents { .. } | Self::FindEpisodeTorrents { .. } => "Find Torrents",
         }
     }
 }
 
+#[cfg(test)]
 /// A flattened Series row: a series header or one of its seasons.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum SeriesRow<'a> {
@@ -679,6 +904,9 @@ pub(crate) struct MediaRequestsState {
     services: ServiceConfig,
     query: SearchQuery,
     page: u32,
+    discover_feed: SeerrDiscoverFeed,
+    selected_discover: Option<usize>,
+    artwork: ArtworkCache,
     discover: LoadState<Vec<SeerrSearchResult>>,
     /// Lowercased title and overview, parallel to the loaded rows.
     discover_search: Vec<(String, String)>,
@@ -694,9 +922,13 @@ pub(crate) struct MediaRequestsState {
     series_search: Vec<String>,
     /// Flattened `(series index, season index)` rows, capped at [`MAX_ROWS`].
     series_visible: Vec<(usize, Option<usize>)>,
+    calendar: LoadState<ReleaseSnapshot>,
+    wanted: LoadState<ReleaseSnapshot>,
     queue: LoadState<QueueSnapshot>,
     /// Sorted, clamped queue rows built once per response.
     queue_rows: Vec<QueueRow>,
+    /// Active external stream picker overlay, if open.
+    stream_picker: Option<StreamPickerState>,
     /// A tab whose failed load the viewer asked to retry.
     retry: Option<RequestsTab>,
 }
@@ -709,6 +941,9 @@ impl Default for MediaRequestsState {
             query: SearchQuery::default(),
             // Seerr pages start at one.
             page: 1,
+            discover_feed: SeerrDiscoverFeed::Trending,
+            selected_discover: None,
+            artwork: ArtworkCache::default(),
             discover: LoadState::NotLoaded,
             discover_search: Vec::new(),
             discover_visible: Vec::new(),
@@ -719,18 +954,18 @@ impl Default for MediaRequestsState {
             series: LoadState::NotLoaded,
             series_search: Vec::new(),
             series_visible: Vec::new(),
+            calendar: LoadState::NotLoaded,
+            wanted: LoadState::NotLoaded,
             queue: LoadState::NotLoaded,
             queue_rows: Vec::new(),
+            stream_picker: None,
             retry: None,
         }
     }
 }
 
 impl MediaRequestsState {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
+    #[cfg(test)]
     pub(crate) fn with_services(services: ServiceConfig) -> Self {
         Self {
             services,
@@ -740,6 +975,58 @@ impl MediaRequestsState {
 
     pub(crate) fn services(&self) -> ServiceConfig {
         self.services
+    }
+
+    /// Record whether the optional external stream addon is configured.
+    pub(crate) fn set_stream_addon(&mut self, configured: bool) {
+        self.services.stream_addon = ConfigIndicator::from(configured);
+    }
+
+    pub(crate) fn begin_stream_lookup(&mut self, title: String) {
+        self.stream_picker = Some(StreamPickerState {
+            title,
+            streams: LoadState::Loading,
+            releases: LoadState::Loading,
+            selected_notice: None,
+            pending_launch: None,
+            pending_torrent: None,
+        });
+    }
+
+    pub(crate) fn set_stream_results(&mut self, title: String, streams: Vec<StreamAddonStream>) {
+        self.stream_picker = Some(StreamPickerState {
+            title,
+            streams: LoadState::Loaded(streams),
+            releases: LoadState::NotLoaded,
+            selected_notice: None,
+            pending_launch: None,
+            pending_torrent: None,
+        });
+    }
+
+    pub(crate) fn set_release_results(&mut self, title: String, releases: Vec<TorrentReleaseRow>) {
+        self.stream_picker = Some(StreamPickerState {
+            title,
+            streams: LoadState::NotLoaded,
+            releases: LoadState::Loaded(releases),
+            selected_notice: None,
+            pending_launch: None,
+            pending_torrent: None,
+        });
+    }
+
+    pub(crate) fn take_torrent_stream_launch(
+        &mut self,
+    ) -> Option<(String, zeroize::Zeroizing<String>)> {
+        self.stream_picker
+            .as_mut()
+            .and_then(|picker| picker.pending_torrent.take())
+    }
+
+    pub(crate) fn take_external_stream_launch(&mut self) -> Option<ExternalStreamLaunch> {
+        self.stream_picker
+            .as_mut()
+            .and_then(|picker| picker.pending_launch.take())
     }
 
     /// Record whether one service has a key. The key stays in the API client.
@@ -760,10 +1047,12 @@ impl MediaRequestsState {
         self.tab = tab;
     }
 
+    #[cfg(test)]
     pub(crate) fn next_tab(&mut self) {
         self.tab = self.tab.next_in_order();
     }
 
+    #[cfg(test)]
     pub(crate) fn previous_tab(&mut self) {
         self.tab = self.tab.previous_in_order();
     }
@@ -784,16 +1073,49 @@ impl MediaRequestsState {
         self.rebuild_series_visible();
     }
 
+    pub(crate) fn discover_feed(&self) -> SeerrDiscoverFeed {
+        self.discover_feed
+    }
+
+    /// Switch the active curated Seerr feed, clearing any search query and resetting to page 1.
+    pub(crate) fn set_discover_feed(&mut self, feed: SeerrDiscoverFeed) {
+        self.discover_feed = feed;
+        self.query = SearchQuery::default();
+        self.page = 1;
+        self.selected_discover = None;
+    }
+
+    pub(crate) fn take_artwork_requests(&mut self) -> Vec<(String, String)> {
+        self.artwork.take_pending()
+    }
+
+    pub(crate) fn store_artwork(
+        &mut self,
+        ctx: &egui::Context,
+        key: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    ) {
+        self.artwork.store(ctx, key, width, height, rgba);
+    }
+
+    pub(crate) fn record_artwork_failure(&mut self, key: &str) {
+        self.artwork.record_failure(key);
+    }
+
     /// Drop Discover rows and search cache so a cleared query never shows stale results.
     pub(crate) fn clear_discover_results(&mut self) {
         self.discover = LoadState::NotLoaded;
         self.discover_search.clear();
         self.discover_visible.clear();
+        self.selected_discover = None;
     }
 
     /// Drop loaded rows across every tab when replacing or disconnecting service clients.
     pub(crate) fn clear_all_rows(&mut self) {
         self.clear_discover_results();
+        self.artwork.clear();
         self.requests = LoadState::NotLoaded;
         self.movies = LoadState::NotLoaded;
         self.movies_search.clear();
@@ -801,8 +1123,11 @@ impl MediaRequestsState {
         self.series = LoadState::NotLoaded;
         self.series_search.clear();
         self.series_visible.clear();
+        self.calendar = LoadState::NotLoaded;
+        self.wanted = LoadState::NotLoaded;
         self.queue = LoadState::NotLoaded;
         self.queue_rows.clear();
+        self.stream_picker = None;
         self.retry = None;
     }
 
@@ -835,6 +1160,8 @@ impl MediaRequestsState {
             RequestsTab::Requests => self.requests = LoadState::Loading,
             RequestsTab::Movies => self.movies = LoadState::Loading,
             RequestsTab::Series => self.series = LoadState::Loading,
+            RequestsTab::Calendar => self.calendar = LoadState::Loading,
+            RequestsTab::Wanted => self.wanted = LoadState::Loading,
             RequestsTab::Queue => self.queue = LoadState::Loading,
         }
     }
@@ -845,6 +1172,8 @@ impl MediaRequestsState {
             RequestsTab::Requests => self.requests = LoadState::Failed,
             RequestsTab::Movies => self.movies = LoadState::Failed,
             RequestsTab::Series => self.series = LoadState::Failed,
+            RequestsTab::Calendar => self.calendar = LoadState::Failed,
+            RequestsTab::Wanted => self.wanted = LoadState::Failed,
             RequestsTab::Queue => self.queue = LoadState::Failed,
         }
     }
@@ -875,6 +1204,14 @@ impl MediaRequestsState {
             .collect();
         self.series = LoadState::Loaded(rows);
         self.rebuild_series_visible();
+    }
+
+    pub(crate) fn set_calendar(&mut self, calendar: ReleaseSnapshot) {
+        self.calendar = LoadState::Loaded(calendar);
+    }
+
+    pub(crate) fn set_wanted(&mut self, wanted: ReleaseSnapshot) {
+        self.wanted = LoadState::Loaded(wanted);
     }
 
     pub(crate) fn set_queue(&mut self, queue: QueueSnapshot) {
@@ -954,6 +1291,7 @@ impl MediaRequestsState {
         self.series_visible = visible;
     }
 
+    #[cfg(test)]
     pub(crate) fn discover(&self) -> &LoadState<Vec<SeerrSearchResult>> {
         &self.discover
     }
@@ -962,12 +1300,9 @@ impl MediaRequestsState {
         &self.requests
     }
 
+    #[cfg(test)]
     pub(crate) fn movies(&self) -> &LoadState<Vec<RadarrMovie>> {
         &self.movies
-    }
-
-    pub(crate) fn series(&self) -> &LoadState<Vec<SonarrSeries>> {
-        &self.series
     }
 
     pub(crate) fn queue(&self) -> &LoadState<QueueSnapshot> {
@@ -975,6 +1310,7 @@ impl MediaRequestsState {
     }
 
     /// Seerr hits matching the search text, capped at [`MAX_ROWS`].
+    #[cfg(test)]
     pub(crate) fn visible_discover(&self) -> Vec<&SeerrSearchResult> {
         let rows = self.discover.rows();
         self.discover_visible
@@ -983,6 +1319,7 @@ impl MediaRequestsState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn visible_movies(&self) -> Vec<&RadarrMovie> {
         let rows = self.movies.rows();
         self.movies_visible
@@ -996,6 +1333,7 @@ impl MediaRequestsState {
     }
 
     /// Series headers and seasons flattened in order, capped at [`MAX_ROWS`].
+    #[cfg(test)]
     pub(crate) fn series_rows(&self) -> Vec<SeriesRow<'_>> {
         let rows = self.series.rows();
         self.series_visible
@@ -1022,10 +1360,17 @@ impl MediaRequestsState {
         }
     }
 
+    pub(crate) fn queue_refresh_action(&self) -> Option<MediaRequestsAction> {
+        (self.services.configured(Service::Radarr) || self.services.configured(Service::Sonarr))
+            .then_some(MediaRequestsAction::RefreshQueue)
+    }
+}
+
+impl ServiceConfig {
     /// Actions the Discover row offers. Empty without a Seerr key or a usable
     /// media id, and for hits that are already requested.
     pub(crate) fn discover_actions(&self, result: &SeerrSearchResult) -> Vec<MediaRequestsAction> {
-        if !self.services.configured(Service::Seerr) || result.id <= 0 {
+        if !self.configured(Service::Seerr) || result.id <= 0 {
             return Vec::new();
         }
         let status = result
@@ -1050,26 +1395,65 @@ impl MediaRequestsState {
     }
 
     pub(crate) fn movie_actions(&self, movie: &RadarrMovie) -> Vec<MediaRequestsAction> {
-        if !self.services.configured(Service::Radarr) || movie.id <= 0 {
+        if !self.configured(Service::Radarr) || movie.id <= 0 {
             return Vec::new();
         }
-        vec![
+        let mut actions = vec![
             MediaRequestsAction::ToggleMovieMonitored {
                 movie_id: movie.id,
                 monitored: !movie.monitored,
             },
             MediaRequestsAction::SearchMovie { movie_id: movie.id },
-        ]
+        ];
+        if !movie.has_file {
+            actions.push(MediaRequestsAction::FindMovieTorrents {
+                movie_id: movie.id,
+                title: movie.title.clone(),
+            });
+        }
+        if self.stream_addon_configured()
+            && !movie.has_file
+            && let Some(imdb_id) = movie
+                .imdb_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| id.starts_with("tt"))
+        {
+            actions.push(MediaRequestsAction::LoadStreams {
+                media_type: StreamMediaType::Movie,
+                imdb_id: imdb_id.to_owned(),
+                title: movie.title.clone(),
+                season: None,
+                episode: None,
+            });
+        }
+        actions
     }
 
     pub(crate) fn series_actions(&self, series: &SonarrSeries) -> Vec<MediaRequestsAction> {
-        if !self.services.configured(Service::Sonarr) || series.id <= 0 {
+        if !self.configured(Service::Sonarr) || series.id <= 0 {
             return Vec::new();
         }
-        vec![MediaRequestsAction::ToggleSeriesMonitored {
+        let mut actions = vec![MediaRequestsAction::ToggleSeriesMonitored {
             series_id: series.id,
             monitored: !series.monitored,
-        }]
+        }];
+        if self.stream_addon_configured()
+            && let Some(imdb_id) = series
+                .imdb_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| id.starts_with("tt"))
+        {
+            actions.push(MediaRequestsAction::LoadStreams {
+                media_type: StreamMediaType::Series,
+                imdb_id: imdb_id.to_owned(),
+                title: series.title.clone(),
+                season: Some(1),
+                episode: Some(1),
+            });
+        }
+        actions
     }
 
     pub(crate) fn season_actions(
@@ -1077,8 +1461,7 @@ impl MediaRequestsState {
         series: &SonarrSeries,
         season: &SonarrSeason,
     ) -> Vec<MediaRequestsAction> {
-        if !self.services.configured(Service::Sonarr) || series.id <= 0 || season.season_number < 0
-        {
+        if !self.configured(Service::Sonarr) || series.id <= 0 || season.season_number < 0 {
             return Vec::new();
         }
         vec![
@@ -1092,11 +1475,6 @@ impl MediaRequestsState {
                 season_number: season.season_number,
             },
         ]
-    }
-
-    pub(crate) fn queue_refresh_action(&self) -> Option<MediaRequestsAction> {
-        (self.services.configured(Service::Radarr) || self.services.configured(Service::Sonarr))
-            .then_some(MediaRequestsAction::RefreshQueue)
     }
 }
 
@@ -1175,6 +1553,8 @@ pub(crate) fn show(
     });
     ui.separator();
 
+    stream_picker_panel(ui, state, colors);
+
     let tab = state.tab();
     if matches!(
         tab,
@@ -1183,6 +1563,7 @@ pub(crate) fn show(
         search_row(ui, state);
     }
     if tab == RequestsTab::Discover {
+        discover_feed_pills(ui, state, colors);
         page_row(ui, state, colors);
     }
 
@@ -1196,6 +1577,8 @@ pub(crate) fn show(
         RequestsTab::Requests => requests_body(ui, state, colors),
         RequestsTab::Movies => movies_body(ui, state, colors, &mut actions),
         RequestsTab::Series => series_body(ui, state, colors, &mut actions),
+        RequestsTab::Calendar => calendar_body(ui, state, colors, &mut actions),
+        RequestsTab::Wanted => wanted_body(ui, state, colors, &mut actions),
         RequestsTab::Queue => queue_body(ui, state, colors, &mut actions),
     };
     if let Some(tab) = retry {
@@ -1203,6 +1586,144 @@ pub(crate) fn show(
     }
 
     actions
+}
+
+fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
+    let mut close = false;
+    let Some(picker) = state.stream_picker.as_mut() else {
+        return;
+    };
+    egui::Frame::new()
+        .fill(colors.raised)
+        .stroke(Stroke::new(1.0, colors.divider))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Streams: {}", shorten(&picker.title)))
+                        .color(colors.text)
+                        .strong()
+                        .size(14.5),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "External addon streams never report watch progress to your Jellyfin server.",
+                )
+                .color(colors.muted)
+                .size(11.5),
+            );
+            ui.add_space(6.0);
+            match &picker.releases {
+                LoadState::Loaded(releases) if releases.is_empty() => {
+                    ui.label(
+                        RichText::new("No torrent releases returned by your indexers.")
+                            .color(colors.muted)
+                            .size(12.5),
+                    );
+                }
+                LoadState::Loaded(releases) => {
+                    for release in releases.iter().take(20) {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Stream").clicked() {
+                                picker.pending_torrent =
+                                    Some((picker.title.clone(), release.magnet_or_hash.clone()));
+                                picker.selected_notice =
+                                    Some("Starting Jetfin torrent stream\u{2026}".to_owned());
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} \u{00b7} {} \u{00b7} {} seeders",
+                                    shorten_chars(&release.title, 72),
+                                    release.size_label,
+                                    release.seeders
+                                ))
+                                .color(colors.text)
+                                .size(12.5),
+                            );
+                        });
+                    }
+                }
+                _ => {}
+            }
+            match &picker.streams {
+                LoadState::Loading => {
+                    if !matches!(picker.releases, LoadState::Loaded(_)) {
+                        loading(ui);
+                    }
+                }
+                LoadState::Failed => {
+                    ui.label(
+                        RichText::new("Could not load streams from the configured addon.")
+                            .color(colors.danger)
+                            .size(12.5),
+                    );
+                }
+                LoadState::NotLoaded => {}
+                LoadState::Loaded(streams) if streams.is_empty() => {
+                    ui.label(
+                        RichText::new("The addon returned no streams for this title.")
+                            .color(colors.muted)
+                            .size(12.5),
+                    );
+                }
+                LoadState::Loaded(streams) => {
+                    for stream in streams.iter().take(12) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(shorten_chars(&stream.display_label(), 80))
+                                    .color(colors.text)
+                                    .size(12.5),
+                            );
+                            if stream.is_direct_http() {
+                                if ui.button("Play").clicked()
+                                    && let Some(raw_url) = stream.url.as_deref()
+                                {
+                                    let headers = stream
+                                        .behavior_hints
+                                        .as_ref()
+                                        .and_then(|h| h.proxy_headers.as_ref())
+                                        .map(|p| {
+                                            p.request
+                                                .iter()
+                                                .map(|(k, v)| (k.clone(), v.clone()))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    picker.pending_launch = Some(ExternalStreamLaunch {
+                                        title: picker.title.clone(),
+                                        url: zeroize::Zeroizing::new(raw_url.trim().to_owned()),
+                                        headers,
+                                    });
+                                    picker.selected_notice =
+                                        Some("Starting local playback relay\u{2026}".to_owned());
+                                }
+                            } else if stream.is_torrent() {
+                                ui.label(
+                                    RichText::new("Requires local torrent helper")
+                                        .color(colors.muted)
+                                        .size(11.5),
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(notice) = &picker.selected_notice {
+                ui.add_space(4.0);
+                ui.label(RichText::new(notice).color(colors.accent).size(12.0));
+            }
+        });
+    ui.add_space(theme::SPACE_SM);
+    if close {
+        state.stream_picker = None;
+    }
 }
 
 fn search_row(ui: &mut Ui, state: &mut MediaRequestsState) {
@@ -1277,16 +1798,64 @@ fn action_button(ui: &mut Ui, action: &MediaRequestsAction) -> bool {
     ui.add(egui::Button::new(action.label())).clicked()
 }
 
+fn discover_feed_pills(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
+    let active_search = !state.query().trim().is_empty();
+    ui.add_space(theme::SPACE_XS);
+    ui.horizontal_wrapped(|ui| {
+        for feed in SeerrDiscoverFeed::ALL {
+            let selected = !active_search && state.discover_feed() == feed;
+            let text = RichText::new(feed.label()).size(12.5).color(if selected {
+                Color32::WHITE
+            } else {
+                colors.text
+            });
+            let button = egui::Button::new(text)
+                .fill(if selected {
+                    colors.accent
+                } else {
+                    colors.raised
+                })
+                .corner_radius(CornerRadius::same(14))
+                .stroke(Stroke::new(
+                    1.0,
+                    if selected {
+                        colors.accent
+                    } else {
+                        colors.divider
+                    },
+                ));
+            if ui.add(button).clicked() {
+                state.set_discover_feed(feed);
+            }
+        }
+    });
+    ui.add_space(theme::SPACE_XS);
+}
+
+fn discover_year(result: &SeerrSearchResult) -> Option<&str> {
+    let raw = result
+        .release_date
+        .as_deref()
+        .or(result.first_air_date.as_deref())?;
+    let trimmed = raw.trim();
+    (trimmed.len() >= 4).then(|| &trimmed[..4])
+}
+
+fn discover_rating_label(result: &SeerrSearchResult) -> Option<String> {
+    let score = result.vote_average?;
+    (score.is_finite() && score > 0.0).then(|| format!("\u{2605} {score:.1}"))
+}
+
 fn discover_body(
     ui: &mut Ui,
-    state: &MediaRequestsState,
+    state: &mut MediaRequestsState,
     colors: Palette,
     actions: &mut Vec<MediaRequestsAction>,
 ) -> Option<RequestsTab> {
     let mut retry = None;
-    match state.discover() {
+    match &state.discover {
         LoadState::NotLoaded => {
-            empty_panel(ui, colors, "Search Seerr to find movies and series.");
+            empty_panel(ui, colors, "Loading Seerr discovery feed\u{2026}");
         }
         LoadState::Loading => loading(ui),
         LoadState::Failed => failed(
@@ -1301,50 +1870,272 @@ fn discover_body(
                 empty_panel(ui, colors, "Seerr returned no results.");
                 return None;
             }
-            let visible = state.visible_discover();
-            if visible.is_empty() {
+            let visible_indices = &state.discover_visible;
+            if visible_indices.is_empty() {
                 empty_panel(ui, colors, "No results match the search.");
                 return None;
             }
-            for result in visible {
-                let status = result
-                    .media_info
-                    .as_ref()
-                    .map(|media| media.status)
-                    .unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(result_title(result))
-                                .color(colors.text)
-                                .strong()
-                                .size(15.0),
-                        );
-                        let kind = match discover_kind(result) {
-                            DiscoverKind::Movie => "Movie",
-                            DiscoverKind::Series => "Series",
-                            DiscoverKind::Unsupported => "Not requestable",
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{kind} \u{00b7} {}",
-                                media_status_label(status)
-                            ))
-                            .color(colors.muted)
-                            .size(12.0),
-                        );
-                    });
-                    for action in state.discover_actions(result) {
-                        if action_button(ui, &action) {
-                            actions.push(action);
-                        }
-                    }
-                });
-                ui.separator();
+            let hero_idx = state
+                .selected_discover
+                .filter(|idx| visible_indices.contains(idx))
+                .unwrap_or(visible_indices[0]);
+            if let Some(hero) = rows.get(hero_idx) {
+                discover_hero_banner(
+                    ui,
+                    &mut state.artwork,
+                    state.services,
+                    hero,
+                    colors,
+                    actions,
+                );
+                ui.add_space(theme::SPACE_MD);
             }
+            let heading = if state.query().trim().is_empty() {
+                state.discover_feed().label()
+            } else {
+                "Search Results"
+            };
+            ui.label(
+                RichText::new(heading)
+                    .color(colors.text)
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(theme::SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 18.0);
+                for &idx in visible_indices {
+                    let Some(result) = rows.get(idx) else {
+                        continue;
+                    };
+                    let selected = idx == hero_idx;
+                    if discover_poster_card(
+                        ui,
+                        &mut state.artwork,
+                        state.services,
+                        result,
+                        selected,
+                        colors,
+                        actions,
+                    ) {
+                        state.selected_discover = Some(idx);
+                    }
+                }
+            });
         }
     }
     retry
+}
+
+fn discover_hero_banner(
+    ui: &mut Ui,
+    artwork: &mut ArtworkCache,
+    services: ServiceConfig,
+    result: &SeerrSearchResult,
+    colors: Palette,
+    actions: &mut Vec<MediaRequestsAction>,
+) {
+    let backdrop_url = result.backdrop_url().or_else(|| result.poster_url());
+    let art_key = format!("seerr:hero:{}", result.id);
+    let texture = artwork.texture_or_request(&art_key, backdrop_url.as_deref());
+    let status = result
+        .media_info
+        .as_ref()
+        .map(|m| m.status)
+        .unwrap_or_default();
+    let kind = match discover_kind(result) {
+        DiscoverKind::Movie => "Movie",
+        DiscoverKind::Series => "Series",
+        DiscoverKind::Unsupported => "Media",
+    };
+
+    let desired_w = ui.available_width().max(320.0);
+    let banner_h = 200.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(desired_w, banner_h), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(12), colors.raised);
+    if let Some(tex_id) = texture {
+        painter.image(
+            tex_id,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+        );
+    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(12, 14, 18, 175),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, colors.divider),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(22.0, 18.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.vertical(|ui| {
+        ui.label(
+            RichText::new(result_title(result))
+                .color(Color32::WHITE)
+                .strong()
+                .size(22.0),
+        );
+        ui.add_space(4.0);
+        let mut meta = vec![kind.to_owned()];
+        if let Some(year) = discover_year(result) {
+            meta.push(year.to_owned());
+        }
+        if let Some(rating) = discover_rating_label(result) {
+            meta.push(rating);
+        }
+        meta.push(media_status_label(status).to_owned());
+        ui.label(
+            RichText::new(meta.join(" \u{00b7} "))
+                .color(Color32::from_rgb(210, 215, 224))
+                .size(12.5),
+        );
+        if let Some(overview) = result.overview.as_deref() {
+            let trimmed = overview.trim();
+            if !trimmed.is_empty() {
+                ui.add_space(6.0);
+                let snippet: String = trimmed.chars().take(240).collect();
+                let suffix = if trimmed.chars().count() > 240 {
+                    "\u{2026}"
+                } else {
+                    ""
+                };
+                ui.label(
+                    RichText::new(format!("{snippet}{suffix}"))
+                        .color(Color32::from_rgb(195, 200, 210))
+                        .size(12.5),
+                );
+            }
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            for action in services.discover_actions(result) {
+                if action_button(ui, &action) {
+                    actions.push(action);
+                }
+            }
+        });
+    });
+}
+
+fn discover_poster_card(
+    ui: &mut Ui,
+    artwork: &mut ArtworkCache,
+    services: ServiceConfig,
+    result: &SeerrSearchResult,
+    selected: bool,
+    colors: Palette,
+    actions: &mut Vec<MediaRequestsAction>,
+) -> bool {
+    let mut clicked = false;
+    let poster_url = result.poster_url();
+    let art_key = format!("seerr:poster:{}", result.id);
+    let texture = artwork.texture_or_request(&art_key, poster_url.as_deref());
+    let status = result
+        .media_info
+        .as_ref()
+        .map(|m| m.status)
+        .unwrap_or_default();
+
+    ui.vertical(|ui| {
+        ui.set_width(CARD_POSTER_W);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(CARD_POSTER_W, CARD_POSTER_H),
+            egui::Sense::click(),
+        );
+        if response.clicked() {
+            clicked = true;
+        }
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::same(8), colors.raised);
+        if let Some(tex_id) = texture {
+            painter.image(
+                tex_id,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                shorten_chars(&result_title(result), 26),
+                egui::FontId::proportional(13.0),
+                colors.muted,
+            );
+        }
+        if let Some(rating) = discover_rating_label(result) {
+            let badge = egui::Rect::from_min_size(
+                rect.left_top() + Vec2::new(6.0, 6.0),
+                Vec2::new(50.0, 20.0),
+            );
+            painter.rect_filled(
+                badge,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(12, 14, 18, 210),
+            );
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                rating,
+                egui::FontId::proportional(11.0),
+                Color32::from_rgb(250, 204, 21),
+            );
+        }
+        let border_color = if selected {
+            colors.accent
+        } else if response.hovered() {
+            colors.text
+        } else {
+            colors.divider
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(if selected { 2.0 } else { 1.0 }, border_color),
+            egui::StrokeKind::Inside,
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(shorten_chars(&result_title(result), 24))
+                .color(colors.text)
+                .strong()
+                .size(12.5),
+        );
+        let subtitle = match discover_year(result) {
+            Some(year) => format!("{year} \u{00b7} {}", media_status_label(status)),
+            None => media_status_label(status).to_owned(),
+        };
+        ui.label(RichText::new(subtitle).color(colors.muted).size(11.0));
+        for action in services.discover_actions(result) {
+            if ui
+                .add_sized(
+                    [CARD_POSTER_W, 24.0],
+                    egui::Button::new(RichText::new(action.label()).size(11.5)),
+                )
+                .clicked()
+            {
+                actions.push(action);
+            }
+        }
+    });
+    clicked
+}
+
+fn shorten_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
 }
 
 fn requests_body(ui: &mut Ui, state: &MediaRequestsState, colors: Palette) -> Option<RequestsTab> {
@@ -1402,25 +2193,64 @@ fn requests_body(ui: &mut Ui, state: &MediaRequestsState, colors: Palette) -> Op
     retry
 }
 
+fn draw_mini_poster(
+    ui: &mut Ui,
+    artwork: &mut ArtworkCache,
+    key: &str,
+    url: Option<&str>,
+    colors: Palette,
+) {
+    let tex = artwork.texture_or_request(key, url);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 72.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(6), colors.raised);
+    if let Some(tex_id) = tex {
+        painter.image(
+            tex_id,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, colors.divider),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn movies_body(
     ui: &mut Ui,
-    state: &MediaRequestsState,
+    state: &mut MediaRequestsState,
     colors: Palette,
     actions: &mut Vec<MediaRequestsAction>,
 ) -> Option<RequestsTab> {
     let mut retry = None;
-    match state.movies() {
+    match &state.movies {
         LoadState::NotLoaded => empty_panel(ui, colors, "Radarr movies are not loaded yet."),
         LoadState::Loading => loading(ui),
         LoadState::Failed => failed(ui, colors, "Radarr movies", &mut retry, RequestsTab::Movies),
-        LoadState::Loaded(_) => {
-            let rows = state.visible_movies();
-            if rows.is_empty() {
+        LoadState::Loaded(all) => {
+            let indices = &state.movies_visible;
+            if indices.is_empty() {
                 empty_panel(ui, colors, "No movies match the search.");
                 return None;
             }
-            for movie in rows {
-                ui.horizontal_wrapped(|ui| {
+            for &idx in indices {
+                let Some(movie) = all.get(idx) else {
+                    continue;
+                };
+                ui.horizontal(|ui| {
+                    let poster_key = format!("radarr:poster:{}", movie.id);
+                    draw_mini_poster(
+                        ui,
+                        &mut state.artwork,
+                        &poster_key,
+                        movie.poster_url(),
+                        colors,
+                    );
+                    ui.add_space(theme::SPACE_SM);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
@@ -1443,12 +2273,22 @@ fn movies_body(
                             details.push_str(&shorten(status));
                         }
                         ui.label(RichText::new(details).color(colors.muted).size(12.0));
-                    });
-                    for action in state.movie_actions(movie) {
-                        if action_button(ui, &action) {
-                            actions.push(action);
+                        let overview = movie.overview.trim();
+                        if !overview.is_empty() {
+                            ui.label(
+                                RichText::new(shorten_chars(overview, 140))
+                                    .color(colors.muted)
+                                    .size(11.5),
+                            );
                         }
-                    }
+                        ui.horizontal(|ui| {
+                            for action in state.services.movie_actions(movie) {
+                                if action_button(ui, &action) {
+                                    actions.push(action);
+                                }
+                            }
+                        });
+                    });
                 });
                 ui.separator();
             }
@@ -1459,26 +2299,38 @@ fn movies_body(
 
 fn series_body(
     ui: &mut Ui,
-    state: &MediaRequestsState,
+    state: &mut MediaRequestsState,
     colors: Palette,
     actions: &mut Vec<MediaRequestsAction>,
 ) -> Option<RequestsTab> {
     let mut retry = None;
-    match state.series() {
+    match &state.series {
         LoadState::NotLoaded => empty_panel(ui, colors, "Sonarr series are not loaded yet."),
         LoadState::Loading => loading(ui),
         LoadState::Failed => failed(ui, colors, "Sonarr series", &mut retry, RequestsTab::Series),
-        LoadState::Loaded(_) => {
-            let rows = state.series_rows();
-            if rows.is_empty() {
+        LoadState::Loaded(all) => {
+            let visible = &state.series_visible;
+            if visible.is_empty() {
                 empty_panel(ui, colors, "No series match the search.");
                 return None;
             }
-            for row in rows {
-                match row {
-                    SeriesRow::Series(series) => {
+            for &(series_idx, season_opt) in visible {
+                let Some(series) = all.get(series_idx) else {
+                    continue;
+                };
+                match season_opt {
+                    None => {
                         ui.add_space(theme::SPACE_SM);
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
+                            let poster_key = format!("sonarr:poster:{}", series.id);
+                            draw_mini_poster(
+                                ui,
+                                &mut state.artwork,
+                                &poster_key,
+                                series.poster_url(),
+                                colors,
+                            );
+                            ui.add_space(theme::SPACE_SM);
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(title_with_year(&series.title, series.year))
@@ -1499,17 +2351,30 @@ fn series_body(
                                     .color(colors.muted)
                                     .size(12.0),
                                 );
-                            });
-                            for action in state.series_actions(series) {
-                                if action_button(ui, &action) {
-                                    actions.push(action);
+                                let overview = series.overview.trim();
+                                if !overview.is_empty() {
+                                    ui.label(
+                                        RichText::new(shorten_chars(overview, 140))
+                                            .color(colors.muted)
+                                            .size(11.5),
+                                    );
                                 }
-                            }
+                                ui.horizontal(|ui| {
+                                    for action in state.services.series_actions(series) {
+                                        if action_button(ui, &action) {
+                                            actions.push(action);
+                                        }
+                                    }
+                                });
+                            });
                         });
                     }
-                    SeriesRow::Season(series, season) => {
+                    Some(season_idx) => {
+                        let Some(season) = series.seasons.get(season_idx) else {
+                            continue;
+                        };
                         ui.horizontal_wrapped(|ui| {
-                            ui.add_space(theme::SPACE_LG);
+                            ui.add_space(theme::SPACE_LG + 48.0);
                             ui.vertical(|ui| {
                                 let name = if season.season_number == 0 {
                                     "Specials".to_owned()
@@ -1527,13 +2392,266 @@ fn series_body(
                                     .size(12.0),
                                 );
                             });
-                            for action in state.season_actions(series, season) {
+                            for action in state.services.season_actions(series, season) {
                                 if action_button(ui, &action) {
                                     actions.push(action);
                                 }
                             }
                         });
                     }
+                }
+            }
+        }
+    }
+    retry
+}
+
+fn movie_actions(
+    ui: &mut Ui,
+    services: ServiceConfig,
+    movie: &RadarrMovie,
+    actions: &mut Vec<MediaRequestsAction>,
+) {
+    if services.configured(Service::Radarr) && movie.id > 0 {
+        let action = MediaRequestsAction::SearchMovie { movie_id: movie.id };
+        if action_button(ui, &action) {
+            actions.push(action);
+        }
+        if !movie.has_file {
+            let torrent = MediaRequestsAction::FindMovieTorrents {
+                movie_id: movie.id,
+                title: movie.title.clone(),
+            };
+            if action_button(ui, &torrent) {
+                actions.push(torrent);
+            }
+        }
+    }
+}
+
+fn calendar_body(
+    ui: &mut Ui,
+    state: &mut MediaRequestsState,
+    colors: Palette,
+    actions: &mut Vec<MediaRequestsAction>,
+) -> Option<RequestsTab> {
+    let mut retry = None;
+    match &state.calendar {
+        LoadState::NotLoaded => empty_panel(ui, colors, "Calendar is not loaded yet."),
+        LoadState::Loading => loading(ui),
+        LoadState::Failed => failed(ui, colors, "calendar", &mut retry, RequestsTab::Calendar),
+        LoadState::Loaded(cal) => {
+            if cal.is_empty() {
+                empty_panel(ui, colors, "No upcoming releases in the next 30 days.");
+                return None;
+            }
+            if !cal.movies.is_empty() {
+                ui.label(
+                    RichText::new("Upcoming Movies (Radarr)")
+                        .color(colors.text)
+                        .strong()
+                        .size(15.0),
+                );
+                ui.add_space(theme::SPACE_XS);
+                for movie in cal.movies.iter().take(MAX_ROWS) {
+                    ui.horizontal(|ui| {
+                        let key = format!("radarr:cal:{}", movie.id);
+                        draw_mini_poster(ui, &mut state.artwork, &key, movie.poster_url(), colors);
+                        ui.add_space(theme::SPACE_SM);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
+                                    .color(colors.text)
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            let date = if !movie.digital_release.is_empty() {
+                                movie
+                                    .digital_release
+                                    .get(..10)
+                                    .unwrap_or(&movie.digital_release)
+                            } else if !movie.in_cinemas.is_empty() {
+                                movie.in_cinemas.get(..10).unwrap_or(&movie.in_cinemas)
+                            } else {
+                                "TBA"
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Release: {date} \u{00b7} {}",
+                                    if movie.has_file {
+                                        "On disk"
+                                    } else {
+                                        "Upcoming"
+                                    }
+                                ))
+                                .color(colors.muted)
+                                .size(12.0),
+                            );
+                        });
+                        movie_actions(ui, state.services, movie, actions);
+                    });
+                    ui.separator();
+                }
+            }
+            if !cal.episodes.is_empty() {
+                ui.add_space(theme::SPACE_SM);
+                ui.label(
+                    RichText::new("Upcoming Episodes (Sonarr)")
+                        .color(colors.text)
+                        .strong()
+                        .size(15.0),
+                );
+                ui.add_space(theme::SPACE_XS);
+                for ep in cal.episodes.iter().take(MAX_ROWS) {
+                    let series_title = ep
+                        .series
+                        .as_ref()
+                        .map(|s| s.title.as_str())
+                        .unwrap_or("Series");
+                    let poster = ep.series.as_ref().and_then(|s| s.poster_url());
+                    ui.horizontal(|ui| {
+                        let key = format!("sonarr:cal:{}", ep.series_id);
+                        draw_mini_poster(ui, &mut state.artwork, &key, poster, colors);
+                        ui.add_space(theme::SPACE_SM);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
+                                    ep.season_number,
+                                    ep.episode_number,
+                                    shorten(&ep.title)
+                                ))
+                                .color(colors.text)
+                                .strong()
+                                .size(14.0),
+                            );
+                            let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Airs: {air} \u{00b7} {}",
+                                    if ep.has_file { "On disk" } else { "Missing" }
+                                ))
+                                .color(colors.muted)
+                                .size(12.0),
+                            );
+                        });
+                    });
+                    ui.separator();
+                }
+            }
+        }
+    }
+    retry
+}
+
+fn wanted_body(
+    ui: &mut Ui,
+    state: &mut MediaRequestsState,
+    colors: Palette,
+    actions: &mut Vec<MediaRequestsAction>,
+) -> Option<RequestsTab> {
+    let mut retry = None;
+    match &state.wanted {
+        LoadState::NotLoaded => empty_panel(ui, colors, "Wanted list is not loaded yet."),
+        LoadState::Loading => loading(ui),
+        LoadState::Failed => failed(ui, colors, "wanted items", &mut retry, RequestsTab::Wanted),
+        LoadState::Loaded(wanted) => {
+            if wanted.is_empty() {
+                empty_panel(ui, colors, "Nothing missing right now.");
+                return None;
+            }
+            if !wanted.movies.is_empty() {
+                ui.label(
+                    RichText::new("Missing Movies (Radarr)")
+                        .color(colors.text)
+                        .strong()
+                        .size(15.0),
+                );
+                ui.add_space(theme::SPACE_XS);
+                for movie in wanted.movies.iter().take(MAX_ROWS) {
+                    ui.horizontal(|ui| {
+                        let key = format!("radarr:want:{}", movie.id);
+                        draw_mini_poster(ui, &mut state.artwork, &key, movie.poster_url(), colors);
+                        ui.add_space(theme::SPACE_SM);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
+                                    .color(colors.text)
+                                    .strong()
+                                    .size(14.0),
+                            );
+                            ui.label(RichText::new("Missing file").color(colors.muted).size(12.0));
+                        });
+                        movie_actions(ui, state.services, movie, actions);
+                    });
+                    ui.separator();
+                }
+            }
+            if !wanted.episodes.is_empty() {
+                ui.add_space(theme::SPACE_SM);
+                ui.label(
+                    RichText::new("Missing Episodes (Sonarr)")
+                        .color(colors.text)
+                        .strong()
+                        .size(15.0),
+                );
+                ui.add_space(theme::SPACE_XS);
+                for ep in wanted.episodes.iter().take(MAX_ROWS) {
+                    let series_title = ep
+                        .series
+                        .as_ref()
+                        .map(|s| s.title.as_str())
+                        .unwrap_or("Series");
+                    let poster = ep.series.as_ref().and_then(|s| s.poster_url());
+                    ui.horizontal(|ui| {
+                        let key = format!("sonarr:want:{}", ep.series_id);
+                        draw_mini_poster(ui, &mut state.artwork, &key, poster, colors);
+                        ui.add_space(theme::SPACE_SM);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
+                                    ep.season_number,
+                                    ep.episode_number,
+                                    shorten(&ep.title)
+                                ))
+                                .color(colors.text)
+                                .strong()
+                                .size(14.0),
+                            );
+                            let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
+                            ui.label(
+                                RichText::new(format!("Aired: {air} \u{00b7} Missing"))
+                                    .color(colors.muted)
+                                    .size(12.0),
+                            );
+                        });
+                        if state.services.configured(Service::Sonarr)
+                            && ep.series_id > 0
+                            && ep.season_number >= 0
+                        {
+                            let action = MediaRequestsAction::SearchSeason {
+                                series_id: ep.series_id,
+                                season_number: ep.season_number,
+                            };
+                            if action_button(ui, &action) {
+                                actions.push(action);
+                            }
+                            if ep.id > 0 {
+                                let torrent = MediaRequestsAction::FindEpisodeTorrents {
+                                    episode_id: ep.id,
+                                    title: format!(
+                                        "{series_title} S{:02}E{:02}",
+                                        ep.season_number, ep.episode_number
+                                    ),
+                                };
+                                if action_button(ui, &torrent) {
+                                    actions.push(torrent);
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
                 }
             }
         }
@@ -1692,6 +2810,8 @@ mod tests {
                 RequestsTab::Requests,
                 RequestsTab::Movies,
                 RequestsTab::Series,
+                RequestsTab::Calendar,
+                RequestsTab::Wanted,
                 RequestsTab::Queue,
                 RequestsTab::Discover,
             ]
@@ -1869,13 +2989,13 @@ mod tests {
 
         let movie_hit = seerr_hit(550, "movie", SeerrMediaStatus::Unknown);
         assert_eq!(
-            state.discover_actions(&movie_hit),
+            state.services.discover_actions(&movie_hit),
             vec![MediaRequestsAction::RequestMovie { media_id: 550 }]
         );
 
         let series_hit = seerr_hit(1399, "tv", SeerrMediaStatus::Unknown);
         assert_eq!(
-            state.discover_actions(&series_hit),
+            state.services.discover_actions(&series_hit),
             vec![MediaRequestsAction::RequestSeries {
                 media_id: 1399,
                 seasons: Vec::new(),
@@ -1883,14 +3003,14 @@ mod tests {
         );
 
         let available = seerr_hit(603, "movie", SeerrMediaStatus::Available);
-        assert!(state.discover_actions(&available).is_empty());
+        assert!(state.services.discover_actions(&available).is_empty());
 
         let person = SeerrSearchResult {
             id: 287,
             media_type: Some("person".to_owned()),
             ..SeerrSearchResult::default()
         };
-        assert!(state.discover_actions(&person).is_empty());
+        assert!(state.services.discover_actions(&person).is_empty());
 
         let movie = RadarrMovie {
             id: 7,
@@ -1899,13 +3019,17 @@ mod tests {
             ..RadarrMovie::default()
         };
         assert_eq!(
-            state.movie_actions(&movie),
+            state.services.movie_actions(&movie),
             vec![
                 MediaRequestsAction::ToggleMovieMonitored {
                     movie_id: 7,
                     monitored: false,
                 },
                 MediaRequestsAction::SearchMovie { movie_id: 7 },
+                MediaRequestsAction::FindMovieTorrents {
+                    movie_id: 7,
+                    title: "The Matrix".to_owned(),
+                },
             ]
         );
 
@@ -1916,7 +3040,7 @@ mod tests {
             ..SonarrSeries::default()
         };
         assert_eq!(
-            state.series_actions(&series),
+            state.services.series_actions(&series),
             vec![MediaRequestsAction::ToggleSeriesMonitored {
                 series_id: 4,
                 monitored: true,
@@ -1929,7 +3053,7 @@ mod tests {
             ..SonarrSeason::default()
         };
         assert_eq!(
-            state.season_actions(&series, &season),
+            state.services.season_actions(&series, &season),
             vec![
                 MediaRequestsAction::ToggleSeasonMonitored {
                     series_id: 4,
@@ -1949,12 +3073,17 @@ mod tests {
         );
 
         let unused_movie = RadarrMovie::default();
-        assert!(state.movie_actions(&unused_movie).is_empty());
+        assert!(state.services.movie_actions(&unused_movie).is_empty());
         let negative_season = SonarrSeason {
             season_number: -1,
             ..SonarrSeason::default()
         };
-        assert!(state.season_actions(&series, &negative_season).is_empty());
+        assert!(
+            state
+                .services
+                .season_actions(&series, &negative_season)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2015,17 +3144,17 @@ mod tests {
             ..QueueSnapshot::default()
         });
         let hit = seerr_hit(550, "movie", SeerrMediaStatus::Unknown);
-        assert!(state.discover_actions(&hit).is_empty());
+        assert!(state.services.discover_actions(&hit).is_empty());
         let movie = RadarrMovie {
             id: 7,
             ..RadarrMovie::default()
         };
-        assert!(state.movie_actions(&movie).is_empty());
+        assert!(state.services.movie_actions(&movie).is_empty());
         let series = SonarrSeries {
             id: 4,
             ..SonarrSeries::default()
         };
-        assert!(state.series_actions(&series).is_empty());
+        assert!(state.services.series_actions(&series).is_empty());
         assert!(state.queue_refresh_action().is_none());
         assert_eq!(state.queue_rows().len(), 1, "the queue still renders");
     }
@@ -2035,7 +3164,7 @@ mod tests {
         let services = ServiceConfig::new(true, false, true);
         assert_eq!(
             format!("{services:?}"),
-            "ServiceConfig { seerr: Configured, radarr: NotConfigured, sonarr: Configured }"
+            "ServiceConfig { seerr: Configured, radarr: NotConfigured, sonarr: Configured, stream_addon: NotConfigured }"
         );
     }
 

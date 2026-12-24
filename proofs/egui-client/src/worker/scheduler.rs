@@ -19,7 +19,10 @@ pub(super) const ARTWORK_CAPACITY: usize = 24;
 pub(super) const EVENT_CAPACITY: usize = 32;
 const READ_CONCURRENCY: usize = 3;
 const ARTWORK_CONCURRENCY: usize = 4;
-const READ_KEYS: usize = 41;
+// Metadata discovery can take tens of seconds. A new launch supersedes
+// the old one without delaying playback controls or session boundaries.
+const STREAM_LAUNCH_KEY: usize = MEDIA_REQUESTS_READ_KEY + 1;
+const READ_KEYS: usize = STREAM_LAUNCH_KEY + 1;
 /// One read key for every Requests list load. A newer load (or a service
 /// reconfiguration) supersedes queued and running older loads.
 const MEDIA_REQUESTS_READ_KEY: usize = 40;
@@ -304,6 +307,9 @@ impl WorkerCommand {
     fn read_key(&self) -> Option<usize> {
         use super::HomeCatalogKind;
         match self {
+            Self::StartExternalStream { .. } | Self::StartTorrentStream { .. } => {
+                Some(STREAM_LAUNCH_KEY)
+            }
             Self::CheckLatestRelease { .. } => Some(RELEASE_CHECK_KEY),
             Self::CheckServer { .. } => Some(0),
             Self::FetchItems { .. } => Some(1),
@@ -375,10 +381,13 @@ impl WorkerCommand {
             | Self::InstallRelease { .. }
             | Self::ReconcileUpdate { .. }
             | Self::MarkUpdateHealthy { .. } => Lane::Update,
-            Self::ConfigureMediaRequests { .. } => Lane::Control,
+            Self::ConfigureMediaRequests { .. } | Self::ConfigureStreamAddon { .. } => {
+                Lane::Control
+            }
             // Requests list loads share the cancellable read lane; requests
             // mutations stay ordered on the control lane.
             Self::MediaRequests { command } if command.is_read() => Lane::Read,
+            Self::LoadExternalArtwork { .. } => Lane::Artwork,
             command if command.read_key().is_some() => Lane::Read,
             _ => Lane::Control,
         }
@@ -1144,6 +1153,41 @@ mod photo_cancellation_tests {
     }
 
     #[test]
+    fn only_latest_stream_launch_survives_without_blocking_controls() {
+        for pattern in 0..16 {
+            let queue = CommandQueue::default();
+            let mut previous = None;
+            for generation in 0..4 {
+                let command = if pattern & (1 << generation) == 0 {
+                    WorkerCommand::StartExternalStream {
+                        generation,
+                        title: String::new(),
+                        url: Default::default(),
+                        headers: Vec::new(),
+                    }
+                } else {
+                    WorkerCommand::StartTorrentStream {
+                        generation,
+                        title: String::new(),
+                        magnet_or_hash: Default::default(),
+                        file_idx: None,
+                    }
+                };
+                queue.send(command).unwrap();
+                assert!(queue.pop(Lane::Control).is_none());
+                if let Some(ticket) = previous {
+                    assert!(!queue.current(ticket));
+                }
+                let queued = queue.pop(Lane::Read).unwrap();
+                assert!(queue.current(queued.ticket));
+                previous = Some(queued.ticket);
+            }
+            queue.cancel_reads();
+            assert!(!queue.current(previous.unwrap()));
+        }
+    }
+
+    #[test]
     fn release_check_survives_session_boundary_and_home_rows_stay_background() {
         let queue = CommandQueue::default();
         queue
@@ -1157,12 +1201,28 @@ mod photo_cancellation_tests {
         let check = queue.pop(Lane::Read).expect("process check");
         assert!(queue.current(check.ticket));
 
-        for row in [
-            HomeRowKind::ContinueWatching,
-            HomeRowKind::NextUp,
-            HomeRowKind::LatestMovies,
-            HomeRowKind::LatestShows,
+        let mut keys = HashSet::from([
+            MEDIA_REQUESTS_READ_KEY,
+            RELEASE_CHECK_KEY,
+            STREAM_LAUNCH_KEY,
+        ]);
+        for kind in [
+            super::super::HomeCatalogKind::Libraries,
+            super::super::HomeCatalogKind::Collections,
         ] {
+            let command = WorkerCommand::LoadHomeCatalog {
+                request_id: 1,
+                epoch: Epoch::NONE,
+                kind,
+            };
+            assert!(keys.insert(command.read_key().unwrap()));
+        }
+        for row in HomeRowKind::ALL {
+            let key = home_row_read_key(row);
+            assert!(
+                key < READ_KEYS && keys.insert(key),
+                "colliding home key {key}"
+            );
             let ticket = Ticket {
                 lane: Lane::Read,
                 key: Some(home_row_read_key(row)),

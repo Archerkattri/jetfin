@@ -189,6 +189,55 @@ impl SonarrClient {
         Ok(page.records)
     }
 
+    /// Upcoming episodes between `start` and `end` (ISO dates, e.g. `YYYY-MM-DD`).
+    pub async fn calendar(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<SonarrCalendarEpisode>, SonarrError> {
+        let mut url = self.endpoint(&["api", "v3", "calendar"]);
+        url.query_pairs_mut()
+            .append_pair("start", start)
+            .append_pair("end", end)
+            .append_pair("includeSeries", "true");
+        self.get_json(url).await
+    }
+
+    /// Missing episodes from `/api/v3/wanted/missing`.
+    pub async fn wanted_missing(
+        &self,
+        page_size: u32,
+    ) -> Result<Vec<SonarrCalendarEpisode>, SonarrError> {
+        let mut url = self.endpoint(&["api", "v3", "wanted", "missing"]);
+        url.query_pairs_mut()
+            .append_pair("pageSize", &page_size.clamp(1, 200).to_string())
+            .append_pair("includeSeries", "true");
+        let page: SonarrEpisodePage = self.get_json(url).await?;
+        Ok(page.records)
+    }
+
+    /// Interactive torrent/usenet release lookup for a series (`/api/v3/release?seriesId=`).
+    pub async fn releases_for_series(
+        &self,
+        series_id: i64,
+    ) -> Result<Vec<SonarrRelease>, SonarrError> {
+        let mut url = self.endpoint(&["api", "v3", "release"]);
+        url.query_pairs_mut()
+            .append_pair("seriesId", &series_id.to_string());
+        self.get_json(url).await
+    }
+
+    /// Interactive torrent/usenet release lookup for an episode (`/api/v3/release?episodeId=`).
+    pub async fn releases_for_episode(
+        &self,
+        episode_id: i64,
+    ) -> Result<Vec<SonarrRelease>, SonarrError> {
+        let mut url = self.endpoint(&["api", "v3", "release"]);
+        url.query_pairs_mut()
+            .append_pair("episodeId", &episode_id.to_string());
+        self.get_json(url).await
+    }
+
     /// Add a series to the library.
     pub async fn add_series(
         &self,
@@ -355,14 +404,25 @@ fn transport_error(error: reqwest::Error) -> SonarrError {
     }
 }
 
+/// One artwork entry returned by Sonarr (`MediaCover`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SonarrImage {
+    pub cover_type: String,
+    pub remote_url: String,
+    pub url: String,
+}
+
 /// One series in the Sonarr library.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SonarrSeries {
     pub id: i64,
     pub tvdb_id: i64,
+    pub imdb_id: Option<String>,
     pub title: String,
     pub year: i64,
+    pub overview: String,
     pub monitored: bool,
     pub status: String,
     pub quality_profile_id: i64,
@@ -371,6 +431,132 @@ pub struct SonarrSeries {
     /// Sonarr returns the same counters for series and season statistics;
     /// series-only fields such as `seasonCount` are ignored.
     pub statistics: SonarrSeasonStats,
+    pub images: Vec<SonarrImage>,
+}
+
+impl SonarrSeries {
+    /// Safe HTTPS remote poster URL when present.
+    pub fn poster_url(&self) -> Option<&str> {
+        self.image_url("poster")
+    }
+
+    /// Safe HTTPS remote fanart URL when present.
+    pub fn fanart_url(&self) -> Option<&str> {
+        self.image_url("fanart")
+    }
+
+    fn image_url(&self, kind: &str) -> Option<&str> {
+        self.images
+            .iter()
+            .find(|img| img.cover_type.eq_ignore_ascii_case(kind))
+            .map(|img| img.remote_url.trim())
+            .filter(|url| url.starts_with("https://"))
+    }
+}
+
+/// One upcoming or missing episode from `/api/v3/calendar` or `/api/v3/wanted/missing`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SonarrCalendarEpisode {
+    pub id: i64,
+    pub series_id: i64,
+    pub season_number: i64,
+    pub episode_number: i64,
+    pub title: String,
+    pub air_date_utc: String,
+    pub has_file: bool,
+    pub monitored: bool,
+    pub series: Option<SonarrSeries>,
+}
+
+/// Paged episode envelope used by `/api/v3/wanted/missing`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SonarrEpisodePage {
+    pub records: Vec<SonarrCalendarEpisode>,
+    pub total_records: u64,
+}
+
+/// One torrent/usenet release returned by `/api/v3/release`.
+///
+/// `Debug` redacts `guid`, `download_url`, and `magnet_url` because indexer
+/// links often carry private API keys or passkeys.
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SonarrRelease {
+    pub guid: String,
+    pub title: String,
+    pub indexer: String,
+    pub protocol: String,
+    pub size: u64,
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    pub info_hash: Option<String>,
+    pub magnet_url: Option<String>,
+    pub download_url: Option<String>,
+    pub approved: bool,
+    pub rejected: bool,
+    pub rejections: Vec<String>,
+}
+
+impl fmt::Debug for SonarrRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SonarrRelease")
+            .field("title", &self.title)
+            .field("indexer", &self.indexer)
+            .field("protocol", &self.protocol)
+            .field("size", &self.size)
+            .field("seeders", &self.seeders)
+            .field("has_info_hash", &self.info_hash.is_some())
+            .field("has_magnet", &self.magnet_url.is_some())
+            .field("guid", &"[REDACTED]")
+            .field("download_url", &"[REDACTED]")
+            .field("magnet_url", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SonarrRelease {
+    /// Returns `true` when this release uses BitTorrent.
+    pub fn is_torrent(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("torrent")
+            || self.magnet_url.is_some()
+            || self.info_hash.is_some()
+    }
+
+    /// Validated `magnet:?` URI or synthesized URI from a valid 40-hex/32-base32 infoHash.
+    pub fn magnet_uri(&self) -> Option<String> {
+        if let Some(m) = self.magnet_url.as_deref() {
+            let trimmed = m.trim();
+            if trimmed.starts_with("magnet:?")
+                && trimmed.len() <= 2048
+                && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+        let hash = self.info_hash.as_deref()?.trim();
+        if (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            || (hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)))
+        {
+            return Some(format!("magnet:?xt=urn:btih:{hash}"));
+        }
+        None
+    }
+
+    /// Validated lowercase infoHash when present.
+    pub fn validated_info_hash(&self) -> Option<String> {
+        let hash = self.info_hash.as_deref()?.trim();
+        let valid = (hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            || (hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)));
+        valid.then(|| hash.to_ascii_lowercase())
+    }
 }
 
 /// One season of a series.

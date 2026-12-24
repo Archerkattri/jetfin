@@ -536,6 +536,7 @@ impl<'session> GlHost<'session> {
         if let Err(error) = mpv.load_local_media(
             local_media,
             None,
+            None,
             kattri_app.video_settings(),
             kattri_app.subtitle_settings(),
         ) {
@@ -2303,6 +2304,7 @@ impl<'session> GlHost<'session> {
                     if let Err(error) = self.mpv.load_local_media(
                         Ok(Some(path.to_owned())),
                         Some(local.generation),
+                        None,
                         video_settings,
                         subtitle_settings,
                     ) {
@@ -2312,6 +2314,26 @@ impl<'session> GlHost<'session> {
                 None => self
                     .kattri_app
                     .playback_start_failed("The downloaded file path is not valid UTF-8."),
+            }
+            self.egui.request_repaint();
+        }
+
+        // A direct HTTP/HTTPS external stream routed through the loopback
+        // relay. It carries no Jellyfin report metadata, so watch progress is
+        // never sent to the Jellyfin server.
+        if let Some(ext) = self.kattri_app.take_external_stream_playback() {
+            self.local_stem = Some(ext.title);
+            let relay_url = ext.relay_url.as_str().to_owned();
+            let video_settings = self.kattri_app.video_settings();
+            let subtitle_settings = self.kattri_app.subtitle_settings();
+            if let Err(error) = self.mpv.load_local_media(
+                Ok(Some(relay_url)),
+                Some(ext.generation),
+                Some(ext.relay),
+                video_settings,
+                subtitle_settings,
+            ) {
+                self.kattri_app.playback_start_failed(error);
             }
             self.egui.request_repaint();
         }

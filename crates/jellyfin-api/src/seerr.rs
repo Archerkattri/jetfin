@@ -209,8 +209,8 @@ pub struct SeerrMediaInfo {
     pub status: SeerrMediaStatus,
 }
 
-/// One page of Seerr search results (`GET /api/v1/search`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+/// One page of Seerr search or discover results (`/api/v1/search`, `/api/v1/discover/*`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SeerrSearchResponse {
     pub page: u32,
@@ -219,10 +219,76 @@ pub struct SeerrSearchResponse {
     pub results: Vec<SeerrSearchResult>,
 }
 
-/// One search hit. Movies carry `title`/`releaseDate`; TV carries
+/// Curated Seerr discovery feeds shown when Discover opens without a search query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SeerrDiscoverFeed {
+    Trending,
+    PopularMovies,
+    UpcomingMovies,
+    PopularTv,
+    UpcomingTv,
+}
+
+impl SeerrDiscoverFeed {
+    /// Default discovery feed order.
+    pub const ALL: [Self; 5] = [
+        Self::Trending,
+        Self::PopularMovies,
+        Self::UpcomingMovies,
+        Self::PopularTv,
+        Self::UpcomingTv,
+    ];
+
+    /// Relative Seerr API path for this feed.
+    pub const fn api_path(self) -> &'static str {
+        match self {
+            Self::Trending => "/api/v1/discover/trending",
+            Self::PopularMovies => "/api/v1/discover/movies",
+            Self::UpcomingMovies => "/api/v1/discover/movies/upcoming",
+            Self::PopularTv => "/api/v1/discover/tv",
+            Self::UpcomingTv => "/api/v1/discover/tv/upcoming",
+        }
+    }
+
+    /// Short section title shown above the row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trending => "Trending",
+            Self::PopularMovies => "Popular Movies",
+            Self::UpcomingMovies => "Upcoming Movies",
+            Self::PopularTv => "Popular Series",
+            Self::UpcomingTv => "Upcoming Series",
+        }
+    }
+}
+
+/// TMDB poster/backdrop size buckets matching nzb360/Seerr clients.
+pub const TMDB_POSTER_SIZE: &str = "w500";
+pub const TMDB_BACKDROP_SIZE: &str = "w780";
+
+/// Build a safe `https://image.tmdb.org/t/p/{size}{path}` URL from a Seerr
+/// `posterPath` / `backdropPath`. Rejects traversal, queries, and non-path chars.
+pub fn tmdb_image_url(path: &str, size: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.len() < 2 || trimmed.len() > 128 || !trimmed.starts_with('/') {
+        return None;
+    }
+    if trimmed.contains("..") || trimmed.contains("//") {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(format!("https://image.tmdb.org/t/p/{size}{trimmed}"))
+}
+
+/// One search or discover hit. Movies carry `title`/`releaseDate`; TV carries
 /// `name`/`firstAirDate`. `mediaType` stays a string because Seerr also
 /// returns kinds such as `person`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SeerrSearchResult {
     pub id: i64,
@@ -231,9 +297,35 @@ pub struct SeerrSearchResult {
     pub name: Option<String>,
     pub overview: Option<String>,
     pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub vote_average: Option<f32>,
     pub release_date: Option<String>,
     pub first_air_date: Option<String>,
     pub media_info: Option<SeerrMediaInfo>,
+}
+
+impl SeerrSearchResult {
+    /// Display title across movies (`title`) and TV (`name`).
+    pub fn display_title(&self) -> &str {
+        self.title
+            .as_deref()
+            .or(self.name.as_deref())
+            .unwrap_or("Untitled")
+    }
+
+    /// Validated `w500` TMDB poster URL when `poster_path` is present.
+    pub fn poster_url(&self) -> Option<String> {
+        self.poster_path
+            .as_deref()
+            .and_then(|p| tmdb_image_url(p, TMDB_POSTER_SIZE))
+    }
+
+    /// Validated `w780` TMDB backdrop URL when `backdrop_path` is present.
+    pub fn backdrop_url(&self) -> Option<String> {
+        self.backdrop_path
+            .as_deref()
+            .and_then(|p| tmdb_image_url(p, TMDB_BACKDROP_SIZE))
+    }
 }
 
 /// Media kinds a Seerr request can create.
@@ -735,5 +827,53 @@ mod tests {
         let default_limit: SeerrSearchResponse =
             decode(br#"{"results":[]}"#).expect("default limit");
         assert!(default_limit.results.is_empty());
+    }
+
+    #[test]
+    fn discover_feeds_and_tmdb_artwork_urls() {
+        use super::{SeerrDiscoverFeed, SeerrSearchResult, tmdb_image_url};
+
+        assert_eq!(SeerrDiscoverFeed::ALL.len(), 5);
+        assert_eq!(
+            SeerrDiscoverFeed::Trending.api_path(),
+            "/api/v1/discover/trending"
+        );
+        assert_eq!(
+            SeerrDiscoverFeed::PopularMovies.api_path(),
+            "/api/v1/discover/movies"
+        );
+        assert_eq!(
+            SeerrDiscoverFeed::UpcomingMovies.api_path(),
+            "/api/v1/discover/movies/upcoming"
+        );
+        assert_eq!(
+            SeerrDiscoverFeed::PopularTv.api_path(),
+            "/api/v1/discover/tv"
+        );
+        assert_eq!(
+            SeerrDiscoverFeed::UpcomingTv.api_path(),
+            "/api/v1/discover/tv/upcoming"
+        );
+
+        let hit = SeerrSearchResult {
+            id: 42,
+            title: Some("Spring".to_owned()),
+            poster_path: Some("/abc123.jpg".to_owned()),
+            backdrop_path: Some("/bg987.jpg".to_owned()),
+            vote_average: Some(8.6),
+            ..SeerrSearchResult::default()
+        };
+        assert_eq!(hit.display_title(), "Spring");
+        assert_eq!(
+            hit.poster_url().as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/abc123.jpg")
+        );
+        assert_eq!(
+            hit.backdrop_url().as_deref(),
+            Some("https://image.tmdb.org/t/p/w780/bg987.jpg")
+        );
+        for bad in ["", "abc.jpg", "/../etc/passwd", "/a//b.jpg", "/a?x=1"] {
+            assert!(tmdb_image_url(bad, "w500").is_none(), "{bad}");
+        }
     }
 }

@@ -98,6 +98,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
         app.check_releases();
     }
     ui.label(ui_text(ids::RELEASE_CHECK_HELP));
+    let mut install_clicked = false;
     match &app.update.release_check {
         ReleaseCheckStatus::Idle => {}
         ReleaseCheckStatus::Checking => {
@@ -116,13 +117,23 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
         ReleaseCheckStatus::Newer {
             version,
             download_url,
-            ..
+            sha256_url,
         } => {
             ui.label(ui_text_args(
                 ids::RELEASE_CHECK_NEWER,
                 &[("version", version)],
             ));
             ui.horizontal(|ui| {
+                if download_url.is_some()
+                    && sha256_url.is_some()
+                    && !matches!(
+                        app.update.release_install,
+                        ReleaseInstallStatus::Installing { .. }
+                    )
+                    && ui.button("Update now").clicked()
+                {
+                    install_clicked = true;
+                }
                 if let Some(url) = download_url {
                     ui.hyperlink_to(ui_text(ids::RELEASE_CHECK_DOWNLOAD_LINK), url);
                 }
@@ -167,6 +178,9 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
                 &[("reason", reason)],
             ));
         }
+    }
+    if install_clicked {
+        app.install_release();
     }
     let Some(line) = status_line(&app.update.status) else {
         return;

@@ -41,27 +41,41 @@ impl GridSpec {
         cell_width: usize,
         cell_height: usize,
     ) -> Result<Self, PhotoGridError> {
-        let dimensions = [viewport_width, viewport_height, cell_width, cell_height];
-        if dimensions.contains(&0) {
-            return Err(PhotoGridError::ZeroSize);
-        }
-        Ok(Self {
+        Self {
             viewport_width,
             viewport_height,
             cell_width,
             cell_height,
-        })
+        }
+        .validated()
+    }
+
+    fn validated(self) -> Result<Self, PhotoGridError> {
+        if [
+            self.viewport_width,
+            self.viewport_height,
+            self.cell_width,
+            self.cell_height,
+        ]
+        .contains(&0)
+        {
+            return Err(PhotoGridError::ZeroSize);
+        }
+        Ok(self)
     }
 
     /// Cells per row. At least one, even when a cell is wider than the viewport.
     pub fn columns(&self) -> usize {
-        (self.viewport_width / self.cell_width).max(1)
+        self.viewport_width
+            .checked_div(self.cell_width)
+            .unwrap_or(1)
+            .max(1)
     }
 }
 
 /// Requests to issue and pending requests to cancel after a scroll or a list
 /// change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecodePlan {
     /// Newly requested items. Visible items come first in index order, then the
     /// rest of the window, nearest first.
@@ -228,6 +242,7 @@ pub struct PhotoGrid {
     scroll_y: usize,
     visible: Range<usize>,
     window: Range<usize>,
+    planned: bool,
     pending: BTreeSet<usize>,
     cache: DecodedCache,
     #[cfg(any(test, feature = "photo-counters"))]
@@ -247,11 +262,12 @@ impl PhotoGrid {
         }
         let mut grid = Self {
             item_count,
-            spec,
+            spec: spec.validated()?,
             overscan_screens,
             scroll_y: 0,
             visible: 0..0,
             window: 0..0,
+            planned: false,
             pending: BTreeSet::new(),
             cache: DecodedCache::new(cache_capacity),
             #[cfg(any(test, feature = "photo-counters"))]
@@ -345,20 +361,33 @@ impl PhotoGrid {
     /// New requests go to uncached, not-yet-pending items in the window, visible
     /// first.
     pub fn set_scroll(&mut self, scroll_y: usize) -> DecodePlan {
+        if self.planned && self.scroll_y == scroll_y {
+            return DecodePlan::default();
+        }
         self.scroll_y = scroll_y.min(self.max_scroll());
         let (visible, window) = self.ranges_at(self.scroll_y);
-        let previous_window = std::mem::replace(&mut self.window, window.clone());
         self.visible = visible.clone();
-
-        let cancelled: Vec<usize> = self
-            .pending
-            .iter()
-            .copied()
-            .filter(|index| !window.contains(index))
-            .collect();
-        for index in &cancelled {
-            self.pending.remove(index);
+        // Visibility affects new request order only. Without completions or
+        // failures every item in a planned window is still cached or pending.
+        if self.planned && self.window == window {
+            return DecodePlan::default();
         }
+        self.planned = true;
+        let previous_window = std::mem::replace(&mut self.window, window.clone());
+        let cancelled: Vec<usize> =
+            if window.start >= previous_window.end || window.end <= previous_window.start {
+                std::mem::take(&mut self.pending).into_iter().collect()
+            } else {
+                let mut cancelled = Vec::new();
+                self.pending.retain(|index| {
+                    let keep = window.contains(index);
+                    if !keep {
+                        cancelled.push(*index);
+                    }
+                    keep
+                });
+                cancelled
+            };
         #[cfg(any(test, feature = "photo-counters"))]
         self.counters.record_cancelled(cancelled.len());
 
@@ -406,6 +435,7 @@ impl PhotoGrid {
     /// Cached entries past the new end are dropped, and the window is recomputed
     /// at the clamped scroll offset.
     pub fn set_item_count(&mut self, item_count: usize) -> DecodePlan {
+        self.planned = false;
         self.item_count = item_count;
         self.cache.retain_below(item_count);
         let scroll_y = self.scroll_y;
@@ -422,6 +452,7 @@ impl PhotoGrid {
         #[cfg(any(test, feature = "photo-counters"))]
         self.counters
             .record_decode(index, self.visible.contains(&index));
+        self.planned = false;
         Completion::Cached {
             evicted: self.cache.insert(index),
         }
@@ -431,6 +462,7 @@ impl PhotoGrid {
     /// requested again when it is in the window.
     pub fn fail(&mut self, index: usize) {
         if self.pending.remove(&index) {
+            self.planned = false;
             #[cfg(any(test, feature = "photo-counters"))]
             self.counters.record_dropped();
         }
@@ -469,6 +501,24 @@ mod tests {
 
     fn at_row(row: usize) -> usize {
         row * CELL_H
+    }
+
+    #[test]
+    fn struct_literals_cannot_bypass_dimension_checks() {
+        for mask in 0..16 {
+            let spec = GridSpec {
+                viewport_width: mask & 1,
+                viewport_height: mask & 2,
+                cell_width: mask & 4,
+                cell_height: mask & 8,
+            };
+            assert!(spec.columns() > 0);
+            let result = PhotoGrid::new(5, spec, 1, 5);
+            assert_eq!(
+                result.err(),
+                (mask != 15).then_some(PhotoGridError::ZeroSize)
+            );
+        }
     }
 
     #[test]
@@ -773,5 +823,47 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), 1_000);
+    }
+
+    #[test]
+    fn cached_plan_matches_full_replanning_under_mixed_events() {
+        for capacity in [1, 8, 64] {
+            for overscan in [0, 1, 4] {
+                let mut fast = grid(overscan, capacity);
+                let mut reference = grid(overscan, capacity);
+                let mut seed = 1234_u32;
+                for _ in 0..2000 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let index = seed as usize % 100;
+                    reference.planned = false;
+                    match seed >> 29 {
+                        0 => assert_eq!(fast.complete(index), reference.complete(index)),
+                        1 => {
+                            fast.fail(index);
+                            reference.fail(index);
+                        }
+                        2 => {
+                            assert_eq!(fast.set_item_count(index), reference.set_item_count(index))
+                        }
+                        _ => {
+                            let y = if seed & 1 == 0 {
+                                fast.scroll_y()
+                            } else {
+                                index * 40
+                            };
+                            assert_eq!(fast.set_scroll(y), reference.set_scroll(y));
+                        }
+                    }
+                    let window = fast.window();
+                    assert_eq!(fast.pending(), reference.pending());
+                    assert!(
+                        fast.pending()
+                            .iter()
+                            .all(|i| window.contains(i) && !fast.is_cached(*i))
+                    );
+                    assert!(fast.cached_len() <= capacity);
+                }
+            }
+        }
     }
 }

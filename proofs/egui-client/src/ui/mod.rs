@@ -355,7 +355,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         && let crate::worker::update::ReleaseCheckStatus::Newer {
             version,
             download_url: Some(_),
-            ..
+            sha256_url,
         } = app.update.release_check.clone()
     {
         egui::Panel::top("update_available_banner")
@@ -382,6 +382,15 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                         }
                     };
                     ui.label(RichText::new(status_text).color(colors.text));
+                    if sha256_url.is_some()
+                        && !matches!(
+                            app.update.release_install,
+                            crate::worker::update::ReleaseInstallStatus::Installing { .. }
+                        )
+                        && ui.button("Update now").clicked()
+                    {
+                        app.install_release();
+                    }
                     if ui.button("Dismiss").clicked() {
                         app.update.banner_dismissed = true;
                     }
@@ -2441,7 +2450,9 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                 }
             }
 
-            if let Some(error) = error {
+            if let Some(error) = error
+                && app.server_check_error.as_deref() != Some(error)
+            {
                 ui.add_space(14.0);
                 ui.label(RichText::new(error).color(colors.danger));
             }
@@ -2815,6 +2826,23 @@ fn requests_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     }
     ui.add_space(theme::SPACE_XS);
     let actions = media_requests::show(ui, &mut app.requests, colors);
+    // Forward any clicked direct HTTP/HTTPS external stream to the isolated relay.
+    if let Some(launch) = app.requests.take_external_stream_launch() {
+        app.start_external_stream(launch);
+    }
+    if let Some((title, magnet)) = app.requests.take_torrent_stream_launch() {
+        app.start_torrent_stream(title, magnet);
+    }
+    // Drain any bounded TMDB/MediaCover artwork fetches queued by the view.
+    for (key, url) in app.requests.take_artwork_requests() {
+        if let Some(worker) = &app.worker {
+            if worker.load_external_artwork(key.clone(), url).is_err() {
+                app.requests.record_artwork_failure(&key);
+            }
+        } else {
+            app.requests.record_artwork_failure(&key);
+        }
+    }
     // A tab or search change becomes one load; repeated frames are ignored.
     app.load_requests_tab();
     app.submit_media_requests(actions);

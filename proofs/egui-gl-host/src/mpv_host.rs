@@ -998,10 +998,8 @@ impl<T> Default for MediaLoadState<T> {
 impl<T> MediaLoadState<T> {
     fn started(&mut self, entry_id: Option<i64>) -> Option<PendingMediaLoad<T>> {
         let mut load = self.pending.take();
-        if let Some(load) = load.as_mut()
-            && let Some(relay) = load.relay.take()
-        {
-            self.active = Some(relay);
+        if let Some(load) = load.as_mut() {
+            self.active = load.relay.take();
         }
         self.active_entry_id = entry_id;
         load
@@ -1525,6 +1523,7 @@ impl<'session> MpvHost<'session> {
         &mut self,
         local_media: Result<Option<String>, String>,
         generation: Option<u64>,
+        relay: Option<RelayHandle>,
         video: &VideoSettings,
         subtitles: &SubtitleSettings,
     ) -> Result<(), &'static str> {
@@ -1554,7 +1553,7 @@ impl<'session> MpvHost<'session> {
                         self.media_load.pending = Some(PendingMediaLoad {
                             command_id: command.get(),
                             generation,
-                            relay: None,
+                            relay,
                             resume_seconds: None,
                             post_load_paused: None,
                             item: ItemPlaybackState::default(),
@@ -4872,6 +4871,33 @@ mod tests {
         assert_eq!(state.active, Some("new relay"));
         assert!(state.ended(Some(12)));
         assert_eq!(state.active, None);
+    }
+
+    #[test]
+    fn replacing_a_relay_with_local_media_releases_it_even_before_old_end() {
+        for old_ends_first in [false, true] {
+            let mut state = MediaLoadState {
+                active: Some("old"),
+                active_entry_id: Some(11),
+                pending: Some(PendingMediaLoad {
+                    command_id: 42,
+                    generation: Some(10),
+                    relay: None,
+                    resume_seconds: None,
+                    post_load_paused: None,
+                    item: ItemPlaybackState::default(),
+                    report_metadata: None,
+                    preserve_report: false,
+                }),
+            };
+            if old_ends_first {
+                assert!(state.ended(Some(11)));
+            }
+            assert!(state.started(Some(12)).is_some());
+            assert_eq!(state.active, None);
+            assert!(!state.ended(Some(11)));
+            assert_eq!(state.active_entry_id, Some(12));
+        }
     }
 
     #[test]

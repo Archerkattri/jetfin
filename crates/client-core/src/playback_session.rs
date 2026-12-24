@@ -11,7 +11,7 @@ impl PlaybackEpoch {
         self.0
     }
 
-    /// Returns the next monotonic epoch.
+    /// Saturates at exhaustion. A saturated value cannot start a replacement.
     pub const fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
@@ -141,14 +141,14 @@ impl PlaybackSessionState {
     }
 
     /// Starts replacing the currently active playback with a new stream (quality or burn-in).
-    /// Returns `false` if there is no active stream to replace.
+    /// Requires an active stream and a strictly newer epoch.
     pub fn begin_replacement(
         &mut self,
         pending_epoch: PlaybackEpoch,
         pending_item_id: impl Into<String>,
     ) -> bool {
         match self {
-            Self::Playing { epoch, item_id } => {
+            Self::Playing { epoch, item_id } if pending_epoch > *epoch => {
                 *self = Self::Replacing {
                     active_epoch: *epoch,
                     active_item_id: item_id.clone(),
@@ -244,6 +244,28 @@ pub fn reconcile_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_requires_a_fresh_epoch_and_ignores_old_completions() {
+        let epochs = [0, 1, 99, u64::MAX - 1, u64::MAX].map(PlaybackEpoch);
+        for active in epochs {
+            for next in epochs {
+                let mut session = PlaybackSessionState::Idle;
+                session.begin_load(active, "A");
+                assert!(session.on_file_loaded(active));
+                let original = session.clone();
+                assert_eq!(session.begin_replacement(next, "B"), next > active);
+                if next > active {
+                    let pending = session.clone();
+                    assert!(!session.on_file_loaded(active));
+                    assert!(session.on_loadfile_failed_before_start(active).is_none());
+                    assert_eq!(session, pending);
+                    assert!(session.on_loadfile_failed_before_start(next).is_some());
+                }
+                assert_eq!(session, original);
+            }
+        }
+    }
 
     #[test]
     fn loadfile_failure_before_start_preserves_old_stream_and_rolls_back() {

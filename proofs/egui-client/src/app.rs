@@ -8,6 +8,7 @@ use crate::saved_profiles::{SavedProfiles, default_profiles_path as default_user
 use crate::saved_servers::{SavedServers, default_servers_path};
 use crate::settings_state::{SaveTicket, SettingsState, default_profiles_dir};
 use crate::sign_in::QuickConnectFlow;
+use crate::stream_launch::StreamLaunch;
 use crate::ui::admin::{AdminLoad, AdminUsersData, PendingAdminUserMutation};
 use crate::ui::avatars::AvatarTextureCache;
 use crate::ui::detail::WatchedToggle;
@@ -3874,6 +3875,13 @@ pub struct KattriApp {
     /// Services whose cleared URL failed to reach `settings.toml` on Disconnect, so
     /// clicking Disconnect again forces a settings write instead of returning `Unchanged`.
     requests_pending_disconnect_saves: HashSet<Service>,
+    /// Whether the stream addon URL has been looked up in the OS keyring for this profile.
+    requests_stream_addon_restored: bool,
+    /// In-flight OS keyring operation for the stream addon manifest URL.
+    requests_stream_addon_op: Option<(u64, u64, String, StreamAddonKeyringOp)>,
+    /// Last redacted stream addon keyring/config error shown under Stream Addons.
+    requests_stream_addon_error: Option<String>,
+    stream_launch: StreamLaunch<ExternalStreamPlayback>,
     /// The newest list read per tab. An older reply for the same tab is stale.
     requests_pending: HashMap<RequestsTab, u64>,
     /// Mutations waiting for a reply, mapping request id to its action dedupe key
@@ -4685,6 +4693,7 @@ struct RequestsLoadKey {
     profile: String,
     config_generation: u64,
     tab: RequestsTab,
+    discover_feed: jellyfin_api::seerr::SeerrDiscoverFeed,
     query: String,
     page: u32,
 }
@@ -4692,15 +4701,24 @@ struct RequestsLoadKey {
 impl RequestsLoadKey {
     fn for_app(app: &KattriApp) -> Self {
         let tab = app.requests.tab();
-        let (query, page) = if tab == RequestsTab::Discover {
-            (app.requests.query().trim().to_owned(), app.requests.page())
+        let (discover_feed, query, page) = if tab == RequestsTab::Discover {
+            (
+                app.requests.discover_feed(),
+                app.requests.query().trim().to_owned(),
+                app.requests.page(),
+            )
         } else {
-            (String::new(), 0)
+            (
+                jellyfin_api::seerr::SeerrDiscoverFeed::Trending,
+                String::new(),
+                0,
+            )
         };
         Self {
             profile: app.settings.running_name().unwrap_or("default").to_owned(),
             config_generation: app.requests_config_generation,
             tab,
+            discover_feed,
             query,
             page,
         }
@@ -4730,6 +4748,22 @@ fn requests_action_dedupe_key(action: &MediaRequestsAction) -> String {
             season_number,
         } => format!("sonarr:season_search:{series_id}:{season_number}"),
         MediaRequestsAction::RefreshQueue => "queue:refresh".to_owned(),
+        MediaRequestsAction::LoadStreams {
+            imdb_id,
+            season,
+            episode,
+            ..
+        } => format!(
+            "stream_addon:{imdb_id}:{}:{}",
+            season.unwrap_or(0),
+            episode.unwrap_or(0)
+        ),
+        MediaRequestsAction::FindMovieTorrents { movie_id, .. } => {
+            format!("radarr:releases:{movie_id}")
+        }
+        MediaRequestsAction::FindEpisodeTorrents { episode_id, .. } => {
+            format!("sonarr:releases:{episode_id}")
+        }
     }
 }
 
@@ -4764,6 +4798,21 @@ fn set_service_url_slot(
         Service::Radarr => urls.radarr_url = value,
         Service::Sonarr => urls.sonarr_url = value,
     }
+}
+
+enum StreamAddonKeyringOp {
+    Get,
+    Save(zeroize::Zeroizing<String>),
+    Delete,
+}
+
+/// Relay-backed direct HTTP/HTTPS external stream handed off to `libmpv` with
+/// no Jellyfin report metadata (watch progress is never sent to Jellyfin).
+pub struct ExternalStreamPlayback {
+    pub generation: u64,
+    pub title: String,
+    pub relay_url: jellyfin_playback_relay::RelayPlaybackUrl,
+    pub relay: jellyfin_playback_relay::RelayHandle,
 }
 
 /// Non-blocking save/disconnect state machine for one external service.
@@ -4812,6 +4861,9 @@ fn requests_tabs_for_action(action: &MediaRequestsAction) -> &'static [RequestsT
         | MediaRequestsAction::ToggleSeasonMonitored { .. }
         | MediaRequestsAction::SearchSeason { .. } => &[RequestsTab::Series],
         MediaRequestsAction::RefreshQueue => &[RequestsTab::Queue],
+        MediaRequestsAction::LoadStreams { .. }
+        | MediaRequestsAction::FindMovieTorrents { .. }
+        | MediaRequestsAction::FindEpisodeTorrents { .. } => &[],
     }
 }
 
@@ -5615,6 +5667,10 @@ impl KattriApp {
             requests_service_errors: HashMap::new(),
             requests_pending_key_deletes: HashMap::new(),
             requests_pending_disconnect_saves: HashSet::new(),
+            requests_stream_addon_restored: false,
+            requests_stream_addon_op: None,
+            requests_stream_addon_error: None,
+            stream_launch: StreamLaunch::Idle,
             requests_pending: HashMap::new(),
             requests_mutations: HashMap::new(),
             remote_play_item: None,
@@ -9469,25 +9525,10 @@ impl KattriApp {
             self.requests_services_restored = true;
             self.apply_saved_service_connections();
         }
-        let tab = self.requests.tab();
-        if tab == RequestsTab::Discover
-            && self
-                .requests
-                .search_request()
-                .is_none_or(|request| request.query.trim().is_empty())
-        {
-            // Clearing the Discover search invalidates any in-flight result.
-            self.requests_pending.remove(&RequestsTab::Discover);
-            if self
-                .requests_last_load
-                .as_ref()
-                .is_some_and(|last| last.tab == RequestsTab::Discover)
-            {
-                self.requests_last_load = None;
-            }
-            self.requests.clear_discover_results();
-            return;
+        if !self.requests_stream_addon_restored {
+            self.restore_stream_addon();
         }
+        let tab = self.requests.tab();
         if let Some(retry) = self.requests.take_retry()
             && self
                 .requests_last_load
@@ -9510,6 +9551,8 @@ impl KattriApp {
             request_id,
             tab,
             self.requests.search_request(),
+            self.requests.discover_feed(),
+            self.requests.page(),
             configured,
         ) {
             Ok(Some(command)) => {
@@ -9537,6 +9580,12 @@ impl KattriApp {
             }
             let request_id = self.allocate_request_id();
             let queue_refresh = matches!(&action, MediaRequestsAction::RefreshQueue);
+            if let MediaRequestsAction::LoadStreams { title, .. }
+            | MediaRequestsAction::FindMovieTorrents { title, .. }
+            | MediaRequestsAction::FindEpisodeTorrents { title, .. } = &action
+            {
+                self.requests.begin_stream_lookup(title.clone());
+            }
             match crate::worker::media_requests::dispatch(request_id, action, configured) {
                 Ok(command) => {
                     let failed_tab = queue_refresh.then_some(RequestsTab::Queue);
@@ -9567,6 +9616,7 @@ impl KattriApp {
         self.requests.set_service(Service::Seerr, false);
         self.requests.set_service(Service::Radarr, false);
         self.requests.set_service(Service::Sonarr, false);
+        self.requests.set_stream_addon(false);
         if let Some(worker) = &self.worker {
             let _ = worker.configure_media_requests(request_id, config);
         }
@@ -9579,6 +9629,7 @@ impl KattriApp {
             services.configured(Service::Radarr),
             services.configured(Service::Sonarr),
         )
+        .with_stream_addon(services.stream_addon_configured())
     }
 
     pub(crate) fn service_connection_url(&self, service: Service) -> &str {
@@ -9619,6 +9670,202 @@ impl KattriApp {
         worker: crate::service_credentials::ServiceCredentialWorker,
     ) {
         self.requests_credential_worker = Some(worker);
+    }
+
+    fn stream_addon_credential_key(&mut self) -> Option<kattri_platform::CredentialKey> {
+        let profile_dir = self.settings.queue_path()?.parent()?.to_path_buf();
+        let profile_id = self.fm19_profile_id(&profile_dir)?;
+        Some(kattri_platform::CredentialKey {
+            service: "jellyfin-kattri.media-services".to_owned(),
+            account: format!("{profile_id}:stream_addon:manifest"),
+        })
+    }
+
+    pub(crate) fn stream_addon_busy(&self) -> bool {
+        self.requests_stream_addon_op.is_some()
+    }
+
+    pub(crate) fn stream_addon_status(&self) -> &'static str {
+        match self
+            .requests_stream_addon_op
+            .as_ref()
+            .map(|(_, _, _, op)| op)
+        {
+            Some(StreamAddonKeyringOp::Save(_)) => "Saving...",
+            Some(StreamAddonKeyringOp::Delete) => "Disconnecting...",
+            Some(StreamAddonKeyringOp::Get) => "Loading...",
+            None if self.requests.services().stream_addon_configured() => "Configured",
+            None => "Not configured",
+        }
+    }
+
+    pub(crate) fn stream_addon_error(&self) -> Option<&str> {
+        self.requests_stream_addon_error.as_deref()
+    }
+
+    pub(crate) fn restore_stream_addon(&mut self) {
+        if self.requests_stream_addon_restored || self.requests_stream_addon_op.is_some() {
+            return;
+        }
+        self.requests_stream_addon_restored = true;
+        let Some(key) = self.stream_addon_credential_key() else {
+            return;
+        };
+        if self.ensure_credential_worker().is_none() {
+            return;
+        }
+        let request_id = self.allocate_request_id();
+        let generation = self.requests_credential_generation;
+        let account = key.account.clone();
+        let sent = self.requests_credential_worker.as_ref().map(|worker| {
+            worker.submit(crate::service_credentials::CredentialCommand::Get {
+                request_id,
+                generation,
+                key,
+            })
+        });
+        if matches!(sent, Some(Ok(()))) {
+            self.requests_stream_addon_op =
+                Some((request_id, generation, account, StreamAddonKeyringOp::Get));
+        }
+    }
+
+    /// Validate and store the stream addon manifest URL exclusively in the OS keyring.
+    /// Never writes the URL to `settings.toml` or logs.
+    pub(crate) fn save_stream_addon(&mut self, raw_url: &str) -> Result<(), String> {
+        let trimmed = raw_url.trim();
+        jellyfin_api::stream_addon::StreamAddonConfig::new(trimmed)
+            .map_err(|err| err.to_string())?;
+        if self.requests_stream_addon_op.is_some() {
+            return Err("A stream addon operation is already in progress.".to_owned());
+        }
+        let key = self.stream_addon_credential_key().ok_or_else(|| {
+            "Profile identity is unavailable; addon URL was not saved.".to_owned()
+        })?;
+        if self.ensure_credential_worker().is_none() {
+            return Err("OS credential store is unavailable; addon URL was not saved.".to_owned());
+        }
+        let request_id = self.allocate_request_id();
+        let generation = self.requests_credential_generation;
+        let account = key.account.clone();
+        let secret = zeroize::Zeroizing::new(trimmed.to_owned());
+        let sent = self.requests_credential_worker.as_ref().map(|worker| {
+            worker.submit(crate::service_credentials::CredentialCommand::Set {
+                request_id,
+                generation,
+                key,
+                secret: secret.clone(),
+            })
+        });
+        if !matches!(sent, Some(Ok(()))) {
+            let msg = "OS credential store queue is full; try again.".to_owned();
+            self.requests_stream_addon_error = Some(msg.clone());
+            return Err(msg);
+        }
+        self.requests_stream_addon_error = None;
+        self.requests_stream_addon_op = Some((
+            request_id,
+            generation,
+            account,
+            StreamAddonKeyringOp::Save(secret),
+        ));
+        Ok(())
+    }
+
+    /// Remove the stream addon manifest URL from the OS keyring and clear the worker client.
+    pub(crate) fn disconnect_stream_addon(&mut self) {
+        if self.requests_stream_addon_op.is_some() {
+            return;
+        }
+        let Some(key) = self.stream_addon_credential_key() else {
+            self.push_stream_addon_to_worker(None);
+            return;
+        };
+        if self.ensure_credential_worker().is_none() {
+            self.requests_stream_addon_error =
+                Some("OS credential store is unavailable; could not remove addon URL.".to_owned());
+            return;
+        }
+        let request_id = self.allocate_request_id();
+        let generation = self.requests_credential_generation;
+        let account = key.account.clone();
+        let sent = self.requests_credential_worker.as_ref().map(|worker| {
+            worker.submit(crate::service_credentials::CredentialCommand::Delete {
+                request_id,
+                generation,
+                key,
+            })
+        });
+        if matches!(sent, Some(Ok(()))) {
+            self.requests_stream_addon_error = None;
+            self.requests_stream_addon_op = Some((
+                request_id,
+                generation,
+                account,
+                StreamAddonKeyringOp::Delete,
+            ));
+        } else {
+            self.requests_stream_addon_error =
+                Some("OS credential store queue is full; try again.".to_owned());
+        }
+    }
+
+    fn push_stream_addon_to_worker(&mut self, manifest_url: Option<zeroize::Zeroizing<String>>) {
+        let config = manifest_url.map(|url| crate::worker::media_requests::StreamAddonAccess {
+            manifest_url: url,
+            allow_insecure_remote_http: false,
+        });
+        if config.is_none() {
+            self.requests.set_stream_addon(false);
+        }
+        if let Some(worker) = &self.worker {
+            let _ = worker.configure_stream_addon(config);
+        }
+    }
+
+    pub(crate) fn start_external_stream(
+        &mut self,
+        launch: crate::ui::media_requests::ExternalStreamLaunch,
+    ) {
+        self.submit_stream(|worker, generation| {
+            worker.start_external_stream(generation, launch.title, launch.url, launch.headers)
+        });
+    }
+
+    pub(crate) fn start_torrent_stream(
+        &mut self,
+        title: String,
+        magnet_or_hash: zeroize::Zeroizing<String>,
+    ) {
+        self.submit_stream(|worker, generation| {
+            worker.start_torrent_stream(generation, title, magnet_or_hash, None)
+        });
+    }
+
+    fn submit_stream(
+        &mut self,
+        submit: impl FnOnce(&ApiWorker, u64) -> Result<(), WorkerSubmitError>,
+    ) {
+        let generation = self.allocate_request_id();
+        self.stream_launch = StreamLaunch::Idle;
+        match self
+            .worker
+            .as_ref()
+            .ok_or(WorkerSubmitError::Stopped)
+            .and_then(|worker| submit(worker, generation))
+        {
+            Ok(()) => self.stream_launch = StreamLaunch::Waiting(generation),
+            Err(WorkerSubmitError::Busy) => {
+                self.requests_notice = Some("Playback queue is full. Try again.".to_owned())
+            }
+            Err(WorkerSubmitError::Stopped) => {
+                self.requests_notice = Some("Playback worker is unavailable.".to_owned())
+            }
+        }
+    }
+
+    pub fn take_external_stream_playback(&mut self) -> Option<ExternalStreamPlayback> {
+        self.stream_launch.take()
     }
 
     fn ensure_credential_worker(
@@ -10112,6 +10359,24 @@ impl KattriApp {
                 account,
                 result,
             } => {
+                if self
+                    .requests_stream_addon_op
+                    .as_ref()
+                    .is_some_and(|(id, g, acc, op)| {
+                        *id == request_id
+                            && *g == generation
+                            && *acc == account
+                            && matches!(op, StreamAddonKeyringOp::Get)
+                    })
+                {
+                    self.requests_stream_addon_op = None;
+                    if let Ok(Some(url)) = result
+                        && !url.trim().is_empty()
+                    {
+                        self.push_stream_addon_to_worker(Some(url));
+                    }
+                    return;
+                }
                 let Some(mut restore) = self.requests_pending_restore.take() else {
                     return;
                 };
@@ -10166,6 +10431,34 @@ impl KattriApp {
                 account,
                 result,
             } => {
+                if self
+                    .requests_stream_addon_op
+                    .as_ref()
+                    .is_some_and(|(id, g, acc, op)| {
+                        *id == request_id
+                            && *g == generation
+                            && *acc == account
+                            && matches!(op, StreamAddonKeyringOp::Save(_))
+                    })
+                {
+                    let Some((_, _, _, StreamAddonKeyringOp::Save(saved_url))) =
+                        self.requests_stream_addon_op.take()
+                    else {
+                        return;
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.requests_stream_addon_error = None;
+                            self.requests_notice =
+                                Some("Stream addon saved to OS keyring.".to_owned());
+                            self.push_stream_addon_to_worker(Some(saved_url));
+                        }
+                        Err(msg) => {
+                            self.requests_stream_addon_error = Some(msg.to_owned());
+                        }
+                    }
+                    return;
+                }
                 let matched_service =
                     self.requests_pending_service_ops
                         .iter()
@@ -10208,6 +10501,29 @@ impl KattriApp {
                 account,
                 result,
             } => {
+                if self
+                    .requests_stream_addon_op
+                    .as_ref()
+                    .is_some_and(|(id, g, acc, op)| {
+                        *id == request_id
+                            && *g == generation
+                            && *acc == account
+                            && matches!(op, StreamAddonKeyringOp::Delete)
+                    })
+                {
+                    self.requests_stream_addon_op = None;
+                    self.push_stream_addon_to_worker(None);
+                    match result {
+                        Ok(_) => {
+                            self.requests_stream_addon_error = None;
+                            self.requests_notice = Some("Stream addon disconnected.".to_owned());
+                        }
+                        Err(msg) => {
+                            self.requests_stream_addon_error = Some(msg.to_owned());
+                        }
+                    }
+                    return;
+                }
                 let matched_service =
                     self.requests_pending_service_ops
                         .iter()
@@ -17434,6 +17750,7 @@ impl KattriApp {
     }
 
     fn clear_connection(&mut self) {
+        self.stream_launch = StreamLaunch::Idle;
         // End the session generation: any in-flight result from it is now stale.
         let _ = self.reduce_session(SessionEvent::SignOut);
         if let Some(linked) = self.linked.as_mut() {
@@ -18944,6 +19261,44 @@ impl KattriApp {
                 }
                 WorkerEvent::DownloadsUpdated { rows, .. } => self.downloads.apply_rows(rows),
                 WorkerEvent::MediaRequests { event } => self.apply_media_requests_event(event),
+                WorkerEvent::ExternalArtworkLoaded {
+                    key,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    self.requests.store_artwork(ctx, key, width, height, rgba);
+                }
+                WorkerEvent::ExternalArtworkFailed { key } => {
+                    self.requests.record_artwork_failure(&key);
+                }
+                WorkerEvent::StreamAddonConfigured { configured } => {
+                    self.requests.set_stream_addon(configured);
+                }
+                WorkerEvent::ExternalStreamReady {
+                    generation,
+                    title,
+                    relay_url,
+                    relay,
+                } => {
+                    self.stream_launch.resolve(
+                        generation,
+                        Some(ExternalStreamPlayback {
+                            generation,
+                            title,
+                            relay_url,
+                            relay,
+                        }),
+                    );
+                }
+                WorkerEvent::ExternalStreamFailed {
+                    generation,
+                    message,
+                } => {
+                    if self.stream_launch.resolve(generation, None) {
+                        self.requests_notice = Some(message);
+                    }
+                }
                 WorkerEvent::MediaRequestsConfigured {
                     request_id,
                     services,
@@ -18959,6 +19314,7 @@ impl KattriApp {
                         .set_service(Service::Radarr, services.radarr());
                     self.requests
                         .set_service(Service::Sonarr, services.sonarr());
+                    self.requests.set_stream_addon(services.stream_addon());
                     // Replies issued for the previous client set are stale.
                     self.requests_last_load = None;
                     self.requests_pending.clear();
@@ -30639,7 +30995,7 @@ mod requests_load_tests {
             .requests
             .visible_discover()
             .iter()
-            .map(|row| app.requests.discover_actions(row).len())
+            .map(|row| app.requests.services().discover_actions(row).len())
             .sum();
         assert_eq!(count, 0);
     }
