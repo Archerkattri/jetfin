@@ -152,8 +152,8 @@ const MAX_SYNCPLAY_STATUS_RESULTS: usize = 16;
 struct TvModeStyleKey {
     tv_mode: bool,
     theme_preset: kattri_settings::ThemePreset,
-    /// The host-resolved preset: a System theme change rebuilds the style too.
-    resolved_theme_preset: kattri_settings::ThemePreset,
+    /// The context-resolved egui theme: a System light/dark change rebuilds the style too.
+    resolved_theme: egui::Theme,
     contrast_percent: u32,
     reduce_motion: bool,
     custom_theme_enabled: bool,
@@ -163,11 +163,15 @@ struct TvModeStyleKey {
 }
 
 impl TvModeStyleKey {
-    fn new(tv_mode: bool, general: &kattri_settings::GeneralSettings) -> Self {
+    fn new(
+        tv_mode: bool,
+        general: &kattri_settings::GeneralSettings,
+        resolved_theme: egui::Theme,
+    ) -> Self {
         Self {
             tv_mode,
             theme_preset: general.theme_preset,
-            resolved_theme_preset: crate::theme::active_preset(),
+            resolved_theme,
             contrast_percent: general.contrast_level().percent(),
             reduce_motion: general.reduce_motion,
             custom_theme_enabled: general.custom_theme_enabled,
@@ -21508,7 +21512,8 @@ impl KattriApp {
         } else {
             crate::theme::apply_interface_scale(ctx, self.interface_scale);
         }
-        let tv_style = TvModeStyleKey::new(self.tv_mode, &self.settings.settings().general);
+        let tv_style =
+            TvModeStyleKey::new(self.tv_mode, &self.settings.settings().general, ctx.theme());
         let applied_tv_style = ctx.data(|data| {
             data.get_temp::<TvModeStyleKey>(egui::Id::unique("kattri_tv_mode_applied"))
         });
