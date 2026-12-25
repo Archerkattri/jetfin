@@ -68,6 +68,7 @@ impl ReportHandoff {
     /// external player's report adapter) under the same bounded policy.
     /// A full buffer keeps the terminal Stop by evicting the oldest queued
     /// Progress instead of dropping the Stop.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
     pub(crate) fn push_actions(&mut self, actions: impl IntoIterator<Item = PlaybackReportAction>) {
         for action in actions {
             if self.pending.len() >= self.capacity {

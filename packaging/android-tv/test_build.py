@@ -71,6 +71,25 @@ class VersionCodeTests(unittest.TestCase):
             self.assertEqual(features[name], "false", name)
         application = manifest.find("application")
         self.assertNotIn(f"{ANDROID}debuggable", application.attrib)
+        self.assertEqual(application.attrib[f"{ANDROID}theme"], "@style/JetfinTheme")
+
+    def test_generated_theme_matches_native_background(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            res = Path(temporary) / "res"
+            build.make_resources(res)
+            colors = ET.parse(res / "values" / "colors.xml").getroot()
+            color = colors.find("color")
+            self.assertEqual(color.attrib["name"], "jetfin_background")
+            self.assertEqual(color.text, build.APP_BACKGROUND)
+            for path in (res / "values" / "styles.xml", res / "values-v31" / "styles.xml"):
+                root = ET.parse(path).getroot()
+                style = root.find("style")
+                self.assertEqual(style.attrib["name"], "JetfinTheme")
+                self.assertIsNotNone(style.find("item[@name='android:windowBackground']"))
+            splash = ET.parse(res / "values-v31" / "styles.xml").getroot()
+            self.assertIsNotNone(
+                splash.find("style/item[@name='android:windowSplashScreenBackground']")
+            )
 
 
 class SigningInputTests(unittest.TestCase):

@@ -14,12 +14,12 @@ linked primary sources before submitting.
 
 | Item | State |
 | --- | --- |
-| Debug-signed APK path | Preserved as the default (`--signing debug`). Output name still ends in `-debug.apk`. |
+| Debug-signed APK path | Preserved as the default (`--signing debug`). Output name still ends in `-debug.apk`. Debug APKs from `4490648` (1.0.13, ARM64 and x86-64) were rebuilt, signature-checked, and exercised on the API 36 TV emulator; the UI uses the shared desktop egui components in TV mode. The older `v1.0.12-dev` preview APK predates this UI and is stale. |
 | Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a`, `--profile release`, using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; no real owner key was supplied. |
 | Stable app ID and device data | Application ID remains `org.jetfin.tv`; JNI entry point and manifest package are unchanged. In-place updates with the same certificate keep app data. |
-| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.12`, `versionCode` is `1000012` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
+| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.13`, `versionCode` is `1000013` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
 | GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; not run or published. |
-| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner and changelog `1000012.txt` are in `fastlane/metadata/android/en-US/`. Real Android TV screenshots are still missing. |
+| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner and current changelog `1000013.txt` (with `1000012.txt` kept for the earlier preview code) are in `fastlane/metadata/android/en-US/`. Real Android TV screenshots are still missing. |
 | Obtainium / Downloader | Instructions below. No short code was registered. |
 | Store submissions / AAB / Vega / phone-tablet | Not implemented. See blockers and feasibility notes below. |
 
@@ -139,8 +139,8 @@ and verify the checksum in the same format the workflow publishes:
 
 ```sh
 (cd target/android-tv && \
-  sha256sum Jetfin-TV-1.0.12-arm64-v8a.apk > Jetfin-TV-1.0.12-arm64-v8a.apk.sha256 && \
-  sha256sum -c Jetfin-TV-1.0.12-arm64-v8a.apk.sha256)
+  sha256sum Jetfin-TV-1.0.13-arm64-v8a.apk > Jetfin-TV-1.0.13-arm64-v8a.apk.sha256 && \
+  sha256sum -c Jetfin-TV-1.0.13-arm64-v8a.apk.sha256)
 ```
 
 On Windows PowerShell, `Get-FileHash -Algorithm SHA256 <apk>` gives the same digest; the
@@ -206,13 +206,13 @@ repository before relying on the URL).
    the Amazon Appstore. Enable unknown-source installation for Downloader when Fire OS
    asks.
 2. Enter the full GitHub Release asset URL directly, for example
-   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.12/Jetfin-TV-1.0.12-arm64-v8a.apk`.
+   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/Jetfin-TV-1.0.13-arm64-v8a.apk`.
    The URL above is a pattern for a future owner-published release; it is not live until
    the owner publishes it. No Downloader short code was registered.
 3. Download and open the APK, then confirm installation. Downloader is not available on
    Vega OS devices, which cannot run APKs at all.
 4. To compare the download with the release checksum when ADB is available:
-   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.12-arm64-v8a.apk` (the exact
+   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.13-arm64-v8a.apk` (the exact
    Downloader folder can vary). Compare with the `.sha256` file from the release.
 
 ## Fastlane metadata
@@ -228,7 +228,7 @@ for IzzyOnDroid).
 | `images/icon.png` | 512x512 RGBA PNG, upscaled from `packaging/icons/kattri-128.rgba` |
 | `images/featureGraphic.png` | 1024x500 24-bit RGB PNG (no alpha) |
 | `images/tvBanner.png` | 1280x720 24-bit RGB PNG (Play store TV banner size; in-APK launcher banner is separately generated at 320x180) |
-| `changelogs/1000012.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.12` |
+| `changelogs/1000013.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.13` (`1000012.txt` remains for the earlier preview) |
 
 **Still missing:** real, unaltered 16:9 Android TV screenshots of the current UI under
 `images/tvScreenshots/` (and `phoneScreenshots/` if IzzyOnDroid's review requires its

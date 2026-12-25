@@ -2535,7 +2535,7 @@ impl<'session> GlHost<'session> {
             );
         }
         let Some(painter) = self.painter.as_mut() else {
-            return Duration::MAX;
+            return finish_without_painter(&mut output.textures_delta);
         };
         painter.clear(
             [self.physical_size.width, self.physical_size.height],
@@ -4322,6 +4322,14 @@ fn should_use_theater_view(renderer_available: bool, player_surface_active: bool
     renderer_available && player_surface_active
 }
 
+/// A queued redraw can reach `render` after teardown removes the GL painter on X11.
+/// egui debug-asserts when a `TexturesDelta` is dropped with unapplied deltas, so
+/// discard them explicitly before ending the frame.
+fn finish_without_painter(textures_delta: &mut egui::TexturesDelta) -> Duration {
+    textures_delta.clear();
+    Duration::MAX
+}
+
 /// Only enter libmpv's render/GL-state guard when a renderer exists and libmpv has media.
 ///
 /// The host keeps a renderer and video FBO alive from startup, so repaints while browsing would
@@ -5081,10 +5089,7 @@ fn wheel_has_app_modifier(modifiers: egui::Modifiers) -> bool {
 /// Convert mouse-wheel events into whole volume notches, normalizing `Line` vs
 /// `Point` deltas through `accumulator` so smooth trackpad events do not each
 /// step by a full 5%. Ctrl/Cmd wheels are reserved for the seek gesture.
-fn wheel_volume_notches(
-    events: &[egui::Event],
-    accumulator: &mut volume::WheelAccumulator,
-) -> i32 {
+fn wheel_volume_notches(events: &[egui::Event], accumulator: &mut volume::WheelAccumulator) -> i32 {
     let mut total = 0i32;
     for event in events {
         let egui::Event::MouseWheel {
@@ -5440,19 +5445,38 @@ mod tests {
     use super::{
         CURSOR_HIDE_AFTER, HostShortcutAction, PresentNeeds, PresentThrottle, TheaterEscapeAction,
         active_palette, app_modifier_wheel_events, append_gamepad_navigation_events, clear_color,
-        cursor_should_hide, duration_from_seconds, fit_video_aspect_rect, frame_fingerprint,
-        has_user_activity, host_shortcut_action, label_video_surface, native_window_theme,
-        observed_volume_percent, pip_placement_from_setting, playback_shortcuts_enabled,
-        player_surface_active, player_surface_active_with_quality, remembered_pip_placement,
-        should_resume_saved_sign_in, should_use_theater_view, subtitle_toggle_toast,
-        theater_escape_action, theater_skeleton_visible, theater_skeleton_visible_with_quality,
-        video_click_toggles, wheel_volume_notches, window_theme_for_palette, with_video_render_gate,
+        cursor_should_hide, duration_from_seconds, finish_without_painter, fit_video_aspect_rect,
+        frame_fingerprint, has_user_activity, host_shortcut_action, label_video_surface,
+        native_window_theme, observed_volume_percent, pip_placement_from_setting,
+        playback_shortcuts_enabled, player_surface_active, player_surface_active_with_quality,
+        remembered_pip_placement, should_resume_saved_sign_in, should_use_theater_view,
+        subtitle_toggle_toast, theater_escape_action, theater_skeleton_visible,
+        theater_skeleton_visible_with_quality, video_click_toggles, wheel_volume_notches,
+        window_theme_for_palette, with_video_render_gate,
     };
     use egui::{Event, Key, Modifiers};
     use kattri_client_core::pip::PipPlacement;
     use kattri_client_core::window_state::{MonitorInfo, PixelRect};
     use std::time::Duration;
     use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn render_without_painter_discards_pending_texture_deltas() {
+        let mut output = egui::FullOutput::default();
+        output.textures_delta.push(
+            egui::TextureId::Managed(0),
+            egui::epaint::ImageDelta::full(
+                egui::epaint::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                egui::TextureOptions::default(),
+            ),
+        );
+        assert!(!output.textures_delta.is_empty());
+        assert_eq!(
+            finish_without_painter(&mut output.textures_delta),
+            Duration::MAX
+        );
+        assert!(output.textures_delta.is_empty());
+    }
 
     #[test]
     fn same_generation_handoff_dispatches_end_before_loaded_in_both_frame_shapes() {

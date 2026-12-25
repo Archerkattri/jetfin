@@ -399,6 +399,8 @@ fn load_fallback_fonts(large: bool) -> Vec<(String, Arc<egui::FontData>)> {
     #[cfg(target_os = "android")]
     let candidates: &[&str] = &[
         "/system/fonts/NotoSansArabic-Regular.ttf",
+        // Android 12+ ships NotoNaskhArabic rather than NotoSansArabic.
+        "/system/fonts/NotoNaskhArabic-Regular.ttf",
         "/system/fonts/NotoSansCJK-Regular.ttc",
         "/system/fonts/Roboto-Regular.ttf",
     ];

@@ -21,10 +21,10 @@
         android:icon="@drawable/icon"
         android:label="Jetfin"
         android:networkSecurityConfig="@xml/network_security_config"
-        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        android:theme="@style/JetfinTheme">
         <activity
             android:name=".JetfinActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|navigation"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden|navigation|uiMode"
             android:launchMode="singleTask"
             android:process=":tv"
             android:exported="true">

@@ -22,6 +22,14 @@ const SHIFTED_KEYS: [[&str; 10]; 5] = [
 
 const EXTRA_KEYS: [&str; 10] = ["\\", "|", "€", "£", "¥", "©", "é", "ñ", "ä", "ß"];
 
+const KEY_ROW_GAP: f32 = 4.0;
+const FRAME_MARGIN_X: i8 = 8;
+const FRAME_MARGIN_Y: i8 = 6;
+/// Keep the dock clear of the TV edge so overscan does not clip the bottom row.
+const KEYBOARD_BOTTOM_MARGIN: f32 = 16.0;
+/// Small gap between the content above and the dock's top edge.
+const KEYBOARD_TOP_CLEARANCE: f32 = 4.0;
+
 /// Keep the newest typed characters visible in the TV keyboard's preview row.
 #[cfg(any(target_os = "android", test))]
 fn preview_tail(value: &str) -> String {
@@ -56,8 +64,19 @@ impl TvKeyboard {
     }
 
     #[cfg(any(target_os = "android", test))]
+    fn frame_height(screen_height: f32) -> f32 {
+        // One preview row plus the six key rows, all with the key height because
+        // `show` clamps the dock's `interact_size.y` to `key_height`.
+        let rows = (KEYS.len() + 2) as f32;
+        let gaps = (KEYS.len() + 1) as f32;
+        rows * Self::key_height(screen_height)
+            + gaps * KEY_ROW_GAP
+            + 2.0 * f32::from(FRAME_MARGIN_Y)
+    }
+
+    #[cfg(any(target_os = "android", test))]
     fn reserved_height(screen_height: f32) -> f32 {
-        Self::key_height(screen_height) * (KEYS.len() + 1) as f32 + 64.0
+        Self::frame_height(screen_height) + KEYBOARD_BOTTOM_MARGIN + KEYBOARD_TOP_CLEARANCE
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -142,9 +161,9 @@ impl TvKeyboard {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub fn show(&self, ctx: &egui::Context) {
+    pub fn show(&self, ctx: &egui::Context) -> egui::Rect {
         if !self.open {
-            return;
+            return egui::Rect::NOTHING;
         }
         let colors = jellyfin_egui_client::active_palette();
         let rect = ctx.content_rect();
@@ -160,13 +179,20 @@ impl TvKeyboard {
         egui::Area::new(egui::Id::unique("android-tv-keyboard"))
             .order(egui::Order::Foreground)
             .interactable(false)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -6.0))
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(0.0, -KEYBOARD_BOTTOM_MARGIN),
+            )
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style())
+                let frame_response = egui::Frame::popup(ui.style())
                     .fill(colors.panel)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .inner_margin(egui::Margin::symmetric(FRAME_MARGIN_X, FRAME_MARGIN_Y))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        // TV mode spacing raises interact_size.y to 36, which made every
+                        // horizontal row taller than the key and pushed the dock over the
+                        // page. Pin the dock's rows to the key height reserved above.
+                        ui.spacing_mut().interact_size.y = key_height;
+                        ui.spacing_mut().item_spacing = egui::vec2(KEY_ROW_GAP, KEY_ROW_GAP);
                         ui.set_max_width(width * KEYS[0].len() as f32 + 36.0);
                         ui.horizontal(|ui| {
                             let (label, shown) = match &preview {
@@ -234,7 +260,9 @@ impl TvKeyboard {
                             });
                         }
                     });
-            });
+                frame_response.response.rect
+            })
+            .inner
     }
 }
 
@@ -302,6 +330,57 @@ mod tests {
             contrast_text(egui::Color32::from_rgb(0x9A, 0x12, 0x18)),
             egui::Color32::WHITE
         );
+    }
+
+    #[test]
+    fn rendered_keyboard_fits_inside_reserved_tv_space() {
+        let ctx = egui::Context::default();
+        // TV mode spacing raises interact_size.y above the key height.
+        ctx.all_styles_mut(|style| {
+            style.spacing.interact_size.y = 36.0;
+            style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+        });
+        let keyboard = TvKeyboard {
+            open: true,
+            ..Default::default()
+        };
+        for (width, height) in [(1280.0, 720.0), (960.0, 360.0), (1280.0, 640.0)] {
+            let mut keyboard_rect = egui::Rect::NOTHING;
+            let mut reserved = 0.0;
+            // An anchored Area needs one pass to measure before it settles on the edge.
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |root| {
+                        keyboard.reserve_space(root);
+                        reserved = TvKeyboard::reserved_height(height);
+                        keyboard_rect = keyboard.show(root.ctx());
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            assert!(
+                keyboard_rect.height() <= reserved,
+                "keyboard {} taller than reserved {reserved} at {width}x{height}",
+                keyboard_rect.height()
+            );
+            assert!(
+                keyboard_rect.top() >= height - reserved - 0.5,
+                "keyboard top {} enters content above reserved {reserved} at {width}x{height}",
+                keyboard_rect.top()
+            );
+            assert!(
+                keyboard_rect.bottom() <= height,
+                "keyboard bottom {} leaves the screen at {width}x{height}",
+                keyboard_rect.bottom()
+            );
+        }
     }
 
     #[test]

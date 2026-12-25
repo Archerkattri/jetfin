@@ -1,10 +1,16 @@
 # Jetfin for Android TV
 
 This preview uses Jetfin's Rust egui client and libmpv renderer inside an Android
-NativeActivity. It appears in the TV launcher as **Jetfin**. The D-pad and select
+NativeActivity. It shares the desktop app's theme, top bar, hero, details,
+settings, and player components with 10-foot TV zoom and spacing, not a separate
+Android UI. It appears in the TV launcher as **Jetfin**. The D-pad and select
 button drive the same controls as the desktop keyboard. Press Select in a
 focused text field to bring up the remote keyboard. Back dismisses the keyboard
 or closes the current view, and leaves Jetfin from the home screen.
+
+The older `v1.0.12-dev` preview APK linked by earlier READMEs predates the
+current 1.0.13 UI polish. No current or owner-signed APK has been published;
+build from source below for the UI described here.
 
 ## Build a sideloadable APK
 
@@ -26,10 +32,10 @@ a keystore outside the checkout, key alias and password environment variables; s
 [the distribution runbook](DISTRIBUTION.md) for signing inputs, versioning, GitHub
 APK/checksum configuration, sideloading and store blockers and feasibility notes.
 
-The same ARM64 APK runs on Fire TV (Fire OS 7, 8, and 14) devices with API 28+,
-the Leanback launcher, OpenGL ES 3.0, and 64-bit ARM. It is not for Vega OS Fire TV
-devices, which cannot install Android APKs. See the distribution runbook for Fire TV
-installation and compatibility checks.
+The same ARM64 APK is intended for Fire TV (Fire OS 7, 8, and 14) devices with API 28+,
+the Leanback launcher, OpenGL ES 3.0, and 64-bit ARM. Fire TV hardware has not been
+validated yet. It is not for Vega OS Fire TV devices, which cannot install Android APKs.
+See the distribution runbook for Fire TV installation and compatibility checks.
 
 For a UI build on an x86-64 emulator, install `x86_64-linux-android` with rustup
 and pass `--abi x86_64`. The x86-64 build omits libmpv and cannot play media.

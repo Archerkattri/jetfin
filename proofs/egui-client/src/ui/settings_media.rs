@@ -6,12 +6,15 @@
 use super::ui_text;
 use egui::{RichText, Ui};
 use kattri_client_core::equalizer::{BAND_FREQUENCIES_HZ, Preset};
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use kattri_client_core::external_player::validate_custom_executable;
 use kattri_i18n::ids;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use kattri_settings::ExternalPlayerKind;
 use kattri_settings::schema::{MAX_VOLUME_PERCENT_CHOICES, OUTRO_DELAY_MS_MAX};
 use kattri_settings::{
     AspectMode, AudioOutput, BACKBUFFER_MB_MAX, CACHE_MB_MAX, CACHE_MB_MIN, ChannelLayout,
-    DecodeMode, ExternalPlayerKind, READAHEAD_SECS_MAX, SyncMode, ToneMapping,
+    DecodeMode, READAHEAD_SECS_MAX, SyncMode, ToneMapping,
 };
 use kattri_settings::{
     AudioSettings, EQUALIZER_BANDS, EQUALIZER_GAIN_LIMIT_DB, LOUDNESS_TARGET_LUFS_RANGE,
@@ -155,6 +158,7 @@ fn aspect_modes() -> [(AspectMode, &'static str); 8] {
     ]
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn external_player_help(kind: ExternalPlayerKind) -> &'static str {
     match kind {
         ExternalPlayerKind::Mpv => {

@@ -16,7 +16,7 @@
   <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.12-dev/Jetfin-TV-1.0.12-dev-arm64-v8a-debug.apk"><img src="https://img.shields.io/badge/Preview-Android%20TV%20(APK)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV APK"></a>
+  <a href="packaging/android-tv/README.md"><img src="https://img.shields.io/badge/Preview-Android%20TV%20(source%20build)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV source build"></a>
 </p>
 
 <p align="center">
@@ -80,9 +80,9 @@ On Linux x64 (Ubuntu 24.04, RTX 4060), five alternating pairs compared the publi
 
 ### TV clients
 
-- **Android TV / Fire TV (preview):** the ARM64 debug APK and an owner-signed release APK build path are in `packaging/android-tv/`, with Fastlane metadata and a configured GitHub APK/checksum workflow. No production owner signing key was created and no APK has been published. An API 36 x86-64 Android TV emulator with ARM64 translation installed and launched the final debug APK and completed local-mock sign-in, Home, search text/caret editing, episode details, and Back; playback and hardware remote-only focus remain unvalidated. Fire OS 7/8/14 ARM64 devices are eligible on paper; Fire OS 16 (requires target API 36), 32-bit Fire TV devices, and Vega OS are not supported. See [the distribution runbook](packaging/android-tv/DISTRIBUTION.md).
-- **Roku:** the sideload package source builds `packaging/roku/dist/jetfin-roku-1.0.12.zip` with manifest version 1.0.12 and a workspace-version check; no physical Roku hardware, developer signing key, or store validation exists. See [Roku packaging](packaging/roku/README.md).
-- **Samsung TV:** retail Tizen accepts only Tizen Web (`.wgt`) or .NET (`.tpk`) apps, so the native Rust/egui client cannot run unchanged. `packaging/tizen-tv/` records the official evidence and an unsigned packaging probe only; a genuine client requires an explicit architecture decision. See [Tizen feasibility](packaging/tizen-tv/README.md).
+- **Android TV / Fire TV (preview):** the Android TV / Fire TV app in `packaging/android-tv/` runs the same egui client, themes, hero, details, settings, and TV mode as the desktop app, with Android TV 10-foot zoom. The older `v1.0.12-dev` preview APK still linked in earlier READMEs predates the current 1.0.13 UI; no 1.0.13 or owner-signed APK has been published, so build from source for the current UI. An owner-signed ARM64 release APK path (`--signing release`), Fastlane metadata, and a configured GitHub APK/checksum workflow are prepared. An API 36 x86-64 Android TV emulator with ARM64 translation installed and exercised a 1.0.13 debug APK for sign-in, Home/hero motion, search text/caret editing and the TV keyboard, details, settings, Back, and ARM64 playback via libmpv; physical TV/Fire TV remote-only and hardware validation is still missing. Fire OS 7/8/14 ARM64 devices are eligible on paper; Fire OS 16 (requires target API 36), 32-bit Fire TV devices, and Vega OS are not supported. See [the distribution runbook](packaging/android-tv/DISTRIBUTION.md).
+- **Roku:** the SceneGraph channel in `packaging/roku/` uses the Jetfin Dark palette, branded top navigation, cinematic rotating hero, poster rows with progress and focus states, full-bleed details, and redesigned sign-in/profile cards; the sideload package builds `packaging/roku/dist/jetfin-roku-1.0.13.zip` with a workspace-version check. No physical Roku hardware, developer signing key, or store validation exists, and the bundled `brs-node` simulator cannot complete its Task-based network flows. See [Roku packaging](packaging/roku/README.md).
+- **Samsung TV (Tizen):** not a supported target. Retail Tizen accepts only Tizen Web (`.wgt`) or .NET (`.tpk`) apps, so the native Rust/egui client cannot run there, and no Tizen client is planned. The files under `packaging/tizen-tv/` are an archived packaging-feasibility probe only and do not represent a Jetfin client.
 
 ## Install
 
@@ -102,18 +102,18 @@ scoop install jetfin/jetfin
 | **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-universal.msi) |
 | **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-macos-universal.dmg) · [Installer (.pkg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11.pkg) |
 | **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.AppImage) · [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri_1.0.11-1_amd64.deb) · [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-1.x86_64.rpm) · [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.flatpak) · [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-linux.run) |
-| **Android TV (`v1.0.12-dev`)** | [ARM64 Debug APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.12-dev/Jetfin-TV-1.0.12-dev-arm64-v8a-debug.apk) |
+| **Android TV (`v1.0.13` preview)** | Not published yet: [build from source](packaging/android-tv/README.md). The earlier `v1.0.12-dev` preview APK predates the current UI. |
 
 ## Build from source
 
-The source tree is version `1.0.12` (unreleased hardening); the download table above links the latest published `v1.0.11` release. Requires the Rust toolchain pinned in `rust-toolchain.toml` (1.99.1):
+The source tree is version `1.0.13` (unreleased); the download table above links the latest published `v1.0.11` release. Requires the Rust toolchain pinned in `rust-toolchain.toml` (1.99.1):
 
 ```sh
 cargo test --workspace --locked
 cargo run -p egui-gl-host-proof --bin jellyfin-kattri
 ```
 
-[Android TV preview build instructions](packaging/android-tv/README.md) · [Android TV distribution runbook](packaging/android-tv/DISTRIBUTION.md) · [Roku sideload build instructions](packaging/roku/README.md) · [Samsung Tizen feasibility](packaging/tizen-tv/README.md)
+[Android TV preview build instructions](packaging/android-tv/README.md) · [Android TV distribution runbook](packaging/android-tv/DISTRIBUTION.md) · [Roku sideload build instructions](packaging/roku/README.md)
 
 ## License
 

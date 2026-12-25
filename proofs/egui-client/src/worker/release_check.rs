@@ -401,6 +401,7 @@ struct LaunchDisposition {
     launched_installer: bool,
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 impl LaunchDisposition {
     fn installer(should_exit: bool) -> Self {
         Self {

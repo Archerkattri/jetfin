@@ -197,6 +197,9 @@ def resolve_signing(
     }
 
 
+APP_BACKGROUND = "#0A0A0C"
+
+
 def make_resources(res):
     drawables = res / "drawable-xhdpi"
     drawables.mkdir(parents=True)
@@ -208,6 +211,39 @@ def make_resources(res):
     font = ImageFont.truetype(str(ROOT / "assets/fonts/Inter.ttf"), 46)
     ImageDraw.Draw(banner).text((124, 90), "Jetfin", font=font, fill="white", anchor="lm")
     banner.save(drawables / "banner.png")
+    values = res / "values"
+    values.mkdir()
+    (values / "colors.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        f'    <color name="jetfin_background">{APP_BACKGROUND}</color>\n'
+        "</resources>\n",
+        encoding="utf-8",
+    )
+    # Match the native egui background before the first frame and on Android 12+ splash.
+    style = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        '    <style name="JetfinTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">\n'
+        '        <item name="android:windowBackground">@color/jetfin_background</item>\n'
+        '        <item name="android:colorBackground">@color/jetfin_background</item>\n'
+        "    </style>\n"
+        "</resources>\n"
+    )
+    (values / "styles.xml").write_text(style, encoding="utf-8")
+    values_v31 = res / "values-v31"
+    values_v31.mkdir()
+    (values_v31 / "styles.xml").write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        '    <style name="JetfinTheme" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">\n'
+        '        <item name="android:windowBackground">@color/jetfin_background</item>\n'
+        '        <item name="android:colorBackground">@color/jetfin_background</item>\n'
+        '        <item name="android:windowSplashScreenBackground">@color/jetfin_background</item>\n'
+        "    </style>\n"
+        "</resources>\n",
+        encoding="utf-8",
+    )
 
 
 def package(sdk, java, abi, profile, signing):

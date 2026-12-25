@@ -21540,7 +21540,15 @@ impl KattriApp {
 
     /// Toggles 10-foot TV layout mode and returns the new state.
     pub fn toggle_tv_mode(&mut self) -> bool {
-        self.tv_mode = !self.tv_mode;
+        // Android TV is always a 10-foot surface; the host keeps the TV zoom fixed.
+        #[cfg(target_os = "android")]
+        {
+            self.tv_mode = true;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.tv_mode = !self.tv_mode;
+        }
         self.tv_mode
     }
 

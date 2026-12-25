@@ -1089,14 +1089,17 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                         ui.close();
                     }
                     item_menu::menu_separator(ui);
-                    let tv_label = if app.tv_mode {
-                        "Switch to Desktop Mode"
-                    } else {
-                        "Switch to TV Mode"
-                    };
-                    if item_menu::menu_row(ui, tv_label).clicked() {
-                        app.toggle_tv_mode();
-                        ui.close();
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let tv_label = if app.tv_mode {
+                            "Switch to Desktop Mode"
+                        } else {
+                            "Switch to TV Mode"
+                        };
+                        if item_menu::menu_row(ui, tv_label).clicked() {
+                            app.toggle_tv_mode();
+                            ui.close();
+                        }
                     }
                     if item_menu::menu_row(ui, ui_text(ids::OPEN_URL_MENU)).clicked() {
                         app.open_stream_address_dialog();

@@ -4,6 +4,35 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.13 - unreleased (2026-12-25)
+
+### Added
+
+- Android TV launch theme (`@style/JetfinTheme`), expanded `android:configChanges`, updated 1.0.13 packaging metadata and Fastlane changelog (`1000013.txt`), and Android TV build verification tests.
+- Android 12+ `NotoNaskhArabic-Regular.ttf` fallback font candidate in `proofs/egui-client/src/theme.rs` so Arabic titles render on API 36 Android TV images.
+- Roku SceneGraph channel updates (paused; kept local and uncommitted): Jetfin Dark visual polish, rounded capsule pills, Live TV/DVR, Devices/Play On, People, Playlists, Display/Playback settings, and read-only admin Dashboard.
+
+### Fixed
+
+- Android TV fixed 10-foot TV mode: `toggle_tv_mode` keeps TV mode active on Android and hides the desktop-mode toggle in the profile menu.
+- Android TV on-screen keyboard dock height and bottom overscan reservation (`proofs/egui-gl-host/src/tv_keyboard.rs`), with a regression test covering 1280x720, 1280x640, and 960x360 TV layouts.
+- X11 shutdown texture-delta panic fix (`finish_without_painter` in `proofs/egui-gl-host/src/host.rs`) discarding unapplied `epaint` texture deltas when a queued redraw runs after painter teardown, with a regression test.
+- Cleared all four Android-target-only compiler warnings (`unused_imports` / `dead_code`) in `settings_media.rs`, `release_check.rs`, and `report_handoff.rs`.
+
+### Verified (local, unreleased)
+
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed (zero warnings).
+- `python packaging/android-tv/test_build.py`: 11/11 passed.
+- Android target `cargo check`: zero warnings; warning-clean ARM64 dev APK (`EA7F4AF4…52AC`) verified on T3 `emulator-5554` for saved-server sign-in, Home, `libmpv` playback, and byte-identical paused frames (no `org.jetfin.tv` fatal errors in logcat).
+- Host tests (`-j 1`): `jellyfin-egui-client` 1,192 passed, `egui-gl-host-proof` 282 passed; affected-crate run 1,838 passed.
+
+### Not yet provisioned or validated
+
+- Physical Android TV, Fire TV, and Roku hardware, audible playback, and real-server write workflows remain unvalidated.
+- Linux idle RSS check and macOS interactive playback check remain pending; Linux host is offline.
+- Production Android release keystore, desktop code-signing certificates, macOS notarization secrets, and `v1.0.13` publication remain unprovisioned. Release decision remains HOLD.
+
 ## 1.0.12 - unreleased hardening (2026-12-17)
 
 ### Added
