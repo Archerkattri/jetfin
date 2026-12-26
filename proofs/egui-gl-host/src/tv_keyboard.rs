@@ -106,7 +106,19 @@ impl TvKeyboard {
         }
     }
 
-    pub fn input(&mut self, input: &mut egui::RawInput, editing: bool, focused: bool) {
+    #[cfg(test)]
+    fn input(&mut self, input: &mut egui::RawInput, editing: bool, focused: bool) {
+        self.input_with_form_mode(input, editing, focused, false);
+    }
+
+    /// Follow form order on Connect and Sign-in even when a top-bar button has focus.
+    pub fn input_with_form_mode(
+        &mut self,
+        input: &mut egui::RawInput,
+        editing: bool,
+        focused: bool,
+        vertical_form: bool,
+    ) {
         self.open &= editing;
         let mut output = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
@@ -123,7 +135,7 @@ impl TvKeyboard {
             if !self.open {
                 if editing && key == egui::Key::Enter && !repeat {
                     self.open = true;
-                } else if (editing || !focused)
+                } else if (editing || !focused || vertical_form)
                     && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
                 {
                     let mut tab = key_event(egui::Key::Tab);
@@ -584,5 +596,146 @@ mod tests {
             Event::Key { key: Key::Tab, modifiers, .. } if modifiers.shift
         ));
         assert_eq!(input.events[1], key_event(Key::Escape));
+    }
+
+    #[test]
+    fn saved_server_connect_layout_traverses_top_bar_form_and_checkbox_in_order() {
+        let ctx = egui::Context::default();
+        let mut keyboard = TvKeyboard::default();
+        let mut server_url = "http://127.0.0.1:8096".to_owned();
+        let mut allow_http = false;
+        let mut focused_label;
+
+        let run_layout = |ctx: &egui::Context,
+                          input: RawInput,
+                          server_url: &mut String,
+                          allow_http: &mut bool,
+                          focus_downloads: bool| {
+            let mut active = "";
+            let mut output = ctx.run_ui(input, |root| {
+                egui::Panel::top("topbar").exact_size(64.0).show(root, |ui| {
+                    let dl = ui.button("Downloads");
+                    if focus_downloads {
+                        dl.request_focus();
+                    }
+                    if dl.has_focus() {
+                        active = "Downloads";
+                    }
+                });
+                egui::CentralPanel::default().show(root, |ui| {
+                    let saved = ui.button("Home Server");
+                    if saved.has_focus() {
+                        active = "Home Server";
+                    }
+                    let addr = ui.add(
+                        egui::TextEdit::singleline(server_url)
+                            .id(egui::Id::unique("test-saved-server-address")),
+                    );
+                    if addr.has_focus() {
+                        active = "Server URL";
+                    }
+                    let http = ui.checkbox(allow_http, "Allow plain HTTP");
+                    if http.has_focus() {
+                        active = "Allow HTTP";
+                    }
+                    ui.horizontal(|ui| {
+                        let check = ui.button("Check server");
+                        if check.has_focus() {
+                            active = "Check server";
+                        }
+                    });
+                    let quit = ui.button("Quit");
+                    if quit.has_focus() {
+                        active = "Quit";
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            active
+        };
+
+        // Frame 0: focus begins on the top-bar Downloads button.
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 720.0),
+        ));
+        focused_label = run_layout(
+            &ctx,
+            RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            &mut server_url,
+            &mut allow_http,
+            true,
+        );
+        assert_eq!(focused_label, "Downloads");
+
+        // Stepping Down in vertical-form mode must visit every control in exact order.
+        let expected_down = [
+            "Home Server",
+            "Server URL",
+            "Allow HTTP",
+            "Check server",
+            "Quit",
+        ];
+        for expected in expected_down {
+            let mut input = RawInput {
+                screen_rect: screen,
+                events: vec![key_event(Key::ArrowDown)],
+                ..Default::default()
+            };
+            keyboard.input_with_form_mode(
+                &mut input,
+                ctx.text_edit_focused(),
+                ctx.egui_wants_keyboard_input(),
+                true,
+            );
+            focused_label = run_layout(&ctx, input, &mut server_url, &mut allow_http, false);
+            assert_eq!(focused_label, expected);
+        }
+
+        // Stepping Up returns to Check server -> Allow HTTP -> Server URL.
+        for expected in ["Check server", "Allow HTTP", "Server URL"] {
+            let mut input = RawInput {
+                screen_rect: screen,
+                events: vec![key_event(Key::ArrowUp)],
+                ..Default::default()
+            };
+            keyboard.input_with_form_mode(
+                &mut input,
+                ctx.text_edit_focused(),
+                ctx.egui_wants_keyboard_input(),
+                true,
+            );
+            run_layout(&ctx, input, &mut server_url, &mut allow_http, false);
+            // Shift+Tab targets a widget already rendered this pass. egui applies
+            // that focus on the next frame without another remote key press.
+            focused_label = run_layout(
+                &ctx,
+                RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                },
+                &mut server_url,
+                &mut allow_http,
+                false,
+            );
+            assert_eq!(focused_label, expected);
+        }
+
+        // Pressing Select on the focused URL editor opens the on-screen TV keyboard.
+        let mut select = RawInput {
+            screen_rect: screen,
+            events: vec![key_event(Key::Enter)],
+            ..Default::default()
+        };
+        keyboard.input_with_form_mode(
+            &mut select,
+            ctx.text_edit_focused(),
+            ctx.egui_wants_keyboard_input(),
+            true,
+        );
+        assert!(keyboard.open, "Select on focused editor must open TV keyboard");
     }
 }

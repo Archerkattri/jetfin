@@ -1074,10 +1074,11 @@ impl<'session> GlHost<'session> {
         #[cfg(debug_assertions)]
         debug_harness::inject(&mut input, &self.window, &self.egui);
         #[cfg(target_os = "android")]
-        self.tv_keyboard.input(
+        self.tv_keyboard.input_with_form_mode(
             &mut input,
             self.egui.text_edit_focused(),
             self.egui.egui_wants_keyboard_input(),
+            self.kattri_app.is_connect_screen(),
         );
         // The picker closes this window once the replacement process has started. egui-winit
         // reports that request as a viewport input event, not as a window event.
@@ -2537,16 +2538,22 @@ impl<'session> GlHost<'session> {
         let Some(painter) = self.painter.as_mut() else {
             return finish_without_painter(&mut output.textures_delta);
         };
-        painter.clear(
-            [self.physical_size.width, self.physical_size.height],
-            frame_clear,
-        );
-        painter.paint_and_update_textures(
-            [self.physical_size.width, self.physical_size.height],
-            output.pixels_per_point,
-            &primitives,
-            &mut output.textures_delta,
-        );
+        #[cfg(debug_assertions)]
+        let should_paint = present || debug_harness::capture_requested();
+        #[cfg(not(debug_assertions))]
+        let should_paint = present;
+        if should_paint {
+            painter.clear(
+                [self.physical_size.width, self.physical_size.height],
+                frame_clear,
+            );
+            painter.paint_and_update_textures(
+                [self.physical_size.width, self.physical_size.height],
+                output.pixels_per_point,
+                &primitives,
+                &mut output.textures_delta,
+            );
+        }
 
         #[cfg(target_os = "android")]
         if output
@@ -2568,12 +2575,14 @@ impl<'session> GlHost<'session> {
         }
 
         #[cfg(debug_assertions)]
-        debug_harness::capture_if_requested(
-            &self.gl,
-            self.physical_size.width,
-            self.physical_size.height,
-            self.video_target.as_ref(),
-        );
+        if should_paint {
+            debug_harness::capture_if_requested(
+                &self.gl,
+                self.physical_size.width,
+                self.physical_size.height,
+                self.video_target.as_ref(),
+            );
+        }
         if present {
             if let Some(Err(error)) = self
                 .parts

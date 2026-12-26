@@ -14,7 +14,7 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -133,12 +133,36 @@ pub struct StreamAddonManifest {
     pub types: Vec<String>,
 }
 
+fn deserialize_zeroizing_option_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+}
+
+fn deserialize_zeroizing_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Zeroizing<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    BTreeMap::<String, String>::deserialize(deserializer).map(|map| {
+        map.into_iter()
+            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .collect()
+    })
+}
+
 /// Optional proxy header hints returned by an addon for HTTP streams.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StreamAddonProxyHeaders {
-    pub request: BTreeMap<String, String>,
-    pub response: BTreeMap<String, String>,
+    #[serde(deserialize_with = "deserialize_zeroizing_map")]
+    pub request: BTreeMap<String, Zeroizing<String>>,
+    #[serde(deserialize_with = "deserialize_zeroizing_map")]
+    pub response: BTreeMap<String, Zeroizing<String>>,
 }
 
 impl fmt::Debug for StreamAddonProxyHeaders {
@@ -183,8 +207,10 @@ pub struct StreamAddonStream {
     pub name: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
-    pub url: Option<String>,
-    pub info_hash: Option<String>,
+    #[serde(deserialize_with = "deserialize_zeroizing_option_string")]
+    pub url: Option<Zeroizing<String>>,
+    #[serde(deserialize_with = "deserialize_zeroizing_option_string")]
+    pub info_hash: Option<Zeroizing<String>>,
     pub file_idx: Option<u32>,
     pub behavior_hints: Option<StreamAddonBehaviorHints>,
 }
@@ -205,7 +231,7 @@ impl StreamAddonStream {
     pub fn is_direct_http(&self) -> bool {
         self.url
             .as_deref()
-            .and_then(|raw| Url::parse(raw).ok())
+            .and_then(|raw| Url::parse(raw.as_str()).ok())
             .is_some_and(|u| matches!(u.scheme(), "https" | "http"))
     }
 
@@ -416,8 +442,10 @@ mod tests {
         let stream = StreamAddonStream {
             name: Some("Demo 4K".to_owned()),
             title: Some("Movie.2025.2160p\n18 GB".to_owned()),
-            url: Some("https://cdn.example.com/super-secret-stream".to_owned()),
-            info_hash: Some("deadbeef01234567".to_owned()),
+            url: Some(Zeroizing::new(
+                "https://cdn.example.com/super-secret-stream".to_owned(),
+            )),
+            info_hash: Some(Zeroizing::new("deadbeef01234567".to_owned())),
             ..StreamAddonStream::default()
         };
         let dbg = format!("{stream:?}");
@@ -497,7 +525,10 @@ mod tests {
     #[test]
     fn nested_behavior_hints_and_proxy_headers_redact_debug() {
         let mut request = BTreeMap::new();
-        request.insert("Authorization".to_owned(), "Bearer top-secret".to_owned());
+        request.insert(
+            "Authorization".to_owned(),
+            Zeroizing::new("Bearer top-secret".to_owned()),
+        );
         let hints = StreamAddonBehaviorHints {
             not_web_ready: false,
             filename: Some("secret-release.mkv".to_owned()),

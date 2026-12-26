@@ -9838,11 +9838,15 @@ impl KattriApp {
 
     pub(crate) fn start_torrent_stream(
         &mut self,
-        title: String,
-        magnet_or_hash: zeroize::Zeroizing<String>,
+        launch: crate::ui::media_requests::TorrentStreamLaunch,
     ) {
         self.submit_stream(|worker, generation| {
-            worker.start_torrent_stream(generation, title, magnet_or_hash, None)
+            worker.start_torrent_stream(
+                generation,
+                launch.title,
+                launch.magnet_or_hash,
+                launch.file_idx,
+            )
         });
     }
 
@@ -17609,6 +17613,11 @@ impl KattriApp {
     /// Native playback must cancel its old report outbox when this changes.
     pub fn connection_generation(&self) -> u64 {
         self.connection_request_id
+    }
+
+    /// True while the single-column Connect / Sign-in form is shown.
+    pub fn is_connect_screen(&self) -> bool {
+        !matches!(self.connection, ConnectionStatus::Connected)
     }
 
     fn record_sync_play_status_result(&mut self, request_id: u64, accepted: bool) {

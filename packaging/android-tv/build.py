@@ -246,8 +246,30 @@ def make_resources(res):
     )
 
 
+def verify_notice_freshness(root=ROOT):
+    """Verify the packaged NOTICE and, when present, its local Markdown mirror."""
+    lock = {
+        (pkg["name"], pkg["version"])
+        for pkg in tomllib.loads((root / "Cargo.lock").read_text("utf-8"))["package"]
+        if "source" in pkg
+    }
+    row_re = re.compile(r"^\| ([^\s|]+) \| ([0-9][^\s|]*) \|", re.M)
+    notice_pairs = set(row_re.findall((root / "NOTICE").read_text("utf-8")))
+    mirror = root / "THIRD_PARTY_LICENSES.md"
+    if mirror.exists() and notice_pairs != set(row_re.findall(mirror.read_text("utf-8"))):
+        raise ValueError("NOTICE and THIRD_PARTY_LICENSES.md tables differ; run scripts/update_notices.py")
+    missing = sorted(lock - notice_pairs)
+    stale = sorted(notice_pairs - lock)
+    if missing or stale:
+        raise ValueError(
+            f"NOTICE is out of sync with Cargo.lock (missing={len(missing)}, stale={len(stale)}); "
+            "run scripts/update_notices.py"
+        )
+
+
 def package(sdk, java, abi, profile, signing):
     check_manifest()
+    verify_notice_freshness(ROOT)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
     code = version_code(version)
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))["package"]

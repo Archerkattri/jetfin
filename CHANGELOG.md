@@ -17,23 +17,27 @@ Target version for changes after the published desktop `v1.0.13` tag (`3a47650`,
 ### Security
 
 - Redacted nested `Debug` output on `StreamAddonProxyHeaders` and `StreamAddonBehaviorHints` (`crates/jellyfin-api/src/stream_addon.rs`) so proxy header secrets and filenames cannot leak through debug formatting.
+- Stored `StreamAddonStream.url`, `info_hash`, and `StreamAddonProxyHeaders` request/response values in `Zeroizing<String>` and threaded zeroizing storage through `ExternalStreamLaunch`, `WorkerCommand::StartExternalStream`, and `PlaybackSourceRequest::from_external_zeroizing`.
 
 ### Fixed
 
-- Separated external-source relay startup (`jellyfin_playback_relay::start_external_relay`) from Jellyfin's authenticated `start_relay` path (`crates/playback-relay/src/lib.rs`, `proofs/egui-client/src/worker.rs`) so headerless/User-Agent-only external and embedded torrent streams open while authenticated Jellyfin playback still requires `Authorization`.
+- Separated external-source relay startup (`jellyfin_playback_relay::start_external_relay`) from Jellyfin's authenticated `start_relay` path (`crates/playback-relay/src/lib.rs`, `proofs/egui-client/src/worker.rs`) so headerless/User-Agent-only external and embedded torrent streams open while authenticated Jellyfin playback still requires `Authorization`. Added a real loopback byte-range (`206 Partial Content`) and `Authorization`-stripping regression test.
+- Explicit multi-file torrent episode selection: `choose_video_file` (`crates/kattri-torrent-stream/src/lib.rs`) fails closed on invalid indices and ambiguous multi-file torrents (`FileSelectionRequired`) instead of silently picking the largest video; the Requests stream picker adds an optional file-index field, removes the stale `"Requires local torrent helper"` label for addon torrent streams, and passes `file_idx` end-to-end.
 - Linux updater fallback asset matching (`proofs/egui-client/src/worker/release_check.rs`) now recognizes the published `_amd64.deb` / `.x86_64.rpm` (and `_arm64.deb` / `.aarch64.rpm`) filename patterns alongside the existing hyphenated patterns.
-- Reduced Home hero rotation progress redraw frequency (`ROTATION_PROGRESS_REDRAW`: 250 ms → 1000 ms in `proofs/egui-client/src/ui/hero.rs`) to lower idle repaint CPU load under software rendering.
+- Reduced Home hero rotation progress redraw frequency (`ROTATION_PROGRESS_REDRAW`: 250 ms → 1000 ms in `proofs/egui-client/src/ui/hero.rs`) and skipped `painter.clear` / `painter.paint_and_update_textures` in `proofs/egui-gl-host/src/host.rs` when a frame is neither presented, updating textures, nor capturing a screenshot.
 - Android TV fixed 10-foot TV mode: `toggle_tv_mode` keeps TV mode active on Android and hides the desktop-mode toggle in the profile menu.
+- Android TV Connect vertical form focus traversal (`input_with_form_mode` in `proofs/egui-gl-host/src/tv_keyboard.rs`), with a regression test covering the saved-server Connect layout (top-bar `Downloads`, saved server button, URL editor, optional HTTP checkbox, `Check server`, `Quit`, and `Select` opening the TV keyboard).
 - Android TV on-screen keyboard dock height and bottom overscan reservation (`proofs/egui-gl-host/src/tv_keyboard.rs`), with a regression test covering 1280x720, 1280x640, and 960x360 TV layouts.
+- Regenerated `NOTICE` and `THIRD_PARTY_LICENSES.md` from `Cargo.lock` (722 external crates) via `scripts/update_notices.py`, and gated `packaging/android-tv/build.py` and `packaging/android-tv/test_build.py` on notice freshness.
 - X11 shutdown texture-delta panic fix (`finish_without_painter` in `proofs/egui-gl-host/src/host.rs`) discarding unapplied `epaint` texture deltas when a queued redraw runs after painter teardown, with a regression test.
 - Cleared all four Android-target-only compiler warnings (`unused_imports` / `dead_code`) in `settings_media.rs`, `release_check.rs`, and `report_handoff.rs`.
+- Reconciled `README.md` direct download links to the published `v1.0.13` desktop release assets (omitting the unpublished macOS `.pkg` and preview Android APK) and staged Fastlane changelog `1000014.txt`.
 
 ### Not yet provisioned or validated
 
-- Version bump in `Cargo.toml` / `Cargo.lock` to `1.0.14` pending release cut and `NOTICE` / `THIRD_PARTY_LICENSES.md` regeneration.
-- Multi-file episode selection ambiguity in `start_torrent_stream` (`file_idx: None`) remains open pending UI file-picker work.
+- Coordinated version bump of `Cargo.toml` / `Cargo.lock` to `1.0.14` waits for the release cut so the paused Roku manifest check (`packaging/roku/manifest` at `1.0.13`) stays green.
 - Physical Android TV, Fire TV, and Roku hardware, audible playback, and real-server write workflows remain unvalidated.
-- Fresh idle-CPU re-measurement on Linux software GL, Android TV `EA7F4AF4…` seek/stop/resume on an uncontested emulator, and macOS interactive playback check remain pending.
+- Fresh idle-CPU re-measurement on Linux software GL (comparing `present` paint guard + 1000 ms redraw interval), Windows first-frame latency/presentation and packaged isolated memory soak, Android TV idle-emulator playback seek/stop/resume (`DEVICE_IN_USE` held by another session during this audit), and macOS interactive playback check remain pending.
 - Production Android release keystore and `v1.0.14` publication remain unprovisioned.
 
 ## 1.0.13 - published desktop release (2026-12-23 UTC, tag `3a47650`)

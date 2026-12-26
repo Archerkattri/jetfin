@@ -2849,8 +2849,8 @@ fn requests_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     if let Some(launch) = app.requests.take_external_stream_launch() {
         app.start_external_stream(launch);
     }
-    if let Some((title, magnet)) = app.requests.take_torrent_stream_launch() {
-        app.start_torrent_stream(title, magnet);
+    if let Some(launch) = app.requests.take_torrent_stream_launch() {
+        app.start_torrent_stream(launch);
     }
     // Drain any bounded TMDB/MediaCover artwork fetches queued by the view.
     for (key, url) in app.requests.take_artwork_requests() {

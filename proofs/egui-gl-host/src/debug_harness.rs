@@ -228,6 +228,15 @@ fn dump_tree() {
     ));
 }
 
+/// Idle redraws may skip painting, but a readback needs a freshly painted back buffer.
+pub fn capture_requested() -> bool {
+    debug_dir().is_some_and(|dir| {
+        SHOT_REQUESTED.load(Ordering::Relaxed)
+            || dir.join("screenshot.request").exists()
+            || dir.join("raw.request").exists()
+    })
+}
+
 /// Writes a PNG of the current framebuffer and, when supplied, the offscreen video framebuffer.
 /// Call after libmpv and egui render, before swapping the window buffers.
 pub fn capture_if_requested(

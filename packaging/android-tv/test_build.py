@@ -197,6 +197,44 @@ class StoreMetadataTests(unittest.TestCase):
         text = changelog.read_text("ascii").strip()
         self.assertTrue(0 < len(text.encode("ascii")) <= 500)
 
+    def test_notice_and_third_party_licenses_match_cargo_lock(self):
+        import re
+
+        lock = {
+            (pkg["name"], pkg["version"])
+            for pkg in tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))["package"]
+            if "source" in pkg
+        }
+        row_re = re.compile(r"^\| ([^\s|]+) \| ([0-9][^\s|]*) \|", re.M)
+        notice_pairs = set(row_re.findall((ROOT / "NOTICE").read_text("utf-8")))
+        missing = sorted(lock - notice_pairs)
+        stale = sorted(notice_pairs - lock)
+        self.assertEqual(missing, [], f"missing from NOTICE: {missing[:10]}")
+        self.assertEqual(stale, [], f"stale in NOTICE: {stale[:10]}")
+        build.verify_notice_freshness(ROOT)
+
+    def test_clean_checkout_needs_only_packaged_notice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("Cargo.lock", "NOTICE"):
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            build.verify_notice_freshness(root)
+            (root / "THIRD_PARTY_LICENSES.md").write_text("", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "tables differ"):
+                build.verify_notice_freshness(root)
+
+    def test_verify_notice_freshness_rejects_stale_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fake = Path(temporary)
+            (fake / "Cargo.lock").write_text(
+                '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = "registry+https://example"\n',
+                encoding="utf-8",
+            )
+            (fake / "NOTICE").write_text("| old | 0.1.0 | MIT |\n", encoding="utf-8")
+            (fake / "THIRD_PARTY_LICENSES.md").write_text("| old | 0.1.0 | MIT |\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build.verify_notice_freshness(fake)
+
 
 if __name__ == "__main__":
     unittest.main()

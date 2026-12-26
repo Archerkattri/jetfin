@@ -13,9 +13,9 @@
 <p align="center"><strong>Fast native Rust desktop client for Jellyfin — no WebView, libmpv playback.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
   <a href="packaging/android-tv/README.md"><img src="https://img.shields.io/badge/Preview-Android%20TV%20(source%20build)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV source build"></a>
 </p>
 
@@ -93,20 +93,20 @@ scoop bucket add jetfin https://github.com/Archerkattri/jetfin
 scoop install jetfin/jetfin
 ```
 
-### Direct Downloads (`v1.0.11`, latest published release)
+### Direct Downloads (`v1.0.13`, latest published desktop release)
 
 | Platform | Packages |
 | --- | --- |
-| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-x64.msi) · [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-x64-portable.zip) |
-| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-arm64.msi) · [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-arm64-portable.zip) |
-| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-universal.msi) |
-| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-macos-universal.dmg) · [Installer (.pkg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11.pkg) |
-| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.AppImage) · [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri_1.0.11-1_amd64.deb) · [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-1.x86_64.rpm) · [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/kattri-1.0.11-linux-x64.flatpak) · [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.11/JellyfinKattri-1.0.11-linux.run) |
-| **Android TV (`v1.0.13` preview)** | Not published yet: [build from source](packaging/android-tv/README.md). The earlier `v1.0.12-dev` preview APK predates the current UI. |
+| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64.msi) · [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64-portable.zip) |
+| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-arm64.msi) · [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-arm64-portable.zip) |
+| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-universal.msi) |
+| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-macos-universal.dmg) |
+| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.AppImage) · [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri_1.0.13-1_amd64.deb) · [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-1.x86_64.rpm) · [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.flatpak) · [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-linux.run) |
+| **Android TV (preview)** | No APK in `v1.0.13`: [build from source](packaging/android-tv/README.md). |
 
 ## Build from source
 
-The source tree is version `1.0.13` (unreleased); the download table above links the latest published `v1.0.11` release. Requires the Rust toolchain pinned in `rust-toolchain.toml` (1.99.1):
+The desktop downloads above come from `v1.0.13` (commit `3a47650`, December 23, 2026). The current branch includes additional changes for 1.0.14. Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo test --workspace --locked

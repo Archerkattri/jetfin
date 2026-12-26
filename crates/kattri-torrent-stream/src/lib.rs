@@ -6,7 +6,7 @@
 //!
 //! Features:
 //! - Zero external helpers or daemons required.
-//! - Auto-selects the largest video file inside multi-file torrents.
+//! - Requires an explicit file index when several playable videos exist.
 //! - Restricts downloads to that single video file (`only_files`).
 //! - Dynamic piece re-prioritization on HTTP `Range` seek via `librqbit`'s
 //!   `FileStream`.
@@ -61,6 +61,10 @@ pub enum TorrentStreamError {
     MetadataTimeout,
     #[error("no playable video file found in this torrent")]
     NoVideoFile,
+    #[error("multiple video files found in this torrent; select a specific file index")]
+    FileSelectionRequired,
+    #[error("selected torrent file index is invalid or not a playable video file")]
+    InvalidFileIndex,
     #[error("could not bind local loopback streaming port")]
     BindFailed,
     #[error("could not open torrent file stream")]
@@ -172,7 +176,7 @@ impl TorrentStreamServer {
         std::env::temp_dir().join("jetfin-torrent-stream")
     }
 
-    /// Add a magnet URI or infoHash, select the largest video file, and serve it
+    /// Add a magnet URI or infoHash, select the requested or sole video, and serve it
     /// over `127.0.0.1:<ephemeral-port>` with full HTTP Range seeking.
     pub async fn open_stream(
         &self,
@@ -259,6 +263,25 @@ impl TorrentStreamServer {
     }
 }
 
+/// Candidate video file inside a multi-file torrent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentVideoFile {
+    pub index: usize,
+    pub name: String,
+    pub size: u64,
+}
+
+fn is_video_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
 fn select_video_file(
     handle: &Arc<ManagedTorrent>,
     preferred_file_idx: Option<u32>,
@@ -267,38 +290,54 @@ fn select_video_file(
         .metadata
         .load_full()
         .ok_or(TorrentStreamError::NoVideoFile)?;
-    let files = &metadata.file_infos;
-    if let Some(idx) = preferred_file_idx {
-        let idx = idx as usize;
-        if let Some(info) = files.get(idx) {
+    let files: Vec<TorrentVideoFile> = metadata
+        .file_infos
+        .iter()
+        .enumerate()
+        .map(|(index, info)| {
             let name = info
                 .relative_filename
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("video-{idx}"));
-            return Ok((idx, name, info.len));
+                .unwrap_or_else(|| format!("video-{index}"));
+            TorrentVideoFile {
+                index,
+                name,
+                size: info.len,
+            }
+        })
+        .collect();
+    choose_video_file(&files, preferred_file_idx).map(|file| (file.index, file.name, file.size))
+}
+
+/// Choose a playable video file explicitly and fail closed on ambiguous multi-file torrents.
+///
+/// - When `preferred_file_idx` is supplied, that index must exist and refer to a video file;
+///   it never silently falls back to a different file.
+/// - When `preferred_file_idx` is `None` and the torrent has multiple video files, this
+///   returns [`TorrentStreamError::FileSelectionRequired`] so episode packs cannot silently
+///   play the wrong episode.
+pub fn choose_video_file(
+    files: &[TorrentVideoFile],
+    preferred_file_idx: Option<u32>,
+) -> Result<TorrentVideoFile, TorrentStreamError> {
+    if let Some(idx) = preferred_file_idx {
+        let idx = idx as usize;
+        let file = files.get(idx).ok_or(TorrentStreamError::InvalidFileIndex)?;
+        if !is_video_file_name(&file.name) {
+            return Err(TorrentStreamError::InvalidFileIndex);
         }
+        return Ok(file.clone());
     }
-    let mut best_video: Option<(usize, String, u64)> = None;
-    for (idx, info) in files.iter().enumerate() {
-        let name = info
-            .relative_filename
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let is_video = Path::new(&name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                VIDEO_EXTENSIONS
-                    .iter()
-                    .any(|known| ext.eq_ignore_ascii_case(known))
-            });
-        if is_video && best_video.as_ref().is_none_or(|b| info.len > b.2) {
-            best_video = Some((idx, name, info.len));
-        }
+    let videos: Vec<&TorrentVideoFile> = files
+        .iter()
+        .filter(|file| is_video_file_name(&file.name))
+        .collect();
+    match videos.as_slice() {
+        [] => Err(TorrentStreamError::NoVideoFile),
+        [only] => Ok((*only).clone()),
+        _ => Err(TorrentStreamError::FileSelectionRequired),
     }
-    best_video.ok_or(TorrentStreamError::NoVideoFile)
 }
 
 async fn serve_stream_range(
@@ -548,6 +587,59 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn choose_video_file_refuses_ambiguous_multi_file_and_invalid_index() {
+        let single = vec![
+            TorrentVideoFile {
+                index: 0,
+                name: "readme.txt".to_owned(),
+                size: 128,
+            },
+            TorrentVideoFile {
+                index: 1,
+                name: "Movie.2025.mkv".to_owned(),
+                size: 1000,
+            },
+        ];
+        assert_eq!(
+            choose_video_file(&single, None)
+                .expect("single video selected")
+                .index,
+            1
+        );
+        assert_eq!(
+            choose_video_file(&single, Some(0)),
+            Err(TorrentStreamError::InvalidFileIndex)
+        );
+        assert_eq!(
+            choose_video_file(&single, Some(9)),
+            Err(TorrentStreamError::InvalidFileIndex)
+        );
+
+        let pack = vec![
+            TorrentVideoFile {
+                index: 0,
+                name: "Show.S01E01.mkv".to_owned(),
+                size: 500,
+            },
+            TorrentVideoFile {
+                index: 1,
+                name: "Show.S01E02.mkv".to_owned(),
+                size: 600,
+            },
+        ];
+        assert_eq!(
+            choose_video_file(&pack, None),
+            Err(TorrentStreamError::FileSelectionRequired)
+        );
+        assert_eq!(
+            choose_video_file(&pack, Some(0))
+                .expect("explicit episode 1")
+                .name,
+            "Show.S01E01.mkv"
+        );
     }
 }
 

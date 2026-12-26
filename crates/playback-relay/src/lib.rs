@@ -3041,5 +3041,166 @@ mod tests {
             start_relay("http://127.0.0.1:41234", missing_auth),
             Err(RelayError::InvalidSourceHeader)
         ));
+
+        // Forbidden hop-by-hop headers and plain remote HTTP must still be refused.
+        let forbidden = PlaybackSourceRequest::from_external(
+            "http://127.0.0.1:41234/stream/0".to_owned(),
+            vec![("Host".to_owned(), "evil.example".to_owned())],
+        );
+        assert!(matches!(
+            start_external_relay("http://127.0.0.1:41234", forbidden),
+            Err(RelayError::InvalidSourceHeader)
+        ));
+        let remote_http = PlaybackSourceRequest::from_external(
+            "http://cdn.example.com/movie.mp4".to_owned(),
+            vec![],
+        );
+        assert!(matches!(
+            start_external_relay("http://cdn.example.com", remote_http),
+            Err(RelayError::InvalidOrigin)
+        ));
+    }
+
+    #[tokio::test]
+    async fn external_relay_serves_loopback_byte_ranges_and_isolates_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PAYLOAD: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+        async fn spawn_range_upstream() -> (
+            String,
+            tokio::sync::mpsc::Receiver<Vec<(String, String)>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback upstream");
+            let addr = listener.local_addr().expect("upstream addr");
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let task = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut headers = Vec::new();
+                    let mut range = None;
+                    for line in req.lines().skip(1) {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let name = k.trim().to_ascii_lowercase();
+                            let value = v.trim().to_owned();
+                            if name == "range" {
+                                range = Some(value.clone());
+                            }
+                            headers.push((name, value));
+                        }
+                    }
+                    let _ = tx.send(headers).await;
+                    let (status, content_range, body) = if let Some(r) = range
+                        .as_deref()
+                        .and_then(|v| v.strip_prefix("bytes="))
+                        .and_then(|v| v.split_once('-'))
+                    {
+                        let start: usize = r.0.parse().unwrap_or(0);
+                        let end: usize =
+                            r.1.parse()
+                                .unwrap_or(PAYLOAD.len() - 1)
+                                .min(PAYLOAD.len() - 1);
+                        (
+                            "206 Partial Content",
+                            Some(format!("bytes {start}-{end}/{}", PAYLOAD.len())),
+                            &PAYLOAD[start..=end],
+                        )
+                    } else {
+                        ("200 OK", None, PAYLOAD)
+                    };
+                    let mut response = format!(
+                        "HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    if let Some(cr) = content_range {
+                        response.push_str(&format!("Content-Range: {cr}\r\n"));
+                    }
+                    response.push_str("Connection: close\r\n\r\n");
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), rx, task)
+        }
+
+        let (origin, mut seen_headers, upstream_task) = spawn_range_upstream().await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+
+        // Case 1: headerless external stream (embedded torrent loopback shape).
+        // Even if an incoming caller supplies Authorization on loopback, the relay strips it.
+        let source = PlaybackSourceRequest::from_external(format!("{origin}/stream/abc"), vec![]);
+        let (relay_url, handle) =
+            start_external_relay(&origin, source).expect("headerless relay starts");
+        let resp = client
+            .get(relay_url.as_str())
+            .header("Range", "bytes=4-11")
+            .header("Authorization", "MediaBrowser Token=\"must-not-forward\"")
+            .send()
+            .await
+            .expect("relay range get");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 4-11/36")
+        );
+        assert_eq!(resp.bytes().await.expect("body").as_ref(), &PAYLOAD[4..=11]);
+        let upstream_hdrs = seen_headers.recv().await.expect("upstream saw request");
+        assert!(
+            !upstream_hdrs.iter().any(|(k, _)| k == "authorization"),
+            "unexpected Authorization forwarded on headerless external relay"
+        );
+        handle.shutdown().expect("shutdown");
+
+        // Case 2: User-Agent-only external stream preserves UA without adding Authorization.
+        let source_ua = PlaybackSourceRequest::from_external(
+            format!("{origin}/stream/ua"),
+            vec![("User-Agent".to_owned(), "JetfinExternalTest/1.0".to_owned())],
+        );
+        let (relay_url_ua, handle_ua) =
+            start_external_relay(&origin, source_ua).expect("ua relay starts");
+        let resp_ua = client
+            .get(relay_url_ua.as_str())
+            .header("Range", "bytes=0-3")
+            .header("Authorization", "Bearer must-not-forward")
+            .send()
+            .await
+            .expect("relay ua get");
+        assert_eq!(resp_ua.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_ua.bytes().await.expect("body").as_ref(),
+            &PAYLOAD[0..=3]
+        );
+        let ua_hdrs = seen_headers.recv().await.expect("upstream saw ua request");
+        assert!(
+            ua_hdrs
+                .iter()
+                .any(|(k, v)| k == "user-agent" && v == "JetfinExternalTest/1.0"),
+            "configured User-Agent was not forwarded"
+        );
+        assert!(
+            !ua_hdrs.iter().any(|(k, _)| k == "authorization"),
+            "unexpected Authorization forwarded on UA-only external relay"
+        );
+        handle_ua.shutdown().expect("shutdown");
+        upstream_task.abort();
     }
 }

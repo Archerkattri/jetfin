@@ -2270,7 +2270,7 @@ pub(crate) enum WorkerCommand {
         generation: u64,
         title: String,
         url: zeroize::Zeroizing<String>,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, zeroize::Zeroizing<String>)>,
     },
     /// Resolve the magnet in the embedded engine and hand its local URL
     /// to the playback relay without Jellyfin watch reporting.
@@ -3845,7 +3845,7 @@ impl ApiWorker {
         generation: u64,
         title: String,
         url: zeroize::Zeroizing<String>,
-        headers: Vec<(String, String)>,
+        headers: Vec<(String, zeroize::Zeroizing<String>)>,
     ) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::StartExternalStream {
             generation,
@@ -8673,7 +8673,7 @@ async fn execute_command(
                 url,
                 headers,
             } => {
-                let event = match start_external_stream_relay(url.as_str(), headers) {
+                let event = match start_external_stream_relay(&url, headers) {
                     Ok((relay_url, relay)) => WorkerEvent::ExternalStreamReady {
                         generation,
                         title,
@@ -8699,7 +8699,10 @@ async fn execute_command(
                     file_idx,
                 };
                 let event = match torrent_stream::start_embedded_stream(&target).await {
-                    Ok(active) => match start_external_stream_relay(active.local_url(), vec![]) {
+                    Ok(active) => match start_external_stream_relay(
+                        &zeroize::Zeroizing::new(active.local_url().to_owned()),
+                        vec![],
+                    ) {
                         Ok((relay_url, relay)) => WorkerEvent::ExternalStreamReady {
                             generation,
                             title,
@@ -8760,8 +8763,8 @@ async fn execute_command(
 }
 
 fn start_external_stream_relay(
-    raw_url: &str,
-    headers: Vec<(String, String)>,
+    raw_url: &zeroize::Zeroizing<String>,
+    headers: Vec<(String, zeroize::Zeroizing<String>)>,
 ) -> Result<
     (
         jellyfin_playback_relay::RelayPlaybackUrl,
@@ -8769,7 +8772,8 @@ fn start_external_stream_relay(
     ),
     &'static str,
 > {
-    let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|_| "Invalid external stream URL.")?;
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid external stream URL.")?;
     if !matches!(parsed.scheme(), "https" | "http")
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -8778,15 +8782,18 @@ fn start_external_stream_relay(
         return Err("External stream URL must be HTTP(S) without credentials.");
     }
     let origin = parsed.origin().ascii_serialization();
-    let source_headers: Vec<(String, String)> = headers
+    let source_headers: Vec<(String, zeroize::Zeroizing<String>)> = headers
         .into_iter()
         .take(32)
         .filter(|(k, v)| !k.trim().is_empty() && !v.contains('\r') && !v.contains('\n'))
         .collect();
-    let source_request = jellyfin_api::PlaybackSourceRequest::from_external(
-        raw_url.trim().to_owned(),
-        source_headers,
-    );
+    let url = if trimmed.len() == raw_url.len() {
+        raw_url.clone()
+    } else {
+        zeroize::Zeroizing::new(trimmed.to_owned())
+    };
+    let source_request =
+        jellyfin_api::PlaybackSourceRequest::from_external_zeroizing(url, source_headers);
     jellyfin_playback_relay::start_external_relay(&origin, source_request)
         .map_err(|_| "Could not start the local playback relay for this stream.")
 }

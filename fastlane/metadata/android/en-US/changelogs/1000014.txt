@@ -1,0 +1,7 @@
+Jetfin 1.0.14 (upcoming):
+- External stream relay fixes and credential isolation.
+- Zeroizing storage and redacted debug output for stream add-on metadata.
+- Explicit multi-file episode selection for torrent streams.
+- Android TV Connect vertical form focus order and keyboard navigation fixes.
+- Lower idle software-GL paint work when frames are skipped.
+- Refreshed third-party license notices matching Cargo.lock.

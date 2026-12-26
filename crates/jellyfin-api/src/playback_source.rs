@@ -41,18 +41,30 @@ impl PlaybackSourceRequest {
     /// Build a source request for an external HTTP/HTTPS stream (such as a
     /// direct external stream URL) without attaching any Jellyfin Authorization header.
     pub fn from_external(url: impl Into<String>, headers: Vec<(String, String)>) -> Self {
+        Self::from_external_zeroizing(
+            Zeroizing::new(url.into()),
+            headers
+                .into_iter()
+                .map(|(name, value)| (name, Zeroizing::new(value)))
+                .collect(),
+        )
+    }
+
+    /// Build a source request for an external HTTP/HTTPS stream without copying
+    /// sensitive URL or header values out of [`Zeroizing`] storage.
+    pub fn from_external_zeroizing(
+        url: Zeroizing<String>,
+        headers: Vec<(String, Zeroizing<String>)>,
+    ) -> Self {
         Self {
-            url: Zeroizing::new(url.into()),
+            url,
             authorization: Zeroizing::new(String::new()),
             required_headers: headers
                 .into_iter()
                 .filter_map(|(name, value)| {
                     let name =
                         reqwest::header::HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
-                    Some(RequiredHeader {
-                        name,
-                        value: Zeroizing::new(value),
-                    })
+                    Some(RequiredHeader { name, value })
                 })
                 .collect(),
         }

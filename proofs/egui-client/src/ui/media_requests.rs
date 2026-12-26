@@ -764,7 +764,7 @@ pub(crate) enum StreamMediaType {
 pub(crate) struct ExternalStreamLaunch {
     pub(crate) title: String,
     pub(crate) url: zeroize::Zeroizing<String>,
-    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, zeroize::Zeroizing<String>)>,
 }
 
 impl std::fmt::Debug for ExternalStreamLaunch {
@@ -800,6 +800,24 @@ impl std::fmt::Debug for TorrentReleaseRow {
     }
 }
 
+/// Redacted torrent launch payload preserving explicit file index selection.
+#[derive(Clone)]
+pub(crate) struct TorrentStreamLaunch {
+    pub(crate) title: String,
+    pub(crate) magnet_or_hash: zeroize::Zeroizing<String>,
+    pub(crate) file_idx: Option<u32>,
+}
+
+impl std::fmt::Debug for TorrentStreamLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TorrentStreamLaunch")
+            .field("title", &self.title)
+            .field("magnet_or_hash", &"[REDACTED]")
+            .field("file_idx", &self.file_idx)
+            .finish()
+    }
+}
+
 /// Active stream-picker panel state for a torrent release or addon lookup.
 #[derive(Clone, Debug)]
 pub(crate) struct StreamPickerState {
@@ -808,7 +826,8 @@ pub(crate) struct StreamPickerState {
     pub(crate) releases: LoadState<Vec<TorrentReleaseRow>>,
     pub(crate) selected_notice: Option<String>,
     pub(crate) pending_launch: Option<ExternalStreamLaunch>,
-    pub(crate) pending_torrent: Option<(String, zeroize::Zeroizing<String>)>,
+    pub(crate) pending_torrent: Option<TorrentStreamLaunch>,
+    pub(crate) file_idx_input: String,
 }
 
 /// A click in Requests & Manage, ready for the API worker.
@@ -990,6 +1009,7 @@ impl MediaRequestsState {
             selected_notice: None,
             pending_launch: None,
             pending_torrent: None,
+            file_idx_input: String::new(),
         });
     }
 
@@ -1001,6 +1021,7 @@ impl MediaRequestsState {
             selected_notice: None,
             pending_launch: None,
             pending_torrent: None,
+            file_idx_input: String::new(),
         });
     }
 
@@ -1012,12 +1033,11 @@ impl MediaRequestsState {
             selected_notice: None,
             pending_launch: None,
             pending_torrent: None,
+            file_idx_input: String::new(),
         });
     }
 
-    pub(crate) fn take_torrent_stream_launch(
-        &mut self,
-    ) -> Option<(String, zeroize::Zeroizing<String>)> {
+    pub(crate) fn take_torrent_stream_launch(&mut self) -> Option<TorrentStreamLaunch> {
         self.stream_picker
             .as_mut()
             .and_then(|picker| picker.pending_torrent.take())
@@ -1620,6 +1640,22 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 .size(11.5),
             );
             ui.add_space(6.0);
+            let mut requested_torrent = None;
+            let needs_index = matches!(&picker.releases, LoadState::Loaded(rows) if !rows.is_empty())
+                || matches!(&picker.streams, LoadState::Loaded(streams)
+                    if streams.iter().take(12).any(|stream| stream.is_torrent() && stream.file_idx.is_none()));
+            if needs_index {
+                ui.horizontal(|ui| {
+                    ui.label("File index for season packs (starts at 0)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut picker.file_idx_input)
+                            .id(egui::Id::unique("torrent-file-index"))
+                            .desired_width(80.0)
+                            .hint_text("auto"),
+                    );
+                });
+                ui.add_space(4.0);
+            }
             match &picker.releases {
                 LoadState::Loaded(releases) if releases.is_empty() => {
                     ui.label(
@@ -1632,10 +1668,7 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                     for release in releases.iter().take(20) {
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("Stream").clicked() {
-                                picker.pending_torrent =
-                                    Some((picker.title.clone(), release.magnet_or_hash.clone()));
-                                picker.selected_notice =
-                                    Some("Starting Jetfin torrent stream\u{2026}".to_owned());
+                                requested_torrent = Some((release.magnet_or_hash.clone(), None));
                             }
                             ui.label(
                                 RichText::new(format!(
@@ -1704,14 +1737,36 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                                     picker.selected_notice =
                                         Some("Starting local playback relay\u{2026}".to_owned());
                                 }
-                            } else if stream.is_torrent() {
-                                ui.label(
-                                    RichText::new("Requires local torrent helper")
-                                        .color(colors.muted)
-                                        .size(11.5),
-                                );
+                            } else if stream.is_torrent()
+                                && ui.button("Stream").clicked()
+                                && let Some(hash) = stream.info_hash.as_ref()
+                            {
+                                requested_torrent = Some((hash.clone(), stream.file_idx));
                             }
                         });
+                    }
+                }
+            }
+            if let Some((magnet_or_hash, supplied_index)) = requested_torrent {
+                let raw_index = picker.file_idx_input.trim();
+                let index = match supplied_index {
+                    Some(index) => Ok(Some(index)),
+                    None if raw_index.is_empty() => Ok(None),
+                    None => raw_index.parse::<u32>().map(Some),
+                };
+                match index {
+                    Ok(file_idx) => {
+                        picker.pending_torrent = Some(TorrentStreamLaunch {
+                            title: picker.title.clone(),
+                            magnet_or_hash,
+                            file_idx,
+                        });
+                        picker.selected_notice = Some("Starting Jetfin torrent stream\u{2026}".to_owned());
+                    }
+                    Err(_) => {
+                        picker.selected_notice = Some(
+                            "Enter a non-negative file index or leave it blank.".to_owned(),
+                        );
                     }
                 }
             }
