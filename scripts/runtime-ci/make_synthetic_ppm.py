@@ -24,21 +24,23 @@ def main() -> int:
     if not output.is_relative_to(allowed_root) or output.exists():
         raise SystemExit("refusing a fixture path outside RUNNER_TEMP or an existing file")
 
-    pixels = bytearray(WIDTH * HEIGHT * 3)
+    # The gradient repeats every 48 pixels. Rotate one period per half-row.
     colors = ((235, 45, 35), (25, 170, 235), (40, 210, 100), (235, 190, 25))
+    period = 48
+    ramps = [
+        bytes(
+            min(255, base + phase // divisor)
+            for phase in range(period)
+            for base, divisor in zip(color, (3, 4, 5))
+        ) * (WIDTH // period + 2)
+        for color in colors
+    ]
+    pixels = bytearray()
     for y in range(HEIGHT):
-        for x in range(WIDTH):
-            quadrant = (y >= HEIGHT // 2) * 2 + (x >= WIDTH // 2)
-            red, green, blue = colors[quadrant]
-            gradient = (x + y) % 48
-            offset = (y * WIDTH + x) * 3
-            pixels[offset : offset + 3] = bytes(
-                (
-                    min(255, red + gradient // 3),
-                    min(255, green + gradient // 4),
-                    min(255, blue + gradient // 5),
-                )
-            )
+        pair = 2 if y >= HEIGHT // 2 else 0
+        for side, (start, end) in enumerate(((0, WIDTH // 2), (WIDTH // 2, WIDTH))):
+            offset = ((start + y) % period) * 3
+            pixels.extend(ramps[pair + side][offset : offset + (end - start) * 3])
 
     payload = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode("ascii") + pixels
     output.parent.mkdir(parents=True, exist_ok=True)
