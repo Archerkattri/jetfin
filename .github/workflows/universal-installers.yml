@@ -222,8 +222,6 @@ jobs:
       - name: Fetch the pinned libmpv
         run: bash packaging/libmpv/fetch.sh macos-universal
       - name: Build the universal application bundle
-        env:
-          CARGO_BUILD_JOBS: 2
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
