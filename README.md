@@ -113,6 +113,13 @@ cargo test --workspace --locked
 cargo run -p egui-gl-host-proof --bin jellyfin-kattri
 ```
 
+For a quick local pass, run `python scripts/test_changed.py --dry-run` to preview
+the Cargo command, then omit `--dry-run` to run it. The default compares staged,
+unstaged and untracked files with HEAD. Use `--base origin/rust-main` to include
+branch changes. Only Rust edits under package `src/` and `tests/` select individual
+packages. Other changes or an empty diff select the full workspace. This fast pass
+does not cover downstream packages. Keep the full workspace gate before merging.
+
 [Android TV preview build instructions](packaging/android-tv/README.md) · [Android TV distribution runbook](packaging/android-tv/DISTRIBUTION.md) · [Roku sideload build instructions](packaging/roku/README.md) · [Samsung Tizen feasibility](packaging/tizen-tv/README.md)
 
 ## License
