@@ -16,10 +16,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
-  <a href="packaging/android-tv/README.md"><img src="https://img.shields.io/badge/Preview-Android%20TV%20(source%20build)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV source build"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk"><img src="https://img.shields.io/badge/Download-Android%20TV%20(ARM64%20APK)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV ARM64 APK"></a>
 </p>
 
 <p align="center">
@@ -131,35 +131,58 @@ Historical medians recorded in the 2026-11 benchmark snapshots (5 runs after 1 w
 <a id="install"></a>
 ## Install
 
-### Windows (Scoop)
+### Live Package Managers
+
+**Windows (Scoop)** &mdash; dedicated bucket [`Archerkattri/scoop-jetfin`](https://github.com/Archerkattri/scoop-jetfin) (x64 &amp; ARM64):
 
 ```powershell
-scoop bucket add jetfin https://github.com/Archerkattri/jetfin
+scoop bucket add jetfin https://github.com/Archerkattri/scoop-jetfin
 scoop install jetfin/jetfin
 ```
 
-### Direct Downloads (`v1.0.13`, latest published desktop release)
+**macOS (Homebrew Cask)** &mdash; dedicated tap [`Archerkattri/homebrew-jetfin`](https://github.com/Archerkattri/homebrew-jetfin) (universal):
+
+```sh
+brew install --cask archerkattri/jetfin/jetfin
+```
+
+### Direct Downloads (`v1.0.14`, latest stable release)
+
+Every release asset includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
 | Platform | Packages |
 | --- | --- |
-| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-x64-portable.zip) |
-| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-arm64-portable.zip) |
-| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-universal.msi) |
-| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-macos-universal.dmg) |
-| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri_1.0.13-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/JellyfinKattri-1.0.13-linux.run) |
-| **Android TV / Fire TV (preview)** | No APK in `v1.0.13` &mdash; [build from source](packaging/android-tv/README.md) |
+| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64-portable.zip) |
+| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-arm64-portable.zip) |
+| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-universal.msi) |
+| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-macos-universal.dmg) |
+| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri_1.0.14-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-linux.run) |
+| **Android TV / Fire OS (ARM64)** | [Signed APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk.sha256) |
+
+### Channel Status (Submissions, Previews &amp; Pending Catalogs)
+
+| Channel | Status | Notes |
+| --- | --- | --- |
+| **GitHub Releases** | Live | Direct downloads + `.sha256` sidecars for `v1.0.14` |
+| **Scoop** (`Archerkattri/scoop-jetfin`) | Live | Dedicated bucket; this repo also mirrors `bucket/jetfin.json` |
+| **Homebrew** (`Archerkattri/homebrew-jetfin`) | Live | Dedicated cask tap (`Jetfin.app`) |
+| **AppImageHub** | Pending indexing | Source entry merged via [PR #14503](https://github.com/AppImage/appimage.github.io/pull/14503); public catalog page not indexed yet &mdash; use the direct GitHub AppImage above |
+| **WinGet** | Submitted | Open [PR #518287](https://github.com/microsoft/winget-pkgs/pull/518287) awaiting merge |
+| **AUR (`jetfin-bin`)** | Prepared | `PKGBUILD` and `.SRCINFO` ready locally; not yet published on AUR |
+| **Chocolatey (`jetfin`)** | Prepared | Package scripts ready locally; not yet published on Chocolatey |
+| **Flathub** | Not submitted | Direct `.flatpak` bundle is available on GitHub Releases |
 
 ### TV Platforms
 
-- **Android TV / Fire TV (preview):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
-- **Roku:** paused in `packaging/roku/` (SceneGraph/BrightScript sideload prototype only; Roku does not support native Rust).
-- **Samsung TV (Tizen):** not supported (retail Tizen restricts third-party apps to Web `.wgt` / .NET `.tpk`).
+- **Android TV / Fire TV (ARM64 sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.14-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) (owner-signed, `arm64-v8a`, API 28+, target API 34; SHA-256 `f7aabf090b953a69c01694d80af34f4c1fd24cacaf58077d1e2ac56bc4918c0f`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$`. Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
+- **Roku:** paused prototype in `packaging/roku/` (SceneGraph/BrightScript sideload only; Roku does not support native Rust).
+- **Samsung TV (Tizen):** unsupported (retail Tizen restricts third-party apps to Web `.wgt` / .NET `.tpk`).
 
 ---
 
 ## Build from source
 
-The desktop downloads above come from `v1.0.13` (commit `3a47650`, December 23, 2026). The current branch (`1.0.14`) includes unreleased fixes and the synced ambient backdrop system. Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
+The desktop and Android TV downloads above come from `v1.0.14` (commit `f0bf1f7`, December 26, 2026). Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo test --workspace --locked
@@ -182,6 +205,8 @@ Product screenshots are captured against a disposable local loopback showcase se
 - *Sintel*, *Cosmos Laundromat*, *Tears of Steel*, *Big Buck Bunny*, *Spring*, and *Sprite Fright* &copy; Blender Foundation / Blender Studio (CC-BY).
 - *Metropolis* (1927), *Night of the Living Dead* (1968), *The General* (1926), *Nosferatu* (1922), and *Charade* (1963) &mdash; Public Domain.
 
-## License
+## Privacy, Security &amp; License
 
-`GPL-3.0-only` &mdash; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Jetfin is an independent client and is not affiliated with the Jellyfin project.
+- [Privacy Policy](PRIVACY.md)
+- [Security Policy](SECURITY.md)
+- `GPL-3.0-only` &mdash; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Jetfin is an independent client and is not affiliated with the Jellyfin project.

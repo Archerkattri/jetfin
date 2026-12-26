@@ -29,6 +29,8 @@ package() {
 
   install -Dm644 "${srcdir}/squashfs-root/kattri.desktop" \
     "${pkgdir}/usr/share/applications/jetfin.desktop"
+  sed -i -E 's|^Exec=kattri([[:space:]]|$)|Exec=jetfin\1|' \
+    "${pkgdir}/usr/share/applications/jetfin.desktop"
   install -Dm644 "${srcdir}/squashfs-root/kattri.svg" \
     "${pkgdir}/usr/share/icons/hicolor/scalable/apps/kattri.svg"
 }

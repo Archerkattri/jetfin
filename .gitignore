@@ -41,6 +41,8 @@ device-id
 !/packaging/tizen-tv/README.md
 !/README.md
 !/CHANGELOG.md
+!/PRIVACY.md
+!/SECURITY.md
 
 # Credentials and signing material
 .env

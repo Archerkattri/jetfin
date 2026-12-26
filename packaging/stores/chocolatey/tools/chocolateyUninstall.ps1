@@ -6,14 +6,28 @@ $productCodes = @(
 )
 
 foreach ($productCode in $productCodes) {
-  $paths = @(
+  $machinePaths = @(
     "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$productCode",
     "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$productCode"
   )
-  if (Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue) {
+  $userPaths = @(
+    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$productCode",
+    "HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$productCode"
+  )
+
+  if (Get-ItemProperty -Path $machinePaths -ErrorAction SilentlyContinue) {
     Start-ChocolateyProcessAsAdmin `
       -ExeToRun 'msiexec.exe' `
       -Statements "/x $productCode /qn /norestart" `
       -ValidExitCodes @(0, 1605, 3010)
+  } elseif (Get-ItemProperty -Path $userPaths -ErrorAction SilentlyContinue) {
+    $proc = Start-Process `
+      -FilePath 'msiexec.exe' `
+      -ArgumentList "/x $productCode /qn /norestart" `
+      -Wait `
+      -PassThru
+    if (@(0, 1605, 3010) -notcontains $proc.ExitCode) {
+      throw "Per-user uninstall failed for $productCode with exit code $($proc.ExitCode)."
+    }
   }
 }

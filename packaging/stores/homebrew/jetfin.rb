@@ -12,11 +12,12 @@ cask "jetfin" do
     strategy :github_latest
   end
 
-  app "Jellyfin Kattri.app"
+  app "Jetfin.app"
 
   zap trash: [
-    "~/Library/Application Support/Jellyfin Kattri",
-    "~/Library/Caches/Jellyfin Kattri",
-    "~/Library/Preferences/org.kattri.JellyfinKattri.plist",
+    "~/Library/Application Support/org.Jellyfin.Kattri",
+    "~/Library/Caches/org.Jellyfin.Kattri",
+    "~/Library/Preferences/org.Jellyfin.Kattri",
+    "~/Library/Preferences/org.kattri.jellyfin.plist",
   ]
 end

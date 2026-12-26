@@ -6,11 +6,13 @@
     "architecture": {
         "64bit": {
             "url": "https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64-portable.zip",
-            "hash": "a172bd22e1775a23322af55ae2e84fbbe72d377cebc16346d743e14d17bcae48"
+            "hash": "a172bd22e1775a23322af55ae2e84fbbe72d377cebc16346d743e14d17bcae48",
+            "extract_dir": "JellyfinKattri-1.0.14-x64-portable"
         },
         "arm64": {
             "url": "https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-arm64-portable.zip",
-            "hash": "59766c9ee19e0918cb7aabbb0de333a38e751219940627eb8ec8b0ccc6ee6a6d"
+            "hash": "59766c9ee19e0918cb7aabbb0de333a38e751219940627eb8ec8b0ccc6ee6a6d",
+            "extract_dir": "JellyfinKattri-1.0.14-arm64-portable"
         }
     },
     "bin": "jellyfin-kattri.exe",
@@ -24,10 +26,18 @@
     "autoupdate": {
         "architecture": {
             "64bit": {
-                "url": "https://github.com/Archerkattri/jetfin/releases/download/v$version/JellyfinKattri-$version-x64-portable.zip"
+                "url": "https://github.com/Archerkattri/jetfin/releases/download/v$version/JellyfinKattri-$version-x64-portable.zip",
+                "extract_dir": "JellyfinKattri-$version-x64-portable",
+                "hash": {
+                    "url": "$url.sha256"
+                }
             },
             "arm64": {
-                "url": "https://github.com/Archerkattri/jetfin/releases/download/v$version/JellyfinKattri-$version-arm64-portable.zip"
+                "url": "https://github.com/Archerkattri/jetfin/releases/download/v$version/JellyfinKattri-$version-arm64-portable.zip",
+                "extract_dir": "JellyfinKattri-$version-arm64-portable",
+                "hash": {
+                    "url": "$url.sha256"
+                }
             }
         }
     }

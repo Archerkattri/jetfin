@@ -7,7 +7,7 @@ $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') -or ($env:PROCESSOR_ARCHITE
 $packageArgs = @{
   packageName    = 'jetfin'
   fileType       = 'msi'
-  silentArgs     = '/qn /norestart'
+  silentArgs     = '/qn /norestart ALLUSERS=1 MSIINSTALLPERUSER=""'
   validExitCodes = @(0, 3010)
   checksumType   = 'sha256'
 }
