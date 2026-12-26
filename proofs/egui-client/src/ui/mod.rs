@@ -855,7 +855,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Account")
+            .unwrap_or_else(|| ui_text(ids::SHELL_PROFILE_MAIN))
             .to_owned();
         // The right side holds the search field, its Clear button while a search is open, and
         // the profile menu; the tabs get what is left.
