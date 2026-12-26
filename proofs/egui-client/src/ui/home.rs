@@ -287,6 +287,8 @@ pub struct HomeState {
     pub hero_visible: bool,
     /// Backdrop id of the card currently hovered or keyboard-focused on Home.
     pub hovered_backdrop_id: Option<String>,
+    /// Bumped whenever hero candidates or suppression state may have changed.
+    hero_content_version: u64,
 }
 
 /// Hidden Home cards: series ids hide every card of that show, item ids hide one card.
@@ -324,6 +326,7 @@ impl Default for HomeState {
             collections: Vec::new(),
             hero_visible: true,
             hovered_backdrop_id: None,
+            hero_content_version: 0,
         }
     }
 }
@@ -376,6 +379,7 @@ impl HomeState {
         } else {
             HomeSuppression::default()
         };
+        self.hero_content_version = self.hero_content_version.wrapping_add(1);
     }
 
     fn combined_cards(&self) -> Vec<&HomeCard> {
@@ -473,6 +477,7 @@ impl HomeState {
         }
         row.cards = cards;
         row.status = RowStatus::Ready;
+        self.hero_content_version = self.hero_content_version.wrapping_add(1);
         true
     }
 
@@ -599,10 +604,18 @@ impl HomeState {
     }
     /// Drops `item_id` from every row, after the server deleted it.
     pub fn remove_item(&mut self, item_id: &str) {
+        let mut removed = false;
         for row in &mut self.rows {
+            let before = row.cards.len();
             row.cards.retain(|card| card.media.id != item_id);
+            removed |= row.cards.len() != before;
         }
+        let before = self.collections.len();
         self.collections.retain(|card| card.media.id != item_id);
+        removed |= self.collections.len() != before;
+        if removed {
+            self.hero_content_version = self.hero_content_version.wrapping_add(1);
+        }
     }
 }
 
@@ -643,6 +656,16 @@ impl HomeState {
             }
         }
         candidates
+    }
+
+    /// Version counter bumped whenever Home row cards or suppressions change.
+    pub(crate) fn hero_content_version(&self) -> u64 {
+        self.hero_content_version
+    }
+
+    /// Current hero slide index, if rotation has moved off the first slide.
+    pub(crate) fn hero_rotation_index(&self) -> Option<usize> {
+        self.hero.rotation_index()
     }
 
     /// Id of the item the hero currently shows, so the app can fetch its backdrop.
@@ -990,8 +1013,11 @@ pub(super) fn show(
     }: HeroRotation,
 ) -> Option<HomeAction> {
     let mut action = None;
+    let hero_was_visible = state.hero_visible;
     state.hero_visible = false;
     state.hovered_backdrop_id = None;
+    let window_focused = ui.input(|i| i.focused);
+    let hero_rotation_active = window_focused && hero_was_visible;
     let pointer_hover = ui.input(|i| i.pointer.hover_pos());
     let hero_rotation_paused = ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
     let suppression = state.suppression.clone();
@@ -1049,9 +1075,9 @@ pub(super) fn show(
         hero_candidates.len(),
         interval,
         reduce_motion || !auto_rotate,
-        hero_rotation_paused,
+        hero_rotation_paused || !hero_rotation_active,
     );
-    if let Some(delay) = state.hero.rotation_delay(now_seconds, interval) {
+    if hero_rotation_active && let Some(delay) = state.hero.rotation_delay(now_seconds, interval) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(delay));
     }
@@ -1402,21 +1428,20 @@ pub(super) fn show(
                     .iter()
                     .map(|kind| (*kind, rows[row_index(*kind)].status.clone()))
                     .collect();
-                let combined_cards: Vec<HomeCard> = combined_home_cards(
-                    &rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                    &rows[row_index(HomeRowKind::NextUp)].cards,
+                let [continue_row, next_up_row, ..] = rows;
+                let combined_cards: Vec<&HomeCard> = combined_home_cards(
+                    &continue_row.cards,
+                    &next_up_row.cards,
                     sections.continue_watching,
                     sections.next_up,
                     &suppression,
-                )
-                .into_iter()
-                .cloned()
-                .collect();
+                );
 
                 if !combined_cards.is_empty() {
-                    let cards: Vec<RowCard> = combined_cards.iter().map(card_view).collect();
+                    let cards: Vec<RowCard> =
+                        combined_cards.iter().copied().map(card_view).collect();
                     ui.add_space(26.0);
-                    let response = rows[row_index(HomeRowKind::ContinueWatching)].poster.show(
+                    let response = continue_row.poster.show(
                         ui,
                         &title,
                         &cards,
@@ -1427,19 +1452,18 @@ pub(super) fn show(
                             ..RowOptions::default()
                         },
                     );
-                    let combined_refs: Vec<&HomeCard> = combined_cards.iter().collect();
                     if hovered_backdrop_id.is_none() {
                         if let Some(pos) = pointer_hover
                             && let Some((index, _)) = response
                                 .visible_posters
                                 .iter()
                                 .find(|(_, rect)| rect.contains(pos))
-                            && let Some(card) = combined_refs.get(*index)
+                            && let Some(card) = combined_cards.get(*index)
                         {
                             *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                         } else if response.focus_response.has_focus()
                             && let Some(index) = response.focused
-                            && let Some(card) = combined_refs.get(index)
+                            && let Some(card) = combined_cards.get(index)
                         {
                             *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                         }
@@ -1447,7 +1471,7 @@ pub(super) fn show(
                     let overlay_handled = handle_row_card_actions(
                         ui,
                         &response,
-                        combined_refs.as_slice(),
+                        combined_cards.as_slice(),
                         None,
                         can_hide,
                     );

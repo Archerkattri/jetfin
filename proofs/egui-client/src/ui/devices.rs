@@ -604,8 +604,13 @@ fn online_badge(ui: &mut egui::Ui, session: &RemoteSession, colors: Palette) {
     let (text, dot, fill) = match session.is_active {
         Some(true) => (
             "Online",
-            Color32::from_rgb(0x34, 0xD3, 0x99),
-            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 26),
+            colors.success,
+            Color32::from_rgba_unmultiplied(
+                colors.success.r(),
+                colors.success.g(),
+                colors.success.b(),
+                26,
+            ),
         ),
         Some(false) => ("Offline", colors.muted, colors.raised),
         None => ("Unknown", colors.muted, colors.raised),

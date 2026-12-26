@@ -70,9 +70,16 @@ impl Clone for ArtworkCache {
 }
 
 impl ArtworkCache {
-    fn texture_or_request(&mut self, key: &str, url: Option<&str>) -> Option<egui::TextureId> {
+    fn texture_or_request(
+        &mut self,
+        key: &str,
+        url: Option<&str>,
+    ) -> Option<egui::load::SizedTexture> {
         if let Some(handle) = self.textures.get(key) {
-            return Some(handle.id());
+            return Some(egui::load::SizedTexture::new(
+                handle.id(),
+                handle.size_vec2(),
+            ));
         }
         let url = url?;
         if self.in_flight.contains(key)
@@ -2024,11 +2031,11 @@ fn discover_hero_banner(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(desired_w, banner_h), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(12), colors.raised);
-    if let Some(tex_id) = texture {
+    if let Some(tex) = texture {
         painter.image(
-            tex_id,
+            tex.id,
             rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            super::row::cover_uv(tex.size, rect.size()),
             Color32::from_rgba_unmultiplied(255, 255, 255, 110),
         );
     }
@@ -2125,11 +2132,11 @@ fn discover_poster_card(
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(8), colors.raised);
-        if let Some(tex_id) = texture {
+        if let Some(tex) = texture {
             painter.image(
-                tex_id,
+                tex.id,
                 rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                super::row::cover_uv(tex.size, rect.size()),
                 Color32::WHITE,
             );
         } else {
@@ -2274,11 +2281,11 @@ fn draw_mini_poster(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 72.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(6), colors.raised);
-    if let Some(tex_id) = tex {
+    if let Some(tex) = tex {
         painter.image(
-            tex_id,
+            tex.id,
             rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            super::row::cover_uv(tex.size, rect.size()),
             Color32::WHITE,
         );
     }

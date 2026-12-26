@@ -160,6 +160,8 @@ pub struct Palette {
     pub warning: Color32,
     /// Failure copy that stays legible on this page.
     pub danger: Color32,
+    /// Success/online copy that stays legible on this page.
+    pub success: Color32,
 }
 
 /// Shared corner radii, in points.
@@ -260,6 +262,7 @@ fn palette_from(colors: contrast::Palette) -> Palette {
         divider: color(colors.divider),
         warning: color(colors.warning),
         danger: color(colors.danger),
+        success: color(colors.success),
     }
 }
 

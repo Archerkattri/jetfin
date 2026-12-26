@@ -495,7 +495,9 @@ impl HeroBanner {
                 let translucent_tint =
                     Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), 155);
                 painter.rect_filled(fill, 0.0, translucent_tint);
-                ctx.request_repaint_after(ROTATION_PROGRESS_REDRAW);
+                if ctx.input(|i| i.focused) && ui.is_rect_visible(rect) {
+                    ctx.request_repaint_after(ROTATION_PROGRESS_REDRAW);
+                }
             }
         }
 

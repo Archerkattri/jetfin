@@ -340,7 +340,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
         || app.sync_play_ui.create_has_failed()
     {
         ui.colored_label(
-            Color32::from_rgb(245, 130, 130),
+            colors.danger,
             "Jellyfin could not complete that group action. Check your SyncPlay permission and connection.",
         );
     }
@@ -476,12 +476,8 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                                             );
                                             let state_label = format!("{:?}", group.state);
                                             let state_color = match group.state {
-                                                GroupState::Playing => {
-                                                    Color32::from_rgb(0x34, 0xD3, 0x99)
-                                                }
-                                                GroupState::Paused => {
-                                                    Color32::from_rgb(0xFB, 0xBF, 0x24)
-                                                }
+                                                GroupState::Playing => colors.success,
+                                                GroupState::Paused => colors.warning,
                                                 _ => colors.muted,
                                             };
                                             egui::Frame::new()

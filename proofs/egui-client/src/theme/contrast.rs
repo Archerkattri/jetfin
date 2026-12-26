@@ -54,6 +54,7 @@ pub struct Palette {
     pub divider: Rgb,
     pub warning: Rgb,
     pub danger: Rgb,
+    pub success: Rgb,
 }
 
 impl Palette {
@@ -77,6 +78,7 @@ pub const PRIMARY_TEXT: Rgb = [0xF5, 0xF5, 0xF7];
 pub const MUTED_TEXT: Rgb = [0xBA, 0xBA, 0xBF];
 pub const WARNING_TEXT: Rgb = [0xE8, 0xB9, 0x77];
 pub const DANGER_TEXT: Rgb = [0xF4, 0xA9, 0xA2];
+pub const SUCCESS_TEXT: Rgb = [0x34, 0xD3, 0x99];
 pub const SELECTION_BLUE: Rgb = [0x48, 0x48, 0x4C];
 pub const HOVER_FILL: Rgb = [0x3A, 0x3A, 0x3E];
 pub const FIELD: Rgb = [0x1E, 0x1E, 0x22];
@@ -101,6 +103,7 @@ pub fn palette(preset: Preset) -> Palette {
             divider: [0x2C, 0x2C, 0x2F],
             warning: WARNING_TEXT,
             danger: DANGER_TEXT,
+            success: SUCCESS_TEXT,
         },
         Preset::Light => Palette {
             background: [0xD9, 0xE0, 0xEE],
@@ -115,6 +118,7 @@ pub fn palette(preset: Preset) -> Palette {
             divider: [0xA9, 0xB8, 0xCE],
             warning: [0x7A, 0x42, 0x00],
             danger: [0x9E, 0x15, 0x15],
+            success: [0x06, 0x5F, 0x46],
         },
         Preset::WarmDark => Palette {
             background: [0x18, 0x12, 0x10],
@@ -129,6 +133,7 @@ pub fn palette(preset: Preset) -> Palette {
             divider: [0x55, 0x3B, 0x2E],
             warning: WARNING_TEXT,
             danger: DANGER_TEXT,
+            success: SUCCESS_TEXT,
         },
     }
 }
@@ -207,6 +212,7 @@ fn customize(mut colors: Palette, custom: CustomColors) -> Palette {
     colors.muted = contrast_safe_color(colors.muted, &surfaces, 4.5);
     colors.warning = contrast_safe_color(colors.warning, &surfaces, 4.5);
     colors.danger = contrast_safe_color(colors.danger, &surfaces, 4.5);
+    colors.success = contrast_safe_color(colors.success, &surfaces, 4.5);
     colors.focus = contrast_safe_color(colors.focus, &surfaces, 3.0);
     if let Some(accent) = custom.accent {
         colors.accent = accent;
@@ -245,6 +251,7 @@ pub fn apply_contrast(colors: Palette, percent: u8) -> Palette {
     colors.focus = blend(colors.focus, ink, 0.70 * t);
     colors.warning = blend(colors.warning, ink, 0.50 * t);
     colors.danger = blend(colors.danger, ink, 0.50 * t);
+    colors.success = blend(colors.success, ink, 0.50 * t);
     colors.accent = blend(colors.accent, ink, 0.25 * t);
     colors.divider = blend(colors.divider, ink, 0.45 * t);
 
@@ -253,6 +260,7 @@ pub fn apply_contrast(colors: Palette, percent: u8) -> Palette {
     colors.muted = contrast_safe_color(colors.muted, &surfaces, 4.5);
     colors.warning = contrast_safe_color(colors.warning, &surfaces, 4.5);
     colors.danger = contrast_safe_color(colors.danger, &surfaces, 4.5);
+    colors.success = contrast_safe_color(colors.success, &surfaces, 4.5);
     colors.accent = contrast_safe_color(colors.accent, &surfaces, 4.5);
     colors.focus = contrast_safe_color(colors.focus, &surfaces, 3.0);
     colors
@@ -437,6 +445,7 @@ mod tests {
                     ("muted text", colors.muted, AA_TEXT),
                     ("warning", colors.warning, AA_TEXT),
                     ("danger", colors.danger, AA_TEXT),
+                    ("success", colors.success, AA_TEXT),
                     ("accent", colors.accent, AA_TEXT),
                     ("focus ring", colors.focus, AA_NON_TEXT),
                 ] {
@@ -547,6 +556,7 @@ mod tests {
                         ("muted", colors.muted),
                         ("warning", colors.warning),
                         ("danger", colors.danger),
+                        ("success", colors.success),
                         ("accent", colors.accent),
                     ] {
                         let ratio = contrast_ratio(foreground, surface_color);
@@ -572,6 +582,20 @@ mod tests {
                 palette_for_customization(preset, CustomColors::default()),
                 palette(preset)
             );
+        }
+    }
+
+    #[test]
+    fn success_keeps_aa_on_every_surface_across_presets() {
+        for preset in Preset::ALL {
+            let colors = palette(preset);
+            for surface in colors.surfaces() {
+                let ratio = contrast_ratio(colors.success, surface);
+                assert!(
+                    ratio >= AA_TEXT,
+                    "{preset:?}: success {ratio:.2}:1 on {surface:?} is below {AA_TEXT}:1"
+                );
+            }
         }
     }
 }

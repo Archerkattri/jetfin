@@ -850,11 +850,13 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             tabs_out.responses.push(response);
             tabs_out.targets.push(TopbarTarget::Home);
         }
-        let profile = app
+        let user_display = app
             .user_name
-            .clone()
-            .unwrap_or_else(|| ui_text(ids::SHELL_PROFILE_MAIN).to_owned());
-        let profile_label = format!("{profile}  ▾");
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Account")
+            .to_owned();
         // The right side holds the search field, its Clear button while a search is open, and
         // the profile menu; the tabs get what is left.
         let search_width = (ui.available_width() * 0.28).clamp(140.0, 300.0);
@@ -873,16 +875,12 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
         } else {
             0.0
         };
-        let profile_width = ui
-            .painter()
-            .layout_no_wrap(
-                profile_label.clone(),
-                FontId::proportional(14.0),
-                colors.text,
-            )
-            .size()
-            .x
-            + 24.0;
+        let profile_label_galley = ui.painter().layout_no_wrap(
+            user_display.clone(),
+            FontId::proportional(13.5),
+            colors.text,
+        );
+        let pill_w = (24.0 + 8.0 + profile_label_galley.size().x + 22.0).max(88.0);
         // Offline, Downloads is the one destination that still works: it reads only this
         // profile's folder. Other tabs need a server and stay hidden.
         let tab_pages: Vec<Page> = if connected {
@@ -896,7 +894,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 tabs.push((page.label().to_owned(), TopbarTarget::Page(page)));
             }
             let reserved = if connected {
-                20.0 + profile_width + 12.0 + search_width + 12.0 + clear_width + 16.0
+                20.0 + pill_w + 12.0 + search_width + 12.0 + clear_width + 16.0
             } else {
                 // No search field or profile pill is drawn while disconnected.
                 36.0
@@ -984,13 +982,6 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             ui.add_space(20.0);
             if connected {
                 let server_name = app.server.as_ref().map(|server| server.name.clone());
-                let user_display = app
-                    .user_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Account")
-                    .to_owned();
                 let current_avatar = app
                     .saved_profiles
                     .avatar_for(app.server_url.trim(), &user_display);
@@ -1000,12 +991,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     }
                     crate::saved_profiles::ProfileAvatar::Preset(_) => None,
                 };
-                let label_galley = ui.painter().layout_no_wrap(
-                    user_display.clone(),
-                    FontId::proportional(13.5),
-                    colors.text,
-                );
-                let pill_w = (24.0 + 8.0 + label_galley.size().x + 22.0).max(88.0);
+                let label_galley = profile_label_galley;
                 let (pill_rect, pill_resp) =
                     ui.allocate_exact_size(egui::vec2(pill_w, 36.0), egui::Sense::click());
                 pill_resp.widget_info(|| {
@@ -5448,6 +5434,7 @@ fn detail_play_buttons(
     download_target: &mut Option<(String, String)>,
     save_subtitle_style_target: &mut Option<(String, Option<String>)>,
 ) {
+    let has_artwork = app.selected_artwork_texture.is_some();
     let playable = is_playable_item_type(item.item_type.as_deref());
     let downloadable = is_downloadable_item_type(item.item_type.as_deref());
     let themed = app.theme_media_item().is_some();
@@ -5580,7 +5567,12 @@ fn detail_play_buttons(
                 } else {
                     ui_text(ids::PLAYBACK_STATUS_REQUESTING)
                 };
-                ui.label(RichText::new(status).color(Color32::WHITE.gamma_multiply(0.82)));
+                let status_color = if has_artwork {
+                    Color32::WHITE.gamma_multiply(0.82)
+                } else {
+                    colors.muted
+                };
+                ui.label(RichText::new(status).color(status_color));
             }
         });
         if let Some(message) = watched.error.as_deref() {

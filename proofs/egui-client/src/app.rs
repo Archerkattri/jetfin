@@ -3676,6 +3676,8 @@ pub struct KattriApp {
     item_logo_attempted: HashSet<String>,
     home_hero_backdrop_requests: HashMap<u64, String>,
     home_hero_backdrop_attempted: HashSet<String>,
+    home_hero_candidates_key: Option<(u64, crate::ui::home::HomeSections, Option<usize>, bool)>,
+    home_hero_current_item_id: Option<String>,
     last_selected_backdrop: Option<egui::TextureHandle>,
     home_ambient_backdrops: VecDeque<(String, egui::TextureHandle)>,
     home_ambient_requests: HashMap<u64, String>,
@@ -5561,6 +5563,8 @@ impl KattriApp {
             item_logo_attempted: HashSet::new(),
             home_hero_backdrop_requests: HashMap::new(),
             home_hero_backdrop_attempted: HashSet::new(),
+            home_hero_candidates_key: None,
+            home_hero_current_item_id: None,
             last_selected_backdrop: None,
             home_ambient_backdrops: VecDeque::new(),
             home_ambient_requests: HashMap::new(),
@@ -9258,6 +9262,8 @@ impl KattriApp {
         self.server_failover_attempted = false;
         self.home_hero_backdrop_requests.clear();
         self.home_hero_backdrop_attempted.clear();
+        self.home_hero_candidates_key = None;
+        self.home_hero_current_item_id = None;
         self.episode_thumbnails.clear();
         self.pending_playback = None;
         self.submitted_search = None;
@@ -16650,63 +16656,73 @@ impl KattriApp {
         if self.navigation.view != AppView::Home {
             return;
         }
-        let candidate_ids = self.home.hero_candidate_backdrop_ids();
-        if self.home_hero_backdrops.len() > 16 {
-            let keep: HashSet<&str> = candidate_ids.iter().map(String::as_str).collect();
-            self.home_hero_backdrops
-                .retain(|id, _| keep.contains(id.as_str()));
-            self.home_hero_colors
-                .retain(|id, _| keep.contains(id.as_str()));
-        }
-        for candidate_id in candidate_ids {
-            if !self.home_hero_backdrops.contains_key(&candidate_id)
-                && !self.home_hero_backdrop_attempted.contains(&candidate_id)
-                && !self
-                    .home_hero_backdrop_requests
-                    .values()
-                    .any(|wanted| wanted == &candidate_id)
-            {
-                let request_id = self.allocate_request_id();
-                if self.worker.as_ref().is_some_and(|worker| {
-                    worker
-                        .get_backdrop_artwork(request_id, candidate_id.clone())
-                        .is_ok()
-                }) {
-                    self.home_hero_backdrop_attempted
-                        .insert(candidate_id.clone());
-                    self.home_hero_backdrop_requests
-                        .insert(request_id, candidate_id.clone());
-                    self.request_logo_artwork(&candidate_id, &candidate_id, None);
+        let hero_key = (
+            self.home.hero_content_version(),
+            self.home.sections,
+            self.home.hero_rotation_index(),
+            self.worker.is_some(),
+        );
+        if self.home_hero_candidates_key != Some(hero_key) {
+            let candidate_ids = self.home.hero_candidate_backdrop_ids();
+            if self.home_hero_backdrops.len() > 16 {
+                let keep: HashSet<&str> = candidate_ids.iter().map(String::as_str).collect();
+                self.home_hero_backdrops
+                    .retain(|id, _| keep.contains(id.as_str()));
+                self.home_hero_colors
+                    .retain(|id, _| keep.contains(id.as_str()));
+            }
+            for candidate_id in candidate_ids {
+                if !self.home_hero_backdrops.contains_key(&candidate_id)
+                    && !self.home_hero_backdrop_attempted.contains(&candidate_id)
+                    && !self
+                        .home_hero_backdrop_requests
+                        .values()
+                        .any(|wanted| wanted == &candidate_id)
+                {
+                    let request_id = self.allocate_request_id();
+                    if self.worker.as_ref().is_some_and(|worker| {
+                        worker
+                            .get_backdrop_artwork(request_id, candidate_id.clone())
+                            .is_ok()
+                    }) {
+                        self.home_hero_backdrop_attempted
+                            .insert(candidate_id.clone());
+                        self.home_hero_backdrop_requests
+                            .insert(request_id, candidate_id.clone());
+                        self.request_logo_artwork(&candidate_id, &candidate_id, None);
+                    }
+                }
+                // Preload blurred ambient textures alongside sharp hero slides so rotation stays in sync.
+                self.request_ambient_backdrop_id(&candidate_id);
+            }
+            let item_id = self.home.hero_item_id();
+            if let Some(ref item_id) = item_id {
+                let sharp_loaded = self
+                    .home_hero_backdrop
+                    .as_ref()
+                    .is_some_and(|(shown, _)| shown == item_id)
+                    || self.home_hero_backdrops.contains_key(item_id);
+                let sharp_requested = self
+                    .home_hero_request
+                    .as_ref()
+                    .is_some_and(|(_, wanted)| wanted == item_id)
+                    || self
+                        .home_hero_backdrop_requests
+                        .values()
+                        .any(|wanted| wanted == item_id);
+                if !sharp_loaded && !sharp_requested {
+                    let request_id = self.allocate_request_id();
+                    if self.worker.as_ref().is_some_and(|worker| {
+                        worker
+                            .get_backdrop_artwork(request_id, item_id.clone())
+                            .is_ok()
+                    }) {
+                        self.home_hero_request = Some((request_id, item_id.clone()));
+                    }
                 }
             }
-            // Preload blurred ambient textures alongside sharp hero slides so rotation stays in sync.
-            self.request_ambient_backdrop_id(&candidate_id);
-        }
-        let Some(item_id) = self.home.hero_item_id() else {
-            return;
-        };
-        let sharp_loaded = self
-            .home_hero_backdrop
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == item_id)
-            || self.home_hero_backdrops.contains_key(&item_id);
-        let sharp_requested = self
-            .home_hero_request
-            .as_ref()
-            .is_some_and(|(_, wanted)| *wanted == item_id)
-            || self
-                .home_hero_backdrop_requests
-                .values()
-                .any(|wanted| wanted == &item_id);
-        if !sharp_loaded && !sharp_requested {
-            let request_id = self.allocate_request_id();
-            if self.worker.as_ref().is_some_and(|worker| {
-                worker
-                    .get_backdrop_artwork(request_id, item_id.clone())
-                    .is_ok()
-            }) {
-                self.home_hero_request = Some((request_id, item_id.clone()));
-            }
+            self.home_hero_current_item_id = item_id;
+            self.home_hero_candidates_key = Some(hero_key);
         }
 
         // Hover / open item takes priority; otherwise follow the active hero slide in lockstep.
@@ -16716,8 +16732,10 @@ impl KattriApp {
             .selected_item_id
             .clone()
             .or_else(|| self.hovered_backdrop_id.clone())
-            .unwrap_or(item_id);
-        self.request_ambient_backdrop_id(&ambient_target);
+            .or_else(|| self.home_hero_current_item_id.clone());
+        if let Some(ambient_target) = ambient_target {
+            self.request_ambient_backdrop_id(&ambient_target);
+        }
     }
 
     pub(crate) fn request_character_avatar_pack(&mut self, pack: &str) {
@@ -18030,6 +18048,8 @@ impl KattriApp {
         self.server_failover_attempted = false;
         self.home_hero_backdrop_requests.clear();
         self.home_hero_backdrop_attempted.clear();
+        self.home_hero_candidates_key = None;
+        self.home_hero_current_item_id = None;
         self.episode_thumbnails.clear();
         self.server = None;
         self.user_name = None;
@@ -21646,8 +21666,8 @@ fn nonzero_cap(bits_per_second: Option<u64>) -> Option<u64> {
 }
 
 impl KattriApp {
-    /// Checks the keyboard map while focused, so an edit made outside the app takes effect
-    /// without a restart and an unfocused window does not wake up periodically.
+    /// Checks the keyboard map while focused on the next active frame once the poll interval
+    /// elapses, so edits take effect without waking an idle window every few seconds.
     fn poll_keymap_file(&mut self, ctx: &egui::Context, now: Duration) {
         if !ctx.input(|i| i.focused) {
             return;
@@ -21657,7 +21677,6 @@ impl KattriApp {
             let maps_dir = self.settings.keymap_dir();
             reload_keymap_if_changed(ctx, maps_dir.as_deref(), &mut self.keymap_mtime_seen);
         }
-        ctx.request_repaint_after(self.keymap_check_due.saturating_sub(now));
     }
 
     /// Advances asynchronous application work without drawing catalog widgets or taking focus.
