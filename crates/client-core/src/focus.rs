@@ -127,6 +127,40 @@ impl FocusGraph {
         Ok(next)
     }
 
+    /// Refresh from borrowed (row, ID, center) entries. Returns whether the
+    /// previously focused target disappeared. Supply a stable layout projection.
+    pub fn refresh_layout<T>(
+        &mut self,
+        entries: &[T],
+        layout: impl Fn(&T) -> (usize, &FocusId, f32),
+    ) -> Result<bool, DuplicateFocusId> {
+        // Only row-major input can take the fast path. Row numbers capture gaps,
+        // but a flat list cannot express trailing empty rows from set_rows.
+        let existing = self.rows.iter().enumerate().flat_map(|(row, nodes)| {
+            nodes
+                .iter()
+                .map(move |node| (row, &node.id, node.center_x.to_bits()))
+        });
+        if !self.rows.last().is_some_and(Vec::is_empty)
+            && existing.eq(entries.iter().map(|entry| {
+                let (row, id, x) = layout(entry);
+                (row, id, x.to_bits())
+            }))
+        {
+            return Ok(false);
+        }
+
+        let row_count = entries.iter().map(|e| layout(e).0 + 1).max().unwrap_or(0);
+        let mut rows = vec![Vec::new(); row_count];
+        for entry in entries {
+            let (row, id, x) = layout(entry);
+            rows[row].push(FocusNode::new(id.clone(), x));
+        }
+        let previous = self.focused.clone();
+        let current = self.set_rows(rows)?;
+        Ok(previous.is_some() && previous != current)
+    }
+
     /// Returns the currently focused element, if any.
     pub fn current(&self) -> Option<&FocusId> {
         self.focused.as_ref()
@@ -265,6 +299,60 @@ mod tests {
 
     fn node(id: &str, x: f32) -> FocusNode {
         FocusNode::new(id, x)
+    }
+
+    fn refresh(
+        graph: &mut FocusGraph,
+        entries: &[(usize, FocusNode)],
+    ) -> Result<bool, DuplicateFocusId> {
+        graph.refresh_layout(entries, |(row, node)| (*row, &node.id, node.center_x))
+    }
+
+    #[test]
+    fn layout_refresh_preserves_focus_and_tracks_geometry_order_and_rows() {
+        let mut graph = FocusGraph::default();
+        let mut entries = [
+            (0, node("a", 0.0)),
+            (0, node("b", 10.0)),
+            (2, node("c", 9.0)),
+        ];
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        graph.focus(&FocusId::from("b"));
+        graph.navigate(NavAction::Down);
+        let before = graph.clone();
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        assert_eq!(graph, before);
+        entries[2].1.center_x = 1.0;
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        assert_eq!(graph.navigate(NavAction::Up), Some(FocusId::from("a")));
+        entries.swap(0, 1);
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        assert_eq!(graph.index_in_row(&FocusId::from("a")), Some(1));
+        entries[1].0 = 1;
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        assert_eq!(graph.row_of(&FocusId::from("a")), Some(1));
+    }
+
+    #[test]
+    fn layout_refresh_rejects_duplicates_atomically_and_handles_removal_and_empty() {
+        let mut graph =
+            FocusGraph::new(vec![vec![node("a", 0.0), node("b", 1.0)], vec![]]).unwrap();
+        let entries = [(0, node("a", 0.0)), (0, node("b", 1.0))];
+        assert_eq!(refresh(&mut graph, &entries), Ok(false));
+        assert_eq!(graph.last_focused_index(1), None);
+        graph.focus(&FocusId::from("b"));
+        let before = graph.clone();
+        let duplicate = [(0, node("a", 0.0)), (0, node("a", 1.0))];
+        assert_eq!(
+            refresh(&mut graph, &duplicate),
+            Err(DuplicateFocusId(FocusId::from("a")))
+        );
+        assert_eq!(graph, before);
+        assert_eq!(refresh(&mut graph, &entries[..1]), Ok(true));
+        assert_eq!(graph.current(), Some(&FocusId::from("a")));
+        assert_eq!(refresh(&mut graph, &[]), Ok(true));
+        assert_eq!(refresh(&mut graph, &[]), Ok(false));
+        assert_eq!(graph, FocusGraph::default());
     }
 
     #[test]
