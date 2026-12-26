@@ -1,6 +1,8 @@
 mod fm19_handoff;
+mod music_queue;
 
 use self::fm19_handoff::{EndOutcome, Handoff, HandoffNotice, LiveIdentity};
+use self::music_queue::MusicQueue;
 use crate::catalog::MediaItem;
 use crate::linked_handoff::{HandoffKind, HandoffOutcome, LinkedHandoffSlot};
 use crate::linked_store::LinkedStore;
@@ -3656,7 +3658,7 @@ pub struct KattriApp {
     pub(crate) live_tv_guide_refreshed_at_unix: Option<i64>,
     /// Owned photo page: items, thumbnail/full-size textures, selection and decode bookkeeping.
     pub(crate) photo: PhotoState,
-    pub(crate) music_queue: Queue,
+    pub(crate) music_queue: MusicQueue,
     /// The profile's local playlist: ordered Jellyfin item IDs only (M6-13).
     pub(crate) local_playlist: kattri_client_core::playlist::PlaylistModel,
     /// Why the last local-playlist mutation was not stored, if it was not.
@@ -5529,7 +5531,7 @@ impl KattriApp {
             live_tv_guide_pending_channel_ids: Vec::new(),
             live_tv_guide_refreshed_at_unix: None,
             photo: PhotoState::new(),
-            music_queue: Queue::new(),
+            music_queue: MusicQueue::default(),
             local_playlist,
             local_playlist_notice: None,
             episode_neighbors: None,
@@ -9193,7 +9195,7 @@ impl KattriApp {
         self.live_tv_guide_requested_channel_ids.clear();
         self.live_tv_guide_pending_channel_ids.clear();
         self.live_tv_guide_refreshed_at_unix = None;
-        self.music_queue = Queue::new();
+        self.music_queue = MusicQueue::default();
         self.music_track_names.clear();
         self.music_queue_auto_play_item_id = None;
         self.music_queue_notice = None;
@@ -12145,7 +12147,7 @@ impl KattriApp {
         {
             let _ = stored.queue.select(last);
         }
-        self.music_queue = stored.queue;
+        self.music_queue = stored.queue.into();
         self.music_queue_resume = ResumePosition::available(stored.position_ms);
         self.music_queue_persistence.set_suspended(false);
         self.music_queue_persistence.reset();
@@ -12247,27 +12249,6 @@ impl KattriApp {
             .map(|(_, position)| *position)
     }
 
-    /// Hash of the queue's identity and playback state. Two equal fingerprints mean the encoded
-    /// queue would be identical for every field the store keeps.
-    fn music_queue_fingerprint(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.music_queue.len().hash(&mut hasher);
-        self.music_queue.current_index().hash(&mut hasher);
-        self.music_queue.is_shuffled().hash(&mut hasher);
-        let repeat: u8 = match self.music_queue.repeat() {
-            jellyfin_api::session_reporting::RepeatMode::None => 0,
-            jellyfin_api::session_reporting::RepeatMode::All => 1,
-            jellyfin_api::session_reporting::RepeatMode::One => 2,
-        };
-        repeat.hash(&mut hasher);
-        for item in self.music_queue.items() {
-            item.id.hash(&mut hasher);
-            item.playlist_item_id.hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
     fn persist_music_queue_if_needed(&mut self) {
         if self.music_queue_persistence.is_suspended()
             || self.music_queue_restore.has_pending()
@@ -12277,7 +12258,7 @@ impl KattriApp {
         }
         // Cheap change detection first: serializing the whole queue every frame is wasted work
         // for a queue that did not change.
-        let fingerprint = self.music_queue_fingerprint();
+        let fingerprint = self.music_queue.fingerprint();
         if self.last_saved_queue_fingerprint == Some(fingerprint)
             && self.last_saved_queue_position_ms == Some(self.music_queue_position_ms)
         {
@@ -14243,7 +14224,7 @@ impl KattriApp {
                 .filter(|entry| entry.item.item_type.as_deref() == Some("Audio"))
                 .map(|entry| (entry.item.id.clone(), entry.item.name.clone())),
         );
-        self.music_queue = queue;
+        self.music_queue = queue.into();
         self.schedule_current_music_track(ui_text(ids::PLAYLISTS_STATUS_PREPARING));
     }
 
@@ -17984,7 +17965,7 @@ impl KattriApp {
         self.live_tv_guide_requested_channel_ids.clear();
         self.live_tv_guide_pending_channel_ids.clear();
         self.live_tv_guide_refreshed_at_unix = None;
-        self.music_queue = Queue::new();
+        self.music_queue = MusicQueue::default();
         self.music_track_names.clear();
         self.music_queue_auto_play_item_id = None;
         self.music_queue_notice = None;
@@ -21620,7 +21601,7 @@ impl KattriApp {
             });
         let queue_or_position_changed = self.last_saved_queue_position_ms
             != Some(self.music_queue_position_ms)
-            || self.last_saved_queue_fingerprint != Some(self.music_queue_fingerprint());
+            || self.last_saved_queue_fingerprint != Some(self.music_queue.fingerprint());
         if !self.music_queue.is_empty()
             && !self.music_queue_persistence.is_suspended()
             && !self.music_queue_restore.has_pending()
