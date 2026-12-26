@@ -458,7 +458,7 @@ function Close-LaunchedProcessNormally {
         if ($Process.MainWindowHandle -ne [IntPtr]::Zero) {
             break
         }
-        Start-Sleep -Milliseconds 250
+        $null = $process.WaitForExit(250)
     }
 
     for ($closeAttempt = 0; $closeAttempt -lt 2; $closeAttempt++) {
@@ -684,7 +684,7 @@ try {
                 $startupOutcome = 'main_window_handle_observed'
                 break
             }
-            Start-Sleep -Milliseconds 250
+            $null = $process.WaitForExit(250)
         }
 
         if (-not $processExited -and $null -eq $startupWindowSeconds) {
@@ -692,6 +692,8 @@ try {
         }
     } else {
         $process = Get-Process -Id $ProcessId
+        # Keep the handle open so ExitTime and ExitCode remain available after exit.
+        $null = $process.Handle
         $process.Refresh()
         if ($process.HasExited) {
             throw 'The selected process has already exited.'
@@ -813,7 +815,7 @@ try {
         $remainingMilliseconds = [Math]::Max(0.0, ($requestedDurationSeconds - $monitorWatch.Elapsed.TotalSeconds) * 1000.0)
         if ($remainingMilliseconds -gt 0.0) {
             $sleepMilliseconds = [int][Math]::Min(($SampleIntervalSeconds * 1000), [Math]::Ceiling($remainingMilliseconds))
-            Start-Sleep -Milliseconds $sleepMilliseconds
+            $null = $process.WaitForExit($sleepMilliseconds)
         }
     }
 
