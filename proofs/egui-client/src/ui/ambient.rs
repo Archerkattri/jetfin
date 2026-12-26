@@ -33,7 +33,7 @@ pub struct AmbientTarget<'a> {
 }
 
 /// Pure per-page ambient backdrop selection rules:
-/// - Disconnected: cached ambient only (`item_id = None`).
+/// - Disconnected: use the theme glow until the account is known.
 /// - Details: locked to the open item.
 /// - Home with hovered/TV-focused card: follows that card immediately.
 /// - Home with hero visible and no hover: strictly locked to the active hero slide.

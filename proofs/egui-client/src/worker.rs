@@ -1071,6 +1071,7 @@ pub enum WorkerEvent {
         rgba: Vec<u8>,
     },
     LogoArtworkLoaded {
+        generation: u64,
         item_id: String,
         width: u32,
         height: u32,
@@ -1403,6 +1404,7 @@ pub enum WorkerEvent {
     },
     /// Decoded external poster/backdrop artwork for Requests & Manage.
     ExternalArtworkLoaded {
+        generation: u64,
         key: String,
         width: usize,
         height: usize,
@@ -1410,11 +1412,13 @@ pub enum WorkerEvent {
     },
     /// Fetching or decoding external Requests artwork failed.
     ExternalArtworkFailed {
+        generation: u64,
         key: String,
     },
     /// The standalone external stream addon client was updated without touching
     /// Seerr, Radarr, or Sonarr.
     StreamAddonConfigured {
+        request_id: u64,
         configured: bool,
     },
     /// A loopback capability URL from `jellyfin-playback-relay` is ready for
@@ -2111,6 +2115,7 @@ pub(crate) enum WorkerCommand {
         ambient: bool,
     },
     GetLogoArtwork {
+        generation: u64,
         item_id: String,
         logo_target_id: String,
         image_tag: Option<String>,
@@ -2257,11 +2262,13 @@ pub(crate) enum WorkerCommand {
     },
     /// Fetch and decode a bounded external poster/backdrop image for Requests & Manage.
     LoadExternalArtwork {
+        generation: u64,
         key: String,
         url: String,
     },
     /// Replace only the external stream addon client without touching Seerr/Radarr/Sonarr.
     ConfigureStreamAddon {
+        request_id: u64,
         config: Option<media_requests::StreamAddonAccess>,
     },
     /// Start an isolated loopback relay for a direct HTTP/HTTPS external stream.
@@ -3440,11 +3447,13 @@ impl ApiWorker {
 
     pub fn get_logo_artwork(
         &self,
+        generation: u64,
         item_id: String,
         logo_target_id: String,
         image_tag: Option<String>,
     ) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::GetLogoArtwork {
+            generation,
             item_id,
             logo_target_id,
             image_tag,
@@ -3807,11 +3816,15 @@ impl ApiWorker {
     /// Queue a bounded external artwork fetch (TMDB poster/backdrop or local MediaCover).
     pub(crate) fn load_external_artwork(
         &self,
+        generation: u64,
         key: String,
         url: String,
     ) -> Result<(), WorkerSubmitError> {
-        self.commands
-            .send(WorkerCommand::LoadExternalArtwork { key, url })
+        self.commands.send(WorkerCommand::LoadExternalArtwork {
+            generation,
+            key,
+            url,
+        })
     }
 
     /// Start an embedded loopback torrent stream.
@@ -3833,10 +3846,11 @@ impl ApiWorker {
     /// Replace only the external stream addon client without wiping Seerr/Radarr/Sonarr.
     pub(crate) fn configure_stream_addon(
         &self,
+        request_id: u64,
         config: Option<media_requests::StreamAddonAccess>,
     ) -> Result<(), WorkerSubmitError> {
         self.commands
-            .send(WorkerCommand::ConfigureStreamAddon { config })
+            .send(WorkerCommand::ConfigureStreamAddon { request_id, config })
     }
 
     /// Start an isolated loopback relay for a direct HTTP/HTTPS external stream.
@@ -4386,6 +4400,8 @@ async fn execute_command(
     } = std::mem::take(state);
     if session_boundary {
         quality_info_cache = None;
+        stream_addon = None;
+        media_requests = Arc::default();
     }
     let ctx = &events.ctx;
     async {
@@ -7164,18 +7180,19 @@ async fn execute_command(
                 .await;
             }
             WorkerCommand::GetLogoArtwork {
+                generation,
                 item_id,
                 logo_target_id,
                 image_tag,
             } => {
                 start_logo_artwork_load(
+                    generation,
                     item_id,
                     logo_target_id,
                     image_tag,
                     client.as_ref().cloned(),
                     session.as_ref().cloned(),
                     events.clone(),
-                    ctx.clone(),
                 )
                 .await;
             }
@@ -8654,7 +8671,7 @@ async fn execute_command(
                 .await;
                 send_event(events, ctx, WorkerEvent::MediaRequests { event }).await;
             }
-            WorkerCommand::ConfigureStreamAddon { config } => {
+            WorkerCommand::ConfigureStreamAddon { request_id, config } => {
                 stream_addon = config
                     .and_then(|access| access.stream_addon_client().ok())
                     .map(Arc::new);
@@ -8662,6 +8679,7 @@ async fn execute_command(
                     events,
                     ctx,
                     WorkerEvent::StreamAddonConfigured {
+                        request_id,
                         configured: stream_addon.is_some(),
                     },
                 )
@@ -8721,18 +8739,19 @@ async fn execute_command(
                 };
                 send_event(events, ctx, event).await;
             }
-            WorkerCommand::LoadExternalArtwork { key, url } => {
+            WorkerCommand::LoadExternalArtwork { generation, key, url } => {
                 let event = match media_requests::fetch_external_artwork(&url).await {
                     Ok(bytes) => match decode_artwork(bytes, false, events).await {
                         Ok((width, height, rgba)) => WorkerEvent::ExternalArtworkLoaded {
+                            generation,
                             key,
                             width: width as usize,
                             height: height as usize,
                             rgba,
                         },
-                        Err(()) => WorkerEvent::ExternalArtworkFailed { key },
+                        Err(()) => WorkerEvent::ExternalArtworkFailed { generation, key },
                     },
-                    Err(()) => WorkerEvent::ExternalArtworkFailed { key },
+                    Err(()) => WorkerEvent::ExternalArtworkFailed { generation, key },
                 };
                 send_event(events, ctx, event).await;
             }
@@ -9705,13 +9724,13 @@ async fn fetch_character_avatar_pack(pack: &str) -> Result<Vec<PathBuf>, String>
 }
 
 async fn start_logo_artwork_load(
+    generation: u64,
     item_id: String,
     logo_target_id: String,
     image_tag: Option<String>,
     client: Option<JellyfinClient>,
     session: Option<Session>,
     events: WorkerSink,
-    ctx: egui::Context,
 ) {
     let (Some(client), Some(session)) = (client, session) else {
         return;
@@ -9725,8 +9744,9 @@ async fn start_logo_artwork_load(
     if let Ok((width, height, rgba)) = decode_logo(bytes, &events).await {
         send_event(
             &events,
-            &ctx,
+            &events.ctx,
             WorkerEvent::LogoArtworkLoaded {
+                generation,
                 item_id,
                 width,
                 height,
@@ -13091,7 +13111,6 @@ mod media_requests_snapshot_tests {
                     seerr: Some(access()),
                     radarr: Some(access()),
                     sonarr: Some(access()),
-                    stream_addon: None,
                 },
             },
             &mut state,

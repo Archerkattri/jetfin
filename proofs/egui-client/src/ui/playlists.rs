@@ -881,7 +881,7 @@ mod tests {
                 &mut state,
                 &output,
                 "Create",
-                1,
+                0,
             )
             .intents,
             [PlaylistIntent::SubmitCreateName {
@@ -1011,7 +1011,7 @@ mod tests {
                     &mut state,
                     &output,
                     "Create",
-                    1,
+                    0,
                 )
                 .intents,
                 []

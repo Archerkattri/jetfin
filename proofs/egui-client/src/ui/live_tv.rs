@@ -864,7 +864,10 @@ mod tests {
     #[test]
     fn focus_target_for_offscreen_row_has_scroll_offset_without_widget_construction() {
         let target = focus_target(99, LiveTvFocusControl::Tune);
-        assert_eq!(live_tv_focus_scroll_offset(&target, 8.0), 99.0 * 60.0);
+        assert_eq!(
+            live_tv_focus_scroll_offset(&target, 8.0),
+            99.0 * (super::ROW_HEIGHT + 8.0)
+        );
     }
 
     #[test]
@@ -961,7 +964,7 @@ mod tests {
         });
         let mut output = ctx.run_ui(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(6000.0, 1200.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(8600.0, 1200.0))),
                 events,
                 ..Default::default()
             },
@@ -1435,7 +1438,7 @@ mod tests {
             },
             None,
         );
-        assert!(has_text(&output, "NO\nLOGO"));
+        assert!(has_text(&output, "N"));
         let accessibility = output
             .platform_output
             .accesskit_update

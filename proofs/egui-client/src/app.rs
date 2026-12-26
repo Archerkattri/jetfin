@@ -1229,6 +1229,14 @@ mod connection_boundary_tests {
             egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
             egui::TextureOptions::LINEAR,
         );
+        app.home_ambient_backdrops
+            .push_back(("old".into(), texture.clone()));
+        app.home_ambient_requests.insert(71, "pending".into());
+        app.home_ambient_failures.push_back("missing".into());
+        app.cached_ambient_request = Some(72);
+        app.cached_ambient_attempted = true;
+        app.cached_ambient_backdrop = Some(texture.clone());
+        app.hovered_backdrop_id = Some("old".into());
         app.person.selected = Some(person.clone());
         app.person.items = vec![item("old-person-item")];
         app.person.items_loading = true;
@@ -1257,6 +1265,13 @@ mod connection_boundary_tests {
     }
 
     fn assert_detail_state_cleared(app: &KattriApp) {
+        assert!(app.home_ambient_backdrops.is_empty());
+        assert!(app.home_ambient_requests.is_empty());
+        assert!(app.home_ambient_failures.is_empty());
+        assert!(app.cached_ambient_request.is_none());
+        assert!(!app.cached_ambient_attempted);
+        assert!(app.cached_ambient_backdrop.is_none());
+        assert!(app.hovered_backdrop_id.is_none());
         assert!(app.person.selected.is_none());
         assert!(app.person.items.is_empty());
         assert!(!app.person.items_loading);
@@ -1272,6 +1287,92 @@ mod connection_boundary_tests {
         assert!(app.episode_thumbnail_pending.is_empty());
         assert!(app.episode_thumbnail_queue.is_empty());
         assert!(app.similar.items.is_empty());
+    }
+
+    #[test]
+    fn stale_ambient_replies_cannot_restore_art_after_sign_out() {
+        use crate::worker::{ApiWorker, WorkerEvent};
+        let ctx = egui::Context::default();
+        let (worker, tx) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        seed_detail_state(&mut app, &ctx);
+        let generation = app.connection_generation();
+        let services = app.requests_config_generation;
+        app.clear_connection();
+        tx.try_send(WorkerEvent::LogoArtworkLoaded {
+            generation,
+            item_id: "old".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        })
+        .unwrap();
+        tx.try_send(WorkerEvent::ExternalArtworkLoaded {
+            generation: services,
+            key: "old".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        })
+        .unwrap();
+        tx.try_send(WorkerEvent::BackdropArtworkLoaded {
+            request_id: 71,
+            item_id: "pending".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        })
+        .unwrap();
+        tx.try_send(WorkerEvent::CustomBackdropLoaded {
+            request_id: 72,
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4],
+        })
+        .unwrap();
+        app.receive_worker_events(&ctx);
+        assert_detail_state_cleared(&app);
+        assert!(app.ambient_texture().is_none());
+        assert!(app.item_logos.is_empty());
+        assert!(!app.requests.has_artwork_for_test("old"));
+    }
+
+    #[test]
+    fn ambient_requests_and_negative_cache_stay_bounded() {
+        use crate::worker::{ApiWorker, WorkerEvent};
+        let ctx = egui::Context::default();
+        let (worker, tx) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        for i in 0..=KattriApp::AMBIENT_CACHE_LIMIT {
+            app.request_ambient_backdrop_id(&i.to_string());
+            assert_eq!(
+                app.worker.as_ref().unwrap().take_commands_for_test().len(),
+                1
+            );
+            let (&request_id, item_id) = app.home_ambient_requests.iter().next().unwrap();
+            tx.try_send(WorkerEvent::BackdropArtworkUnavailable {
+                request_id,
+                item_id: item_id.clone(),
+            })
+            .unwrap();
+            app.receive_worker_events(&ctx);
+            app.request_ambient_backdrop_id(&i.to_string());
+            assert!(app.home_ambient_requests.is_empty());
+        }
+        assert_eq!(
+            app.home_ambient_failures.len(),
+            KattriApp::AMBIENT_CACHE_LIMIT
+        );
+        app.request_ambient_backdrop_id("0");
+        assert_eq!(app.home_ambient_requests.len(), 1);
+        for i in 1..=KattriApp::AMBIENT_CACHE_LIMIT {
+            app.worker.as_ref().unwrap().take_commands_for_test();
+            app.request_ambient_backdrop_id(&format!("new-{i}"));
+        }
+        assert_eq!(
+            app.home_ambient_requests.len(),
+            KattriApp::AMBIENT_CACHE_LIMIT
+        );
     }
 
     #[test]
@@ -3576,14 +3677,12 @@ pub struct KattriApp {
     home_hero_backdrop_requests: HashMap<u64, String>,
     home_hero_backdrop_attempted: HashSet<String>,
     last_selected_backdrop: Option<egui::TextureHandle>,
-    home_ambient_backdrop: Option<(String, egui::TextureHandle)>,
-    home_ambient_backdrops: HashMap<String, egui::TextureHandle>,
+    home_ambient_backdrops: VecDeque<(String, egui::TextureHandle)>,
     home_ambient_requests: HashMap<u64, String>,
-    home_ambient_attempted: HashSet<String>,
+    home_ambient_failures: VecDeque<String>,
     pub(crate) hovered_backdrop_id: Option<String>,
     /// The backdrop requests in flight or already tried for the Home hero.
     home_hero_request: Option<(u64, String)>,
-    home_ambient_request: Option<(u64, String)>,
     pub(crate) ambient_backdrop: crate::ui::ambient::AmbientBackdrop,
     /// Runtime facts the native host reports, such as the real libmpv and GPU identity.
     pub(crate) runtime_about: RuntimeAbout,
@@ -3887,6 +3986,7 @@ pub struct KattriApp {
     requests_pending_disconnect_saves: HashSet<Service>,
     /// Whether the stream addon URL has been looked up in the OS keyring for this profile.
     requests_stream_addon_restored: bool,
+    requests_stream_addon_request_id: Option<u64>,
     /// In-flight OS keyring operation for the stream addon manifest URL.
     requests_stream_addon_op: Option<(u64, u64, String, StreamAddonKeyringOp)>,
     /// Last redacted stream addon keyring/config error shown under Stream Addons.
@@ -5462,13 +5562,11 @@ impl KattriApp {
             home_hero_backdrop_requests: HashMap::new(),
             home_hero_backdrop_attempted: HashSet::new(),
             last_selected_backdrop: None,
-            home_ambient_backdrop: None,
-            home_ambient_backdrops: HashMap::new(),
+            home_ambient_backdrops: VecDeque::new(),
             home_ambient_requests: HashMap::new(),
-            home_ambient_attempted: HashSet::new(),
+            home_ambient_failures: VecDeque::new(),
             hovered_backdrop_id: None,
             home_hero_request: None,
-            home_ambient_request: None,
             ambient_backdrop: crate::ui::ambient::AmbientBackdrop::default(),
             runtime_about: RuntimeAbout::default(),
             custom_backdrop_texture: None,
@@ -5682,6 +5780,7 @@ impl KattriApp {
             requests_pending_key_deletes: HashMap::new(),
             requests_pending_disconnect_saves: HashSet::new(),
             requests_stream_addon_restored: false,
+            requests_stream_addon_request_id: None,
             requests_stream_addon_op: None,
             requests_stream_addon_error: None,
             stream_launch: StreamLaunch::Idle,
@@ -9082,6 +9181,8 @@ impl KattriApp {
     }
 
     fn begin_connection(&mut self, message: &str) -> u64 {
+        self.reset_ambient_artwork();
+        self.current_user_id = None;
         // A new connection attempt starts a new session generation; results from any earlier
         // generation are stale from this point on. The counter is monotonic across sign-outs.
         self.session_epoch = self.session_epoch.next();
@@ -9236,6 +9337,20 @@ impl KattriApp {
         self.sync_play_latest_action_request_id = None;
         self.sync_play_ui = crate::ui::syncplay::SyncPlayScreenState::default();
         self.devices.reset();
+        self.reset_requests_session();
+        self.remote_play_item = None;
+        self.apply_connection_status(ConnectionStatus::Connecting {
+            message: message.into(),
+        });
+        request_id
+    }
+
+    fn reset_requests_session(&mut self) {
+        self.stream_launch = StreamLaunch::Idle;
+        self.requests_stream_addon_op = None;
+        self.requests_stream_addon_request_id = None;
+        self.requests_stream_addon_restored = false;
+        self.requests_stream_addon_error = None;
         self.requests = MediaRequestsState::default();
         self.requests_notice = None;
         self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
@@ -9248,11 +9363,6 @@ impl KattriApp {
         self.requests_last_load = None;
         self.requests_pending.clear();
         self.requests_mutations.clear();
-        self.remote_play_item = None;
-        self.apply_connection_status(ConnectionStatus::Connecting {
-            message: message.into(),
-        });
-        request_id
     }
 
     pub(crate) fn retry_items(&mut self) {
@@ -9630,7 +9740,6 @@ impl KattriApp {
         self.requests.set_service(Service::Seerr, false);
         self.requests.set_service(Service::Radarr, false);
         self.requests.set_service(Service::Sonarr, false);
-        self.requests.set_stream_addon(false);
         if let Some(worker) = &self.worker {
             let _ = worker.configure_media_requests(request_id, config);
         }
@@ -9829,11 +9938,18 @@ impl KattriApp {
             manifest_url: url,
             allow_insecure_remote_http: false,
         });
-        if config.is_none() {
-            self.requests.set_stream_addon(false);
-        }
-        if let Some(worker) = &self.worker {
-            let _ = worker.configure_stream_addon(config);
+        self.requests.set_stream_addon(false);
+        let request_id = self.allocate_request_id();
+        self.requests_stream_addon_request_id = None;
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.configure_stream_addon(request_id, config).is_ok())
+        {
+            self.requests_stream_addon_request_id = Some(request_id);
+        } else {
+            self.requests_stream_addon_error =
+                Some("Could not update the stream addon worker.".into());
         }
     }
 
@@ -16459,9 +16575,45 @@ impl KattriApp {
         }
     }
 
+    fn reset_ambient_artwork(&mut self) {
+        self.home_ambient_backdrops.clear();
+        self.home_ambient_requests.clear();
+        self.home_ambient_failures.clear();
+        self.hovered_backdrop_id = None;
+        self.ambient_backdrop = Default::default();
+        self.cached_ambient_backdrop = None;
+        self.cached_ambient_request = None;
+        self.cached_ambient_attempted = false;
+    }
+
+    fn ambient_cache_file(&self) -> Option<String> {
+        if !matches!(self.connection, ConnectionStatus::Connected) {
+            return None;
+        }
+        // Never read the legacy shared image. A local profile may use multiple accounts.
+        let (server, profile) = self.profile_record_scope()?;
+        let user = canonical_home_guid(self.current_user_id.as_deref()?)?;
+        Some(format!("ambient-{server}-{user}-{profile}.png"))
+    }
+
+    fn ambient_cache_path(&self) -> Option<PathBuf> {
+        let file = self.ambient_cache_file()?;
+        Some(
+            kattri_platform::app_dirs::AppDirs::get()?
+                .cache_dir()
+                .join(file),
+        )
+    }
+
+    const AMBIENT_CACHE_LIMIT: usize = 24;
+
     fn request_ambient_backdrop_id(&mut self, item_id: &str) {
-        if self.home_ambient_backdrops.contains_key(item_id)
-            || self.home_ambient_attempted.contains(item_id)
+        if self
+            .home_ambient_backdrops
+            .iter()
+            .any(|(id, _)| id == item_id)
+            || self.home_ambient_failures.iter().any(|id| id == item_id)
+            || self.home_ambient_requests.len() >= Self::AMBIENT_CACHE_LIMIT
             || self
                 .home_ambient_requests
                 .values()
@@ -16469,17 +16621,12 @@ impl KattriApp {
         {
             return;
         }
-        if self.home_ambient_backdrops.len() > 24 {
-            self.home_ambient_backdrops.clear();
-            self.home_ambient_attempted.clear();
-        }
         let request_id = self.allocate_request_id();
         if self.worker.as_ref().is_some_and(|worker| {
             worker
                 .get_ambient_backdrop_artwork(request_id, item_id.to_owned())
                 .is_ok()
         }) {
-            self.home_ambient_attempted.insert(item_id.to_owned());
             self.home_ambient_requests
                 .insert(request_id, item_id.to_owned());
         }
@@ -16509,8 +16656,6 @@ impl KattriApp {
             self.home_hero_backdrops
                 .retain(|id, _| keep.contains(id.as_str()));
             self.home_hero_colors
-                .retain(|id, _| keep.contains(id.as_str()));
-            self.home_ambient_backdrops
                 .retain(|id, _| keep.contains(id.as_str()));
         }
         for candidate_id in candidate_ids {
@@ -16573,29 +16718,6 @@ impl KattriApp {
             .or_else(|| self.hovered_backdrop_id.clone())
             .unwrap_or(item_id);
         self.request_ambient_backdrop_id(&ambient_target);
-        let ambient_loaded = self.home_ambient_backdrops.contains_key(&ambient_target)
-            || self
-                .home_ambient_backdrop
-                .as_ref()
-                .is_some_and(|(shown, _)| *shown == ambient_target);
-        let ambient_requested = self
-            .home_ambient_request
-            .as_ref()
-            .is_some_and(|(_, wanted)| *wanted == ambient_target)
-            || self
-                .home_ambient_requests
-                .values()
-                .any(|wanted| wanted == &ambient_target);
-        if !ambient_loaded && !ambient_requested {
-            let request_id = self.allocate_request_id();
-            if self.worker.as_ref().is_some_and(|worker| {
-                worker
-                    .get_ambient_backdrop_artwork(request_id, ambient_target.clone())
-                    .is_ok()
-            }) {
-                self.home_ambient_request = Some((request_id, ambient_target));
-            }
-        }
     }
 
     pub(crate) fn request_character_avatar_pack(&mut self, pack: &str) {
@@ -16622,12 +16744,10 @@ impl KattriApp {
         if self.cached_ambient_backdrop.is_some() || self.cached_ambient_attempted {
             return;
         }
-        self.cached_ambient_attempted = true;
-        let Some(path) = kattri_platform::app_dirs::AppDirs::get()
-            .map(|dirs| dirs.cache_dir().join("last_ambient.png"))
-        else {
+        let Some(path) = self.ambient_cache_path() else {
             return;
         };
+        self.cached_ambient_attempted = true;
         if !path.is_file() {
             return;
         }
@@ -16732,24 +16852,23 @@ impl KattriApp {
                 if let Some(id) = target.item_id {
                     let exact = self
                         .home_ambient_backdrops
-                        .get(id)
-                        .or_else(|| {
-                            self.home_ambient_backdrop
-                                .as_ref()
-                                .filter(|(shown, _)| shown == id)
-                                .map(|(_, texture)| texture)
-                        })
+                        .iter()
+                        .find(|(shown, _)| shown == id)
+                        .map(|(_, texture)| texture)
                         .or_else(|| self.home_hero_backdrops.get(id))
                         .map(sized_texture);
                     if exact.is_some() || target.strict {
                         return exact;
                     }
                 }
-                if page == AmbientPageKind::Utility {
+                if matches!(
+                    page,
+                    AmbientPageKind::Utility | AmbientPageKind::Disconnected
+                ) {
                     return None;
                 }
-                self.home_ambient_backdrop
-                    .as_ref()
+                self.home_ambient_backdrops
+                    .back()
                     .map(|(_, texture)| sized_texture(texture))
                     .or_else(|| self.home.hero_artwork())
                     .or_else(|| self.cached_ambient_backdrop.as_ref().map(sized_texture))
@@ -16772,7 +16891,12 @@ impl KattriApp {
         }
         if self.worker.as_ref().is_some_and(|worker| {
             worker
-                .get_logo_artwork(item_id.to_owned(), logo_target_id.to_owned(), image_tag)
+                .get_logo_artwork(
+                    self.connection_generation(),
+                    item_id.to_owned(),
+                    logo_target_id.to_owned(),
+                    image_tag,
+                )
                 .is_ok()
         }) {
             self.item_logo_attempted.insert(item_id.to_owned());
@@ -17865,7 +17989,7 @@ impl KattriApp {
     }
 
     fn clear_connection(&mut self) {
-        self.stream_launch = StreamLaunch::Idle;
+        self.reset_ambient_artwork();
         // End the session generation: any in-flight result from it is now stale.
         let _ = self.reduce_session(SessionEvent::SignOut);
         if let Some(linked) = self.linked.as_mut() {
@@ -18010,18 +18134,7 @@ impl KattriApp {
         self.linked_handoff.cancel();
         self.sync_play_ui = crate::ui::syncplay::SyncPlayScreenState::default();
         self.devices.reset();
-        self.requests = MediaRequestsState::default();
-        self.requests_notice = None;
-        self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
-        self.requests_config_request_id = None;
-        self.requests_credential_generation = self.requests_credential_generation.wrapping_add(1);
-        self.requests_pending_service_ops.clear();
-        self.requests_pending_restore = None;
-        self.requests_service_errors.clear();
-        self.requests_services_restored = false;
-        self.requests_last_load = None;
-        self.requests_pending.clear();
-        self.requests_mutations.clear();
+        self.reset_requests_session();
         self.remote_play_item = None;
         self.apply_connection_status(ConnectionStatus::Disconnected { error: None });
     }
@@ -19377,17 +19490,27 @@ impl KattriApp {
                 WorkerEvent::DownloadsUpdated { rows, .. } => self.downloads.apply_rows(rows),
                 WorkerEvent::MediaRequests { event } => self.apply_media_requests_event(event),
                 WorkerEvent::ExternalArtworkLoaded {
+                    generation,
                     key,
                     width,
                     height,
                     rgba,
-                } => {
+                } if generation == self.requests_config_generation => {
                     self.requests.store_artwork(ctx, key, width, height, rgba);
                 }
-                WorkerEvent::ExternalArtworkFailed { key } => {
+                WorkerEvent::ExternalArtworkFailed { generation, key }
+                    if generation == self.requests_config_generation =>
+                {
                     self.requests.record_artwork_failure(&key);
                 }
-                WorkerEvent::StreamAddonConfigured { configured } => {
+                WorkerEvent::StreamAddonConfigured {
+                    request_id,
+                    configured,
+                } => {
+                    if self.requests_stream_addon_request_id != Some(request_id) {
+                        continue;
+                    }
+                    self.requests_stream_addon_request_id = None;
                     self.requests.set_stream_addon(configured);
                 }
                 WorkerEvent::ExternalStreamReady {
@@ -19429,7 +19552,6 @@ impl KattriApp {
                         .set_service(Service::Radarr, services.radarr());
                     self.requests
                         .set_service(Service::Sonarr, services.sonarr());
-                    self.requests.set_stream_addon(services.stream_addon());
                     // Replies issued for the previous client set are stale.
                     self.requests_last_load = None;
                     self.requests_pending.clear();
@@ -20009,12 +20131,12 @@ impl KattriApp {
                     self.pump_episode_thumbnails();
                 }
                 WorkerEvent::LogoArtworkLoaded {
+                    generation,
                     item_id,
                     width,
                     height,
                     rgba,
-                    ..
-                } => {
+                } if generation == self.connection_generation() => {
                     if self.item_logos.len() >= 24 {
                         self.item_logos.clear();
                         self.item_logo_attempted.clear();
@@ -20068,13 +20190,7 @@ impl KattriApp {
                     width,
                     height,
                     rgba,
-                } if self.home_ambient_requests.get(&request_id) == Some(&item_id)
-                    || self.home_ambient_request.as_ref().is_some_and(
-                        |(wanted_request, wanted_item)| {
-                            *wanted_request == request_id && *wanted_item == item_id
-                        },
-                    ) =>
-                {
+                } if self.home_ambient_requests.get(&request_id) == Some(&item_id) => {
                     self.home_ambient_requests.remove(&request_id);
                     let color_image = egui::ColorImage::from_rgba_unmultiplied(
                         [width as usize, height as usize],
@@ -20085,17 +20201,18 @@ impl KattriApp {
                         color_image,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.cached_ambient_backdrop = Some(texture.clone());
-                    if let (Some(worker), Some(path)) = (
-                        self.worker.as_ref(),
-                        kattri_platform::app_dirs::AppDirs::get()
-                            .map(|dirs| dirs.cache_dir().join("last_ambient.png")),
-                    ) {
+                    self.cached_ambient_request = None;
+                    self.cached_ambient_attempted = true;
+                    self.cached_ambient_backdrop = None;
+                    if let (Some(worker), Some(path)) =
+                        (self.worker.as_ref(), self.ambient_cache_path())
+                    {
                         let _ = worker.save_cached_ambient(path, width, height, rgba);
                     }
-                    self.home_ambient_backdrops
-                        .insert(item_id.clone(), texture.clone());
-                    self.home_ambient_backdrop = Some((item_id, texture));
+                    if self.home_ambient_backdrops.len() >= Self::AMBIENT_CACHE_LIMIT {
+                        self.home_ambient_backdrops.pop_front();
+                    }
+                    self.home_ambient_backdrops.push_back((item_id, texture));
                 }
                 WorkerEvent::BackdropArtworkUnavailable {
                     request_id,
@@ -20106,6 +20223,10 @@ impl KattriApp {
                     item_id,
                 } if self.home_ambient_requests.get(&request_id) == Some(&item_id) => {
                     self.home_ambient_requests.remove(&request_id);
+                    if self.home_ambient_failures.len() >= Self::AMBIENT_CACHE_LIMIT {
+                        self.home_ambient_failures.pop_front();
+                    }
+                    self.home_ambient_failures.push_back(item_id);
                 }
                 WorkerEvent::BackdropArtworkUnavailable {
                     request_id,
@@ -22764,6 +22885,31 @@ mod home_navigation_tests {
     fn cleanup(directory: &std::path::Path, app: KattriApp) {
         drop(app);
         std::fs::remove_dir_all(directory).expect("remove the test-owned settings directory");
+    }
+
+    #[test]
+    fn ambient_cache_requires_a_signed_in_server_user_and_profile() {
+        let (directory, mut app) = app_with_scoped_settings();
+        app.current_user_id = Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+        assert!(app.ambient_cache_file().is_none());
+        app.connection = super::ConnectionStatus::Connected;
+        let first = app.ambient_cache_file().unwrap();
+        app.current_user_id = Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+        let other_user = app.ambient_cache_file().unwrap();
+        assert_ne!(other_user, first);
+        app.server.as_mut().unwrap().id = Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+        let other_server = app.ambient_cache_file().unwrap();
+        assert_ne!(other_server, other_user);
+        app.settings
+            .profile_store_mut()
+            .unwrap()
+            .create("kids")
+            .unwrap();
+        app.settings = SettingsState::open(Some(&directory), Some("kids"));
+        assert_ne!(app.ambient_cache_file().unwrap(), other_server);
+        app.current_user_id = Some("../invalid".into());
+        assert!(app.ambient_cache_file().is_none());
+        cleanup(&directory, app);
     }
 
     #[test]
@@ -31147,6 +31293,70 @@ mod requests_load_tests {
         app.submit_media_requests(vec![action.clone()]);
         app.submit_media_requests(vec![action]);
         assert_eq!(app.requests_mutations.len(), 1);
+    }
+
+    #[test]
+    fn stream_addon_rejects_earlier_replies_and_resets_on_connection_changes() {
+        let ctx = egui::Context::default();
+        let (worker, tx) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        for reconnect in [false, true] {
+            app.push_stream_addon_to_worker(Some(zeroize::Zeroizing::new(
+                "https://example.invalid".into(),
+            )));
+            let request_id = app.requests_stream_addon_request_id.unwrap();
+            app.requests_stream_addon_restored = true;
+            app.requests_stream_addon_op = Some((
+                5,
+                app.requests_credential_generation,
+                "fixture".into(),
+                StreamAddonKeyringOp::Get,
+            ));
+            app.requests_stream_addon_error = Some("old".into());
+            app.stream_launch = StreamLaunch::Waiting(6);
+            if reconnect {
+                app.begin_connection("Reconnecting");
+            } else {
+                app.clear_connection();
+            }
+            tx.try_send(WorkerEvent::StreamAddonConfigured {
+                request_id,
+                configured: true,
+            })
+            .unwrap();
+            app.receive_worker_events(&ctx);
+            assert!(!app.requests.services().stream_addon_configured());
+            assert!(!app.requests_stream_addon_restored);
+            assert!(!app.stream_addon_busy());
+            assert!(app.stream_addon_error().is_none());
+            assert!(matches!(app.stream_launch, StreamLaunch::Idle));
+        }
+    }
+
+    #[test]
+    fn restoring_media_services_preserves_the_independently_configured_addon() {
+        let ctx = egui::Context::default();
+        let (worker, tx) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.push_stream_addon_to_worker(Some(zeroize::Zeroizing::new(
+            "https://example.invalid".into(),
+        )));
+        tx.try_send(WorkerEvent::StreamAddonConfigured {
+            request_id: app.requests_stream_addon_request_id.unwrap(),
+            configured: true,
+        })
+        .unwrap();
+        app.receive_worker_events(&ctx);
+        assert!(app.requests.services().stream_addon_configured());
+        app.configure_media_requests(MediaRequestsConfig::default());
+        tx.try_send(WorkerEvent::MediaRequestsConfigured {
+            request_id: app.requests_config_request_id.unwrap(),
+            services: ConfiguredServices::new(true, false, false),
+        })
+        .unwrap();
+        app.receive_worker_events(&ctx);
+        assert!(app.requests.services().configured(Service::Seerr));
+        assert!(app.requests.services().stream_addon_configured());
     }
 
     #[test]

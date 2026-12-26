@@ -77,10 +77,6 @@ impl ConfiguredServices {
         self.sonarr
     }
 
-    pub(crate) const fn stream_addon(self) -> bool {
-        self.stream_addon
-    }
-
     const fn has(self, service: MediaRequestsService) -> bool {
         match service {
             MediaRequestsService::Seerr => self.seerr,
@@ -753,7 +749,6 @@ pub(crate) struct MediaRequestsConfig {
     pub(crate) seerr: Option<ServiceAccess>,
     pub(crate) radarr: Option<ServiceAccess>,
     pub(crate) sonarr: Option<ServiceAccess>,
-    pub(crate) stream_addon: Option<StreamAddonAccess>,
 }
 
 /// The clients owned by the API worker thread.
@@ -762,7 +757,6 @@ pub(crate) struct MediaRequestsServices {
     seerr: Option<SeerrClient>,
     radarr: Option<RadarrClient>,
     sonarr: Option<SonarrClient>,
-    stream_addon: Option<StreamAddonClient>,
 }
 
 impl MediaRequestsServices {
@@ -774,9 +768,6 @@ impl MediaRequestsServices {
         self.seerr = config.seerr.and_then(|access| access.seerr_client().ok());
         self.radarr = config.radarr.and_then(|access| access.radarr_client().ok());
         self.sonarr = config.sonarr.and_then(|access| access.sonarr_client().ok());
-        self.stream_addon = config
-            .stream_addon
-            .and_then(|access| access.stream_addon_client().ok());
         self.configured()
     }
 
@@ -786,15 +777,6 @@ impl MediaRequestsServices {
             self.radarr.is_some(),
             self.sonarr.is_some(),
         )
-        .with_stream_addon(self.stream_addon.is_some())
-    }
-
-    fn stream_addon(&self) -> Result<&StreamAddonClient, MediaRequestsError> {
-        self.stream_addon
-            .as_ref()
-            .ok_or(MediaRequestsError::NotConfigured(
-                MediaRequestsService::StreamAddon,
-            ))
     }
 
     fn seerr(&self) -> Result<&SeerrClient, MediaRequestsError> {
@@ -1014,10 +996,9 @@ async fn run(
             season,
             episode,
         } => {
-            let client = match stream_addon {
-                Some(client) => client,
-                None => services.stream_addon()?,
-            };
+            let client = stream_addon.ok_or(MediaRequestsError::NotConfigured(
+                MediaRequestsService::StreamAddon,
+            ))?;
             let streams = match media_type {
                 StreamMediaType::Movie => client.fetch_movie_streams(&imdb_id).await?,
                 StreamMediaType::Series => {

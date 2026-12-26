@@ -2883,7 +2883,10 @@ fn requests_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     // Drain any bounded TMDB/MediaCover artwork fetches queued by the view.
     for (key, url) in app.requests.take_artwork_requests() {
         if let Some(worker) = &app.worker {
-            if worker.load_external_artwork(key.clone(), url).is_err() {
+            if worker
+                .load_external_artwork(app.requests_config_generation, key.clone(), url)
+                .is_err()
+            {
                 app.requests.record_artwork_failure(&key);
             }
         } else {

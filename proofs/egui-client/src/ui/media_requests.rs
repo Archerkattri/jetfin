@@ -1109,6 +1109,11 @@ impl MediaRequestsState {
         self.artwork.take_pending()
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_artwork_for_test(&self, key: &str) -> bool {
+        self.artwork.textures.contains_key(key)
+    }
+
     pub(crate) fn store_artwork(
         &mut self,
         ctx: &egui::Context,

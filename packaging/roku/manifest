@@ -1,7 +1,7 @@
 title=Jetfin
 major_version=1
 minor_version=0
-build_version=13
+build_version=14
 ui_resolutions=fhd
 supports_input_launch=1
 mm_icon_focus_fhd=pkg:/images/icon-fhd.png

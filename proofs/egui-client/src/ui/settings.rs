@@ -1920,8 +1920,9 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                  stream source. Stored exclusively in the OS keyring.",
                 12.0,
             );
-            let stream_addon_id = egui::Id::unique(("svc_conn_stream_addon_url",));
-            let stream_addon_err_id = egui::Id::unique(("svc_conn_stream_addon_err",));
+            let stream_addon_id =
+                egui::Id::unique(("svc_conn_stream_addon_url", app.connection_generation()));
+            let stream_addon_err_id = stream_addon_id.with("error");
             let mut stream_addon_url = ui
                 .data(|data| data.get_temp::<zeroize::Zeroizing<String>>(stream_addon_id))
                 .unwrap_or_default();
@@ -1937,10 +1938,9 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     .add_enabled(!stream_addon_busy, egui::Button::new("Save addon"))
                     .clicked()
                 {
-                    let raw = stream_addon_url.trim().to_owned();
-                    match app.save_stream_addon(&raw) {
+                    match app.save_stream_addon(&stream_addon_url) {
                         Ok(()) => {
-                            stream_addon_url.clear();
+                            stream_addon_url = Default::default();
                             ui.data_mut(|data| data.remove::<String>(stream_addon_err_id));
                         }
                         Err(err) => {

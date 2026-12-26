@@ -456,7 +456,6 @@ pub const PLAYLISTS_BUTTON_MOVE_UP: &str = "playlists.button.move_up";
 pub const PLAYLISTS_BUTTON_MOVE_DOWN: &str = "playlists.button.move_down";
 pub const PLAYLISTS_BUTTON_REMOVE: &str = "playlists.button.remove";
 pub const PLAYLISTS_NOUN_ENTRIES: &str = "playlists.noun.entries";
-pub const PLAYLISTS_CARD_COUNT: &str = "playlists.card.count";
 pub const PLAYLISTS_A11Y_OPEN: &str = "playlists.a11y.open";
 pub const PLAYLISTS_A11Y_SELECT_TO_ADD: &str = "playlists.a11y.select_to_add";
 pub const PLAYLISTS_A11Y_MOVE_UP: &str = "playlists.a11y.move_up";
@@ -1588,7 +1587,6 @@ pub const ALL: &[&str] = &[
     PLAYLISTS_BUTTON_MOVE_DOWN,
     PLAYLISTS_BUTTON_REMOVE,
     PLAYLISTS_NOUN_ENTRIES,
-    PLAYLISTS_CARD_COUNT,
     PLAYLISTS_A11Y_OPEN,
     PLAYLISTS_A11Y_SELECT_TO_ADD,
     PLAYLISTS_A11Y_MOVE_UP,
