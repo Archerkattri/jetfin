@@ -35,7 +35,7 @@ Target version for changes after the published desktop `v1.0.13` tag (`3a47650`,
 
 ### Not yet provisioned or validated
 
-- Coordinated version bump of `Cargo.toml` / `Cargo.lock` to `1.0.14` waits for the release cut so the paused Roku manifest check (`packaging/roku/manifest` at `1.0.13`) stays green.
+- Workspace version bumped to **`1.0.14`** (`Cargo.toml`, `Cargo.lock`, and local `packaging/roku/manifest`).
 - Physical Android TV, Fire TV, and Roku hardware, audible playback, and real-server write workflows remain unvalidated.
 - Fresh idle-CPU re-measurement on Linux software GL (comparing `present` paint guard + 1000 ms redraw interval), Windows first-frame latency/presentation and packaged isolated memory soak, Android TV idle-emulator playback seek/stop/resume (`DEVICE_IN_USE` held by another session during this audit), and macOS interactive playback check remain pending.
 - Production Android release keystore and `v1.0.14` publication remain unprovisioned.
