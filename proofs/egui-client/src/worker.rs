@@ -8787,7 +8787,7 @@ fn start_external_stream_relay(
         raw_url.trim().to_owned(),
         source_headers,
     );
-    jellyfin_playback_relay::start_relay(&origin, source_request)
+    jellyfin_playback_relay::start_external_relay(&origin, source_request)
         .map_err(|_| "Could not start the local playback relay for this stream.")
 }
 

@@ -92,13 +92,17 @@ fn select_platform_asset_url(
         ("macos", "aarch64" | "x86_64") => &["-macos-universal.dmg", "-universal.pkg", ".pkg"],
         ("linux", "x86_64") => &[
             "-linux-x64.AppImage",
+            "_amd64.deb",
             "-amd64.deb",
+            ".x86_64.rpm",
             "-x86_64.rpm",
             "-linux-x64.flatpak",
         ],
         ("linux", "aarch64") => &[
             "-linux-arm64.AppImage",
+            "_arm64.deb",
             "-arm64.deb",
+            ".aarch64.rpm",
             "-aarch64.rpm",
             "-linux-arm64.flatpak",
         ],
@@ -883,5 +887,40 @@ mod tests {
                 Err(ReleaseCheckError::InvalidResponse)
             );
         }
+    }
+
+    #[test]
+    fn selects_published_linux_deb_and_rpm_filenames() {
+        let deb_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri_1.0.13-1_amd64.deb";
+        let deb_sha_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri_1.0.13-1_amd64.deb.sha256";
+        let deb_assets = [
+            GithubReleaseAsset {
+                name: "kattri_1.0.13-1_amd64.deb".to_owned(),
+                browser_download_url: deb_url.to_owned(),
+            },
+            GithubReleaseAsset {
+                name: "kattri_1.0.13-1_amd64.deb.sha256".to_owned(),
+                browser_download_url: deb_sha_url.to_owned(),
+            },
+        ];
+        let (url, sha) = select_platform_asset_url(&deb_assets, "linux", "x86_64");
+        assert_eq!(url.as_deref(), Some(deb_url));
+        assert_eq!(sha.as_deref(), Some(deb_sha_url));
+
+        let rpm_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-1.x86_64.rpm";
+        let rpm_sha_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/kattri-1.0.13-1.x86_64.rpm.sha256";
+        let rpm_assets = [
+            GithubReleaseAsset {
+                name: "kattri-1.0.13-1.x86_64.rpm".to_owned(),
+                browser_download_url: rpm_url.to_owned(),
+            },
+            GithubReleaseAsset {
+                name: "kattri-1.0.13-1.x86_64.rpm.sha256".to_owned(),
+                browser_download_url: rpm_sha_url.to_owned(),
+            },
+        ];
+        let (url, sha) = select_platform_asset_url(&rpm_assets, "linux", "x86_64");
+        assert_eq!(url.as_deref(), Some(rpm_url));
+        assert_eq!(sha.as_deref(), Some(rpm_sha_url));
     }
 }

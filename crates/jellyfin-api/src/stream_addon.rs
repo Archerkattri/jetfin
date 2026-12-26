@@ -134,15 +134,24 @@ pub struct StreamAddonManifest {
 }
 
 /// Optional proxy header hints returned by an addon for HTTP streams.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct StreamAddonProxyHeaders {
     pub request: BTreeMap<String, String>,
     pub response: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for StreamAddonProxyHeaders {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamAddonProxyHeaders")
+            .field("request_count", &self.request.len())
+            .field("response_count", &self.response.len())
+            .finish()
+    }
+}
+
 /// Optional playback behavior hints for one stream entry.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StreamAddonBehaviorHints {
     pub not_web_ready: bool,
@@ -150,6 +159,18 @@ pub struct StreamAddonBehaviorHints {
     pub video_size: Option<u64>,
     pub binge_group: Option<String>,
     pub proxy_headers: Option<StreamAddonProxyHeaders>,
+}
+
+impl fmt::Debug for StreamAddonBehaviorHints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamAddonBehaviorHints")
+            .field("not_web_ready", &self.not_web_ready)
+            .field("has_filename", &self.filename.is_some())
+            .field("video_size", &self.video_size)
+            .field("has_binge_group", &self.binge_group.is_some())
+            .field("proxy_headers", &self.proxy_headers)
+            .finish()
+    }
 }
 
 /// One stream option returned by a stream addon.
@@ -471,5 +492,26 @@ mod tests {
             Err(StreamAddonError::HttpStatus(503))
         ));
         err_task.abort();
+    }
+
+    #[test]
+    fn nested_behavior_hints_and_proxy_headers_redact_debug() {
+        let mut request = BTreeMap::new();
+        request.insert("Authorization".to_owned(), "Bearer top-secret".to_owned());
+        let hints = StreamAddonBehaviorHints {
+            not_web_ready: false,
+            filename: Some("secret-release.mkv".to_owned()),
+            video_size: Some(42),
+            binge_group: Some("group-secret".to_owned()),
+            proxy_headers: Some(StreamAddonProxyHeaders {
+                request,
+                response: BTreeMap::new(),
+            }),
+        };
+        let formatted = format!("{hints:?}");
+        assert!(!formatted.contains("top-secret"));
+        assert!(!formatted.contains("secret-release.mkv"));
+        assert!(!formatted.contains("group-secret"));
+        assert!(formatted.contains("request_count: 1"));
     }
 }

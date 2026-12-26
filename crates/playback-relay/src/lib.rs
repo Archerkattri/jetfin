@@ -230,11 +230,33 @@ pub fn start_relay(
     start_relay_with_client(allowed_server_origin, source_request, None)
 }
 
+/// Start one isolated relay for an external (non-Jellyfin) playback source.
+///
+/// Enforces the same origin binding, header sanitization, forbidden-header
+/// refusal, and loopback capability URL as [`start_relay`], but does not
+/// require a Jellyfin `Authorization` header. Never pass Jellyfin session
+/// credentials to this entry point.
+pub fn start_external_relay(
+    allowed_source_origin: &str,
+    source_request: PlaybackSourceRequest,
+) -> Result<(RelayPlaybackUrl, RelayHandle), RelayError> {
+    start_relay_inner(allowed_source_origin, source_request, None, false)
+}
+
 /// Start one isolated relay, optionally reusing a pre-built [`HttpClient`].
 pub fn start_relay_with_client(
     allowed_server_origin: &str,
     source_request: PlaybackSourceRequest,
     http: Option<HttpClient>,
+) -> Result<(RelayPlaybackUrl, RelayHandle), RelayError> {
+    start_relay_inner(allowed_server_origin, source_request, http, true)
+}
+
+fn start_relay_inner(
+    allowed_server_origin: &str,
+    source_request: PlaybackSourceRequest,
+    http: Option<HttpClient>,
+    require_authorization: bool,
 ) -> Result<(RelayPlaybackUrl, RelayHandle), RelayError> {
     let allowed_origin = parse_allowed_origin(allowed_server_origin)?;
 
@@ -244,7 +266,7 @@ pub fn start_relay_with_client(
     validate_upstream_url(&parsed_source_url, &allowed_origin)
         .map_err(|_| RelayError::InvalidSource)?;
     let secret_source_url = SecretUrl::from_url(parsed_source_url);
-    let secret_headers = validate_source_headers(source_headers)?;
+    let secret_headers = validate_source_headers(source_headers, require_authorization)?;
 
     let mut aliases = AliasTable::default();
     let initial_resource_id = aliases.insert_initial(secret_source_url)?;
@@ -971,6 +993,7 @@ fn upstream_request_headers(
 
 fn validate_source_headers(
     headers: Vec<PlaybackSourceHeader>,
+    require_authorization: bool,
 ) -> Result<Vec<SecretHeader>, RelayError> {
     if headers.len() > MAX_SOURCE_HEADER_COUNT {
         return Err(RelayError::InvalidSourceHeader);
@@ -1005,7 +1028,7 @@ fn validate_source_headers(
             value: Zeroizing::new(raw_value.to_owned()),
         });
     }
-    if !has_authorization {
+    if require_authorization && !has_authorization {
         return Err(RelayError::InvalidSourceHeader);
     }
     Ok(result)
@@ -2989,5 +3012,34 @@ mod tests {
         )
         .expect("start relay with shared client");
         handle.shutdown().expect("relay should stop cleanly");
+    }
+
+    #[test]
+    fn external_relay_allows_headerless_and_user_agent_only_while_jellyfin_requires_auth() {
+        let loopback = PlaybackSourceRequest::from_external(
+            "http://127.0.0.1:41234/stream/0".to_owned(),
+            vec![],
+        );
+        let (_, handle) = start_external_relay("http://127.0.0.1:41234", loopback)
+            .expect("headerless loopback external stream should start");
+        handle.shutdown().expect("relay should stop cleanly");
+
+        let https_ua = PlaybackSourceRequest::from_external(
+            "https://cdn.example.com/movie.mp4".to_owned(),
+            vec![("User-Agent".to_owned(), "JetfinTest/1.0".to_owned())],
+        );
+        let (_, handle) = start_external_relay("https://cdn.example.com", https_ua)
+            .expect("user-agent-only external stream should start");
+        handle.shutdown().expect("relay should stop cleanly");
+
+        // Jellyfin's authenticated relay path must continue rejecting headerless requests.
+        let missing_auth = PlaybackSourceRequest::from_external(
+            "http://127.0.0.1:41234/stream/0".to_owned(),
+            vec![],
+        );
+        assert!(matches!(
+            start_relay("http://127.0.0.1:41234", missing_auth),
+            Err(RelayError::InvalidSourceHeader)
+        ));
     }
 }

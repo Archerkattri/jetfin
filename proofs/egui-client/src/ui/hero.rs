@@ -18,7 +18,7 @@ const BUTTON_GAP: f32 = 12.0;
 const TEXT_MAX_W: f32 = 620.0;
 /// Progress-bar redraw cadence while a hero rotation is in flight. Rotation itself is
 /// scheduled separately by the caller at the exact deadline; this only advances the bar.
-const ROTATION_PROGRESS_REDRAW: std::time::Duration = std::time::Duration::from_millis(250);
+const ROTATION_PROGRESS_REDRAW: std::time::Duration = std::time::Duration::from_millis(1000);
 
 #[derive(Clone, Copy)]
 struct HeroLayout {

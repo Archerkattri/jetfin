@@ -4,34 +4,41 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.13 - unreleased (2026-12-25)
+## 1.0.14 - unreleased (2026-12-25)
+
+Target version for changes after the published desktop `v1.0.13` tag (`3a47650`, published 2026-12-23 UTC).
 
 ### Added
 
-- Android TV launch theme (`@style/JetfinTheme`), expanded `android:configChanges`, updated 1.0.13 packaging metadata and Fastlane changelog (`1000013.txt`), and Android TV build verification tests.
+- Android TV launch theme (`@style/JetfinTheme`), expanded `android:configChanges`, updated packaging metadata and Fastlane changelog (`1000013.txt`), and Android TV build verification tests.
 - Android 12+ `NotoNaskhArabic-Regular.ttf` fallback font candidate in `proofs/egui-client/src/theme.rs` so Arabic titles render on API 36 Android TV images.
 - Roku SceneGraph channel updates (paused; kept local and uncommitted): Jetfin Dark visual polish, rounded capsule pills, Live TV/DVR, Devices/Play On, People, Playlists, Display/Playback settings, and read-only admin Dashboard.
 
+### Security
+
+- Redacted nested `Debug` output on `StreamAddonProxyHeaders` and `StreamAddonBehaviorHints` (`crates/jellyfin-api/src/stream_addon.rs`) so proxy header secrets and filenames cannot leak through debug formatting.
+
 ### Fixed
 
+- Separated external-source relay startup (`jellyfin_playback_relay::start_external_relay`) from Jellyfin's authenticated `start_relay` path (`crates/playback-relay/src/lib.rs`, `proofs/egui-client/src/worker.rs`) so headerless/User-Agent-only external and embedded torrent streams open while authenticated Jellyfin playback still requires `Authorization`.
+- Linux updater fallback asset matching (`proofs/egui-client/src/worker/release_check.rs`) now recognizes the published `_amd64.deb` / `.x86_64.rpm` (and `_arm64.deb` / `.aarch64.rpm`) filename patterns alongside the existing hyphenated patterns.
+- Reduced Home hero rotation progress redraw frequency (`ROTATION_PROGRESS_REDRAW`: 250 ms → 1000 ms in `proofs/egui-client/src/ui/hero.rs`) to lower idle repaint CPU load under software rendering.
 - Android TV fixed 10-foot TV mode: `toggle_tv_mode` keeps TV mode active on Android and hides the desktop-mode toggle in the profile menu.
 - Android TV on-screen keyboard dock height and bottom overscan reservation (`proofs/egui-gl-host/src/tv_keyboard.rs`), with a regression test covering 1280x720, 1280x640, and 960x360 TV layouts.
 - X11 shutdown texture-delta panic fix (`finish_without_painter` in `proofs/egui-gl-host/src/host.rs`) discarding unapplied `epaint` texture deltas when a queued redraw runs after painter teardown, with a regression test.
 - Cleared all four Android-target-only compiler warnings (`unused_imports` / `dead_code`) in `settings_media.rs`, `release_check.rs`, and `report_handoff.rs`.
 
-### Verified (local, unreleased)
-
-- `cargo fmt --all -- --check`: passed.
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed (zero warnings).
-- `python packaging/android-tv/test_build.py`: 11/11 passed.
-- Android target `cargo check`: zero warnings; warning-clean ARM64 dev APK (`EA7F4AF4…52AC`) verified on T3 `emulator-5554` for saved-server sign-in, Home, `libmpv` playback, and byte-identical paused frames (no `org.jetfin.tv` fatal errors in logcat).
-- Host tests (`-j 1`): `jellyfin-egui-client` 1,192 passed, `egui-gl-host-proof` 282 passed; affected-crate run 1,838 passed.
-
 ### Not yet provisioned or validated
 
+- Version bump in `Cargo.toml` / `Cargo.lock` to `1.0.14` pending release cut and `NOTICE` / `THIRD_PARTY_LICENSES.md` regeneration.
+- Multi-file episode selection ambiguity in `start_torrent_stream` (`file_idx: None`) remains open pending UI file-picker work.
 - Physical Android TV, Fire TV, and Roku hardware, audible playback, and real-server write workflows remain unvalidated.
-- Linux idle RSS check and macOS interactive playback check remain pending; Linux host is offline.
-- Production Android release keystore, desktop code-signing certificates, macOS notarization secrets, and `v1.0.13` publication remain unprovisioned. Release decision remains HOLD.
+- Fresh idle-CPU re-measurement on Linux software GL, Android TV `EA7F4AF4…` seek/stop/resume on an uncontested emulator, and macOS interactive playback check remain pending.
+- Production Android release keystore and `v1.0.14` publication remain unprovisioned.
+
+## 1.0.13 - published desktop release (2026-12-23 UTC, tag `3a47650`)
+
+Desktop release published on GitHub (`v1.0.13`, 23 assets, no Android APK). Historical unreleased notes from 2026-12-17 follow below for provenance.
 
 ## 1.0.12 - unreleased hardening (2026-12-17)
 
