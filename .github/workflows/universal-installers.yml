@@ -52,7 +52,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
       - name: Fetch the pinned libmpv
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/libmpv/fetch.ps1 -Platform windows-x64
+        shell: pwsh
+        run: ./packaging/libmpv/fetch.ps1 -Platform windows-x64
       - name: Build the release executable
         run: cargo build --release --locked -p egui-gl-host-proof --bin jellyfin-kattri
       - name: Stage the payload
@@ -80,7 +81,8 @@ jobs:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
       - name: Fetch the pinned libmpv
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/libmpv/fetch.ps1 -Platform windows-arm64
+        shell: pwsh
+        run: ./packaging/libmpv/fetch.ps1 -Platform windows-arm64
       - name: Build the release executable
         run: cargo build --release --locked -p egui-gl-host-proof --bin jellyfin-kattri
       - name: Stage the payload
@@ -222,8 +224,6 @@ jobs:
       - name: Fetch the pinned libmpv
         run: bash packaging/libmpv/fetch.sh macos-universal
       - name: Build the universal application bundle
-        env:
-          CARGO_BUILD_JOBS: 2
         run: |
           set -euo pipefail
           VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
