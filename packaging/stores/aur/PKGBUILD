@@ -1,0 +1,34 @@
+# Maintainer: Archerkattri <https://github.com/Archerkattri>
+pkgname=jetfin-bin
+pkgver=1.0.14
+pkgrel=1
+pkgdesc="Native Rust desktop client for Jellyfin built with egui and libmpv"
+arch=('x86_64')
+url="https://github.com/Archerkattri/jetfin"
+license=('GPL-3.0-only')
+depends=('zlib' 'hicolor-icon-theme' 'glibc')
+options=('!strip')
+_appimage="kattri-${pkgver}-linux-x64.AppImage"
+source_x86_64=(
+  "${_appimage}::https://github.com/Archerkattri/jetfin/releases/download/v${pkgver}/${_appimage}"
+)
+sha256sums_x86_64=(
+  '990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb'
+)
+
+prepare() {
+  chmod +x "${srcdir}/${_appimage}"
+  "${srcdir}/${_appimage}" --appimage-extract >/dev/null
+}
+
+package() {
+  install -dm755 "${pkgdir}/opt/${pkgname}"
+  cp -a "${srcdir}/squashfs-root/." "${pkgdir}/opt/${pkgname}/"
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s "/opt/${pkgname}/AppRun" "${pkgdir}/usr/bin/jetfin"
+
+  install -Dm644 "${srcdir}/squashfs-root/kattri.desktop" \
+    "${pkgdir}/usr/share/applications/jetfin.desktop"
+  install -Dm644 "${srcdir}/squashfs-root/kattri.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/kattri.svg"
+}
