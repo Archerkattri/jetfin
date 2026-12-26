@@ -46,6 +46,24 @@ class VersionCodeTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 build.cargo_jobs({build.CARGO_JOBS_ENV: value})
 
+    def test_release_size_optimizations_preserve_dev_and_caller_overrides(self):
+        self.assertEqual(build.strip_flag("release"), "--strip-all")
+        self.assertEqual(build.strip_flag("dev"), "--strip-debug")
+        self.assertEqual(build.apk_compresslevel("release"), 9)
+        self.assertIsNone(build.apk_compresslevel("dev"))
+
+        release_env = {}
+        build.apply_release_build_env(release_env, "release")
+        self.assertEqual(release_env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "s")
+
+        override_env = {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "3"}
+        build.apply_release_build_env(override_env, "release")
+        self.assertEqual(override_env["CARGO_PROFILE_RELEASE_OPT_LEVEL"], "3")
+
+        dev_env = {}
+        build.apply_release_build_env(dev_env, "dev")
+        self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", dev_env)
+
     def test_manifest_keeps_stable_app_id_and_tv_features(self):
         manifest = ET.parse(PACKAGE / "AndroidManifest.xml").getroot()
         self.assertEqual(manifest.attrib["package"], build.APP_ID)
@@ -145,6 +163,13 @@ class SigningInputTests(unittest.TestCase):
         self.assertEqual(signing["key_password_env"], build.KEY_PASSWORD_ENV)
         self.assertEqual(signing["expected_sha256"], "aa" * 32)
         self.assertEqual(self.resolve()["key_password_env"], build.KEYSTORE_PASSWORD_ENV)
+        self.assertEqual(self.resolve(abi="armeabi-v7a")["mode"], "release")
+        self.assertEqual(self.resolve(abi="universal")["mode"], "release")
+        self.assertEqual(build.target_abis("universal"), ("arm64-v8a", "armeabi-v7a"))
+        self.assertEqual(build.target_abis("armeabi-v7a"), ("armeabi-v7a",))
+        self.assertEqual(build.target_abis("arm64-v8a"), ("arm64-v8a",))
+        with self.assertRaises(ValueError):
+            build.target_abis("mips")
         # GitHub passes an empty string when the optional fingerprint variable is unset.
         self.assertIsNone(self.resolve(expected_sha256="")["expected_sha256"])
 

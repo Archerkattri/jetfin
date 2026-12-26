@@ -98,20 +98,25 @@ jobs:
           # Hash the subject before auditing so the digest is always preserved even if
           # cargo audit exits non-zero on a newly disclosed vulnerability.
           sha256sum target/release/jellyfin-kattri > dist/sbom/source-build-audit-binary.sha256
-          audit_args=(--json)
           # Honor the documented, time-bounded RUSTSEC-2026-0293 exception in deny.toml
           # (ringbuf 0.4.8 via librqbit-utp 0.7.0, where librqbit-utp stores u8 bytes with
           # no panicking Drop; no safe upstream crates.io release yet). All other advisories
           # continue to hard-fail, and this waiver automatically stops applying once expired
-          # or removed from deny.toml.
+          # or removed from deny.toml. Write the waiver to cargo-audit's config file so the
+          # literal CLI invocation stays unchanged for release_targets.ps1.
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          audit_config="${cargo_home}/audit.toml"
           waiver_expiry="2027-01-22"
           today="$(date -u +%Y-%m-%d)"
           if [[ "$today" < "$waiver_expiry" || "$today" == "$waiver_expiry" ]] \
             && grep -Eq '^[[:space:]]*\{[[:space:]]*id[[:space:]]*=[[:space:]]*"RUSTSEC-2026-0293"' deny.toml; then
             echo "Applying unexpired deny.toml waiver for RUSTSEC-2026-0293 (expires ${waiver_expiry})"
-            audit_args+=(--ignore RUSTSEC-2026-0293)
+            mkdir -p "$cargo_home"
+            printf '[advisories]\nignore = ["RUSTSEC-2026-0293"]\n' > "$audit_config"
+          else
+            rm -f "$audit_config"
           fi
-          cargo audit "${audit_args[@]}" bin target/release/jellyfin-kattri > dist/sbom/source-build-audit.json
+          cargo audit --json bin target/release/jellyfin-kattri > dist/sbom/source-build-audit.json
 
       - name: Export the Rust dependency SBOM from Cargo.lock
         if: ${{ !cancelled() && steps.install_tools.outcome == 'success' }}

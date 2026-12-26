@@ -35,6 +35,37 @@ MAVEN = (
 KOTLIN = "kotlin-stdlib-2.2.20.jar"
 MPV = "libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz"
 MPV_RELEASE = "https://github.com/jason-yau/mpv-prebuilt/releases/tag/20260906162952"
+MPV_ARMV7 = "default-armeabi-v7a.jar"
+MPV_ARMV7_RELEASE = "https://github.com/media-kit/libmpv-android-video-build/releases/tag/v1.1.11"
+MPV_ARMV7_SHA256 = "a9926cb4f8f42032769d411390b812f08a10a8048c67518e1e325803468da047"
+
+RELEASE_ABIS = ("arm64-v8a", "armeabi-v7a", "universal")
+ABI_SPECS = {
+    "arm64-v8a": {
+        "rust_target": "aarch64-linux-android",
+        "clang_prefix": "aarch64-linux-android",
+        "page_size_16k": True,
+    },
+    "armeabi-v7a": {
+        "rust_target": "armv7-linux-androideabi",
+        "clang_prefix": "armv7a-linux-androideabi",
+        "page_size_16k": False,
+    },
+    "x86_64": {
+        "rust_target": "x86_64-linux-android",
+        "clang_prefix": "x86_64-linux-android",
+        "page_size_16k": True,
+    },
+}
+
+
+def target_abis(abi):
+    """Expand an --abi choice into the concrete Android ABI directories it packages."""
+    if abi == "universal":
+        return ("arm64-v8a", "armeabi-v7a")
+    if abi in ABI_SPECS:
+        return (abi,)
+    raise ValueError(f"Unsupported Android ABI: {abi!r}")
 
 # Keep these aligned with AndroidManifest.xml, JetfinActivity.java and the JNI symbol
 # Java_org_jetfin_tv_JetfinActivity_requestNativeShutdown. Changing the application ID
@@ -122,6 +153,23 @@ def cargo_jobs(env):
     return value
 
 
+def strip_flag(profile):
+    """Strip all symbols for release APKs; keep symbols for dev debugging."""
+    return "--strip-all" if profile == "release" else "--strip-debug"
+
+
+def apply_release_build_env(env, profile):
+    """Optimize release Android TV builds for size without changing Cargo.toml."""
+    if profile == "release":
+        env.setdefault("CARGO_PROFILE_RELEASE_OPT_LEVEL", "s")
+    return env
+
+
+def apk_compresslevel(profile):
+    """Use maximum deflate compression for release APKs."""
+    return 9 if profile == "release" else None
+
+
 def normalize_fingerprint(value):
     fingerprint = value.replace(":", "").strip().lower()
     if re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
@@ -158,8 +206,10 @@ def resolve_signing(
         raise ValueError(f"Unknown signing mode: {mode}")
     if profile != "release":
         raise ValueError("--signing release requires --profile release")
-    if abi != "arm64-v8a":
-        raise ValueError("--signing release supports only --abi arm64-v8a (it bundles libmpv)")
+    if abi not in RELEASE_ABIS:
+        raise ValueError(
+            f"--signing release supports only {', '.join(RELEASE_ABIS)} (they bundle libmpv)"
+        )
 
     keystore = keystore or env.get(KEYSTORE_ENV)
     if not keystore:
@@ -282,10 +332,18 @@ def package(sdk, java, abi, profile, signing):
     kotlin = fetch(KOTLIN, f"https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/"
                            f"kotlin-stdlib/2.2.20/{KOTLIN}",
                    "8836ccffd3585fadda9901244b20d42901d2f3cd581058d8434e2ffabcf3a3e7")
-    mpv = None
-    if abi == "arm64-v8a":
-        mpv = fetch(MPV, MPV_RELEASE.replace("/tag/", "/download/") + "/" + MPV,
-                    "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993")
+    abis = target_abis(abi)
+    mpv_arm64 = None
+    mpv_armv7 = None
+    if "arm64-v8a" in abis:
+        mpv_arm64 = fetch(MPV, MPV_RELEASE.replace("/tag/", "/download/") + "/" + MPV,
+                          "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993")
+    if "armeabi-v7a" in abis:
+        mpv_armv7 = fetch(
+            MPV_ARMV7,
+            MPV_ARMV7_RELEASE.replace("/tag/", "/download/") + "/" + MPV_ARMV7,
+            MPV_ARMV7_SHA256,
+        )
 
     windows = os.name == "nt"
     tools = sdk / "build-tools" / "36.1.0"
@@ -310,23 +368,36 @@ def package(sdk, java, abi, profile, signing):
         )
         return completed
 
-    target = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}[abi]
     host = {"Windows": "windows-x86_64", "Linux": "linux-x86_64", "Darwin": "darwin-x86_64"}[
         platform.system()
     ]
     ndk = sdk / "ndk" / "27.0.12077973" / "toolchains" / "llvm" / "prebuilt" / host / "bin"
-    clang = ndk / (target + MIN_API + "-clang" + (".cmd" if windows else ""))
-    env[f"CARGO_TARGET_{target.replace('-', '_').upper()}_LINKER"] = str(clang)
-    env[f"CC_{target.replace('-', '_')}"] = str(clang)
-    env[f"AR_{target.replace('-', '_')}"] = str(ndk / ("llvm-ar.exe" if windows else "llvm-ar"))
     env["CARGO_TARGET_DIR"] = str(ROOT / "target")
     jobs = cargo_jobs(env)
-    # NDK r27 needs these flags to load the APK on devices with 16 KiB pages.
-    run("cargo", "rustc", "--locked", "-p", "egui-gl-host-proof", "--lib", "--target", target,
-        "--profile", profile, "-j", jobs, "--",
-        "-C", "link-arg=-Wl,-z,max-page-size=16384",
-        "-C", "link-arg=-Wl,-z,common-page-size=16384")
-    shared = ROOT / "target" / target / ("debug" if profile == "dev" else profile) / "libjetfin_tv.so"
+    apply_release_build_env(env, profile)
+    built_shared = {}
+    for concrete_abi in abis:
+        spec = ABI_SPECS[concrete_abi]
+        target = spec["rust_target"]
+        clang = ndk / (spec["clang_prefix"] + MIN_API + "-clang" + (".cmd" if windows else ""))
+        env[f"CARGO_TARGET_{target.replace('-', '_').upper()}_LINKER"] = str(clang)
+        env[f"CC_{target.replace('-', '_')}"] = str(clang)
+        env[f"AR_{target.replace('-', '_')}"] = str(ndk / ("llvm-ar.exe" if windows else "llvm-ar"))
+        rustc_args = [
+            "cargo", "rustc", "--locked", "-p", "egui-gl-host-proof", "--lib",
+            "--target", target, "--profile", profile, "-j", jobs,
+        ]
+        if spec["page_size_16k"]:
+            # NDK r27 needs these flags to load the APK on 64-bit devices with 16 KiB pages.
+            rustc_args.extend([
+                "--",
+                "-C", "link-arg=-Wl,-z,max-page-size=16384",
+                "-C", "link-arg=-Wl,-z,common-page-size=16384",
+            ])
+        run(*rustc_args)
+        built_shared[concrete_abi] = (
+            ROOT / "target" / target / ("debug" if profile == "dev" else profile) / "libjetfin_tv.so"
+        )
     suffix = "-debug" if signing["mode"] == "debug" else ""
     apk_path = CACHE / f"Jetfin-TV-{version}-{abi}{suffix}.apk"
 
@@ -354,30 +425,52 @@ def package(sdk, java, abi, profile, signing):
         run(sdk_tool("aapt2"), "link", "-I", platform_jar, "--manifest", PACKAGE / "AndroidManifest.xml",
             "--version-name", version, "--version-code", code,
             "-o", unsigned, compiled)
-        stripped = work / shared.name
-        run(ndk / ("llvm-strip.exe" if windows else "llvm-strip"),
-            "--strip-debug", "-o", stripped, shared)
-        with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as apk:
+        stripped_libs = {}
+        for concrete_abi, shared in built_shared.items():
+            abi_dir = work / "stripped" / concrete_abi
+            abi_dir.mkdir(parents=True)
+            stripped = abi_dir / shared.name
+            run(ndk / ("llvm-strip.exe" if windows else "llvm-strip"),
+                strip_flag(profile), "-o", stripped, shared)
+            stripped_libs[concrete_abi] = stripped
+        with zipfile.ZipFile(
+            unsigned,
+            "a",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=apk_compresslevel(profile),
+        ) as apk:
             for entry in sorted(dex.glob("classes*.dex")):
                 apk.write(entry, entry.name)
-            apk.write(stripped, f"lib/{abi}/libjetfin_tv.so")
+            for concrete_abi, stripped in stripped_libs.items():
+                apk.write(stripped, f"lib/{concrete_abi}/libjetfin_tv.so")
             apk.write(ROOT / "LICENSE", "assets/licenses/jetfin.txt")
             apk.write(ROOT / "NOTICE", "assets/licenses/rust-crates.txt")
-            if mpv is not None:
-                with tarfile.open(mpv) as archive:
+            if mpv_arm64 is not None:
+                with tarfile.open(mpv_arm64) as archive:
                     libmpv_found = False
                     for member in archive.getmembers():
                         name = Path(member.name)
                         if not member.isfile():
                             continue
                         if name.parts[1:] == ("lib", "libmpv.so"):
-                            apk.writestr(f"lib/{abi}/libmpv.so", archive.extractfile(member).read())
+                            apk.writestr("lib/arm64-v8a/libmpv.so", archive.extractfile(member).read())
                             libmpv_found = True
                         elif len(name.parts) == 3 and name.parts[1] == "licenses":
                             apk.writestr(f"assets/licenses/libmpv/{name.name}", archive.extractfile(member).read())
                     if not libmpv_found:
                         raise ValueError("The pinned ARM64 archive does not contain libmpv.so")
                 apk.writestr("assets/licenses/libmpv/source.txt", MPV_RELEASE + "\n")
+            if mpv_armv7 is not None:
+                with zipfile.ZipFile(mpv_armv7) as archive:
+                    entry = "lib/armeabi-v7a/libmpv.so"
+                    if entry not in archive.namelist():
+                        raise ValueError("The pinned ARMv7 archive does not contain lib/armeabi-v7a/libmpv.so")
+                    apk.writestr(entry, archive.read(entry))
+                apk.writestr(
+                    "assets/licenses/libmpv-armv7/source.txt",
+                    MPV_ARMV7_RELEASE + "\n"
+                    "Flavor: default (MIT + LGPL; media-kit/libmpv-android-video-build)\n",
+                )
         aligned = work / "aligned.apk"
         run(sdk_tool("zipalign"), "-f", "4", unsigned, aligned)
         signed = work / "signed.apk"
@@ -423,7 +516,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME"), required=not os.environ.get("ANDROID_HOME"))
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"), required=not os.environ.get("JAVA_HOME"))
-    parser.add_argument("--abi", choices=("arm64-v8a", "x86_64"), default="arm64-v8a")
+    parser.add_argument("--abi", choices=("arm64-v8a", "armeabi-v7a", "universal", "x86_64"), default="arm64-v8a")
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
     parser.add_argument("--signing", choices=("debug", "release"), default="debug",
                         help="debug keeps the local debug key; release requires an owner-supplied key")

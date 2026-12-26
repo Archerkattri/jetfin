@@ -67,7 +67,10 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn Error>> {
 
 pub fn map_remote_back(mut event: WindowEvent) -> WindowEvent {
     if let WindowEvent::KeyboardInput { event, .. } = &mut event
-        && event.logical_key == Key::Named(NamedKey::BrowserBack)
+        && matches!(
+            event.logical_key,
+            Key::Named(NamedKey::BrowserBack | NamedKey::GoBack)
+        )
     {
         event.logical_key = Key::Named(NamedKey::Escape);
         event.physical_key = PhysicalKey::Code(KeyCode::Escape);

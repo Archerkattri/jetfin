@@ -91,8 +91,8 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
 
-      - name: Add Android ARM64 Rust target
-        run: rustup target add aarch64-linux-android
+      - name: Add Android ARM64 and ARMv7 Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi
 
       - name: Require owner signing secrets
         env:
@@ -117,7 +117,7 @@ jobs:
           (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE")
           test -s "$KEYSTORE"
 
-      - name: Build owner-signed APK and checksum
+      - name: Build owner-signed APKs and checksums
         env:
           JETFIN_ANDROID_KEYSTORE: ${{ runner.temp }}/jetfin-android-release.p12
           JETFIN_ANDROID_KEY_ALIAS: ${{ secrets.JETFIN_ANDROID_KEY_ALIAS }}
@@ -126,22 +126,23 @@ jobs:
           JETFIN_ANDROID_CERT_SHA256: ${{ vars.JETFIN_ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          python packaging/android-tv/build.py \
-            --sdk "$ANDROID_HOME" --java-home "$JAVA_HOME" \
-            --signing release --profile release --abi arm64-v8a \
-            | tee "$RUNNER_TEMP/android-tv-build.log"
-          APK="$(tail -n 1 "$RUNNER_TEMP/android-tv-build.log")"
-          test -f "$APK"
-          test "$(basename "$APK")" = "Jetfin-TV-${ANDROID_VERSION}-arm64-v8a.apk"
-          (
-            cd "$(dirname "$APK")"
-            sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256"
-            sha256sum -c "$(basename "$APK").sha256"
-          )
           AAPT2="$ANDROID_HOME/build-tools/36.1.0/aapt2"
-          "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/android-tv-badging.txt"
-          grep -q "^package: name='org.jetfin.tv' versionCode='${ANDROID_VERSION_CODE}' versionName='${ANDROID_VERSION}'" "$RUNNER_TEMP/android-tv-badging.txt"
-          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          for ABI in arm64-v8a universal; do
+            python packaging/android-tv/build.py \
+              --sdk "$ANDROID_HOME" --java-home "$JAVA_HOME" \
+              --signing release --profile release --abi "$ABI" \
+              | tee "$RUNNER_TEMP/android-tv-build-${ABI}.log"
+            APK="$(tail -n 1 "$RUNNER_TEMP/android-tv-build-${ABI}.log")"
+            test -f "$APK"
+            test "$(basename "$APK")" = "Jetfin-TV-${ANDROID_VERSION}-${ABI}.apk"
+            (
+              cd "$(dirname "$APK")"
+              sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256"
+              sha256sum -c "$(basename "$APK").sha256"
+            )
+            "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/android-tv-badging-${ABI}.txt"
+            grep -q "^package: name='org.jetfin.tv' versionCode='${ANDROID_VERSION_CODE}' versionName='${ANDROID_VERSION}'" "$RUNNER_TEMP/android-tv-badging-${ABI}.txt"
+          done
 
       - name: Remove decoded signing keystore
         if: always()
@@ -154,6 +155,8 @@ jobs:
           path: |
             target/android-tv/Jetfin-TV-*-arm64-v8a.apk
             target/android-tv/Jetfin-TV-*-arm64-v8a.apk.sha256
+            target/android-tv/Jetfin-TV-*-universal.apk
+            target/android-tv/Jetfin-TV-*-universal.apk.sha256
           if-no-files-found: error
           retention-days: 30
 
