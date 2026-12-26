@@ -11,9 +11,9 @@ use kattri_client_core::live_tv::{ChannelListState, channel_list_state, sort_cha
 use kattri_i18n::ids;
 use std::collections::HashSet;
 
-const CHANNEL_COLUMN_WIDTH: f32 = 236.0;
-const SLOT_WIDTH: f32 = 104.0;
-const ROW_HEIGHT: f32 = 52.0;
+const CHANNEL_COLUMN_WIDTH: f32 = 248.0;
+const SLOT_WIDTH: f32 = 156.0;
+const ROW_HEIGHT: f32 = 54.0;
 const LOGO_SIZE: f32 = 40.0;
 const SLOT_SECONDS: i64 = 30 * 60;
 
@@ -302,26 +302,39 @@ fn channel_row(
             );
             image.widget_info(|| egui::WidgetInfo::labeled(Role::Image, true, logo_label.clone()));
         } else {
+            let initials: String = channel
+                .item
+                .name
+                .split_whitespace()
+                .filter_map(|word| word.chars().next())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+            let badge_text = if initials.is_empty() {
+                ui_text(ids::LIVE_TV_LOGO_PLACEHOLDER).to_owned()
+            } else {
+                initials
+            };
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(LOGO_SIZE, LOGO_SIZE), egui::Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(
                 rect,
-                CornerRadius::same(5),
+                CornerRadius::same(8),
                 ui.visuals().widgets.inactive.bg_fill,
             );
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(5),
+                CornerRadius::same(8),
                 Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
                 egui::StrokeKind::Inside,
             );
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                ui_text(ids::LIVE_TV_LOGO_PLACEHOLDER),
-                FontId::proportional(9.0),
-                ui.visuals().weak_text_color(),
+                badge_text,
+                FontId::proportional(13.0),
+                ui.visuals().text_color(),
             );
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
@@ -522,10 +535,10 @@ fn guide_grid(ui: &mut egui::Ui, channels: &[LiveTvChannel], input: LiveTvInput<
                         } else {
                             ui.visuals().panel_fill
                         };
-                        painter.rect_filled(rect.shrink(2.0), CornerRadius::same(5), background);
+                        painter.rect_filled(rect.shrink(2.0), CornerRadius::same(8), background);
                         painter.rect_stroke(
                             rect.shrink(2.0),
-                            CornerRadius::same(5),
+                            CornerRadius::same(8),
                             Stroke::new(
                                 1.0,
                                 if current {
@@ -538,6 +551,16 @@ fn guide_grid(ui: &mut egui::Ui, channels: &[LiveTvChannel], input: LiveTvInput<
                         );
                         let mut visible_title = title.to_owned();
                         if current {
+                            // Accent stripe along the left edge highlights live programs immediately.
+                            let stripe = egui::Rect::from_min_size(
+                                rect.shrink(2.0).min,
+                                egui::vec2(3.5, (rect.height() - 4.0).max(0.0)),
+                            );
+                            painter.rect_filled(
+                                stripe,
+                                CornerRadius::same(2),
+                                ui.visuals().selection.stroke.color,
+                            );
                             visible_title = ui_text_args(
                                 ids::LIVE_TV_LABEL_NOW_TITLE,
                                 &[("title", visible_title.as_str())],
@@ -557,7 +580,7 @@ fn guide_grid(ui: &mut egui::Ui, channels: &[LiveTvChannel], input: LiveTvInput<
                             }
                         }
                         painter.text(
-                            rect.shrink2(egui::vec2(6.0, 4.0)).left_top(),
+                            rect.shrink2(egui::vec2(10.0, 6.0)).left_top(),
                             egui::Align2::LEFT_TOP,
                             visible_title,
                             FontId::proportional(12.0),

@@ -3575,6 +3575,10 @@ pub struct KattriApp {
     home_hero_backdrop_attempted: HashSet<String>,
     last_selected_backdrop: Option<egui::TextureHandle>,
     home_ambient_backdrop: Option<(String, egui::TextureHandle)>,
+    home_ambient_backdrops: HashMap<String, egui::TextureHandle>,
+    home_ambient_requests: HashMap<u64, String>,
+    home_ambient_attempted: HashSet<String>,
+    pub(crate) hovered_backdrop_id: Option<String>,
     /// The backdrop requests in flight or already tried for the Home hero.
     home_hero_request: Option<(u64, String)>,
     home_ambient_request: Option<(u64, String)>,
@@ -5457,6 +5461,10 @@ impl KattriApp {
             home_hero_backdrop_attempted: HashSet::new(),
             last_selected_backdrop: None,
             home_ambient_backdrop: None,
+            home_ambient_backdrops: HashMap::new(),
+            home_ambient_requests: HashMap::new(),
+            home_ambient_attempted: HashSet::new(),
+            hovered_backdrop_id: None,
             home_hero_request: None,
             home_ambient_request: None,
             ambient_backdrop: crate::ui::ambient::AmbientBackdrop::default(),
@@ -16470,8 +16478,47 @@ impl KattriApp {
         }
     }
 
+    fn request_ambient_backdrop_id(&mut self, item_id: &str) {
+        if self.home_ambient_backdrops.contains_key(item_id)
+            || self.home_ambient_attempted.contains(item_id)
+            || self
+                .home_ambient_requests
+                .values()
+                .any(|wanted| wanted == item_id)
+        {
+            return;
+        }
+        if self.home_ambient_backdrops.len() > 24 {
+            self.home_ambient_backdrops.clear();
+            self.home_ambient_attempted.clear();
+        }
+        let request_id = self.allocate_request_id();
+        if self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .get_ambient_backdrop_artwork(request_id, item_id.to_owned())
+                .is_ok()
+        }) {
+            self.home_ambient_attempted.insert(item_id.to_owned());
+            self.home_ambient_requests
+                .insert(request_id, item_id.to_owned());
+        }
+    }
+
     /// Loads separate sharp hero and blurred ambient textures for the selected item.
     fn request_home_hero_backdrop(&mut self) {
+        if self.navigation.view == AppView::Library {
+            let target_id = self
+                .browse
+                .details
+                .selected_item_id
+                .clone()
+                .or_else(|| self.hovered_backdrop_id.clone())
+                .or_else(|| self.items.first().map(|item| item.backdrop_id.clone()));
+            if let Some(id) = target_id {
+                self.request_ambient_backdrop_id(&id);
+            }
+            return;
+        }
         if self.navigation.view != AppView::Home {
             return;
         }
@@ -16482,29 +16529,32 @@ impl KattriApp {
                 .retain(|id, _| keep.contains(id.as_str()));
             self.home_hero_colors
                 .retain(|id, _| keep.contains(id.as_str()));
+            self.home_ambient_backdrops
+                .retain(|id, _| keep.contains(id.as_str()));
         }
         for candidate_id in candidate_ids {
-            if self.home_hero_backdrops.contains_key(&candidate_id)
-                || self.home_hero_backdrop_attempted.contains(&candidate_id)
-                || self
+            if !self.home_hero_backdrops.contains_key(&candidate_id)
+                && !self.home_hero_backdrop_attempted.contains(&candidate_id)
+                && !self
                     .home_hero_backdrop_requests
                     .values()
                     .any(|wanted| wanted == &candidate_id)
             {
-                continue;
+                let request_id = self.allocate_request_id();
+                if self.worker.as_ref().is_some_and(|worker| {
+                    worker
+                        .get_backdrop_artwork(request_id, candidate_id.clone())
+                        .is_ok()
+                }) {
+                    self.home_hero_backdrop_attempted
+                        .insert(candidate_id.clone());
+                    self.home_hero_backdrop_requests
+                        .insert(request_id, candidate_id.clone());
+                    self.request_logo_artwork(&candidate_id, &candidate_id, None);
+                }
             }
-            let request_id = self.allocate_request_id();
-            if self.worker.as_ref().is_some_and(|worker| {
-                worker
-                    .get_backdrop_artwork(request_id, candidate_id.clone())
-                    .is_ok()
-            }) {
-                self.home_hero_backdrop_attempted
-                    .insert(candidate_id.clone());
-                self.home_hero_backdrop_requests
-                    .insert(request_id, candidate_id.clone());
-                self.request_logo_artwork(&candidate_id, &candidate_id, None);
-            }
+            // Preload blurred ambient textures alongside sharp hero slides so rotation stays in sync.
+            self.request_ambient_backdrop_id(&candidate_id);
         }
         let Some(item_id) = self.home.hero_item_id() else {
             return;
@@ -16533,22 +16583,28 @@ impl KattriApp {
             }
         }
 
-        // The blurred layer follows the open item, so selecting a card changes the backdrop
-        // without dropping to the unblurred detail artwork.
+        // Hover / open item takes priority; otherwise follow the active hero slide in lockstep.
         let ambient_target = self
             .browse
             .details
             .selected_item_id
             .clone()
+            .or_else(|| self.hovered_backdrop_id.clone())
             .unwrap_or(item_id);
-        let ambient_loaded = self
-            .home_ambient_backdrop
-            .as_ref()
-            .is_some_and(|(shown, _)| *shown == ambient_target);
+        self.request_ambient_backdrop_id(&ambient_target);
+        let ambient_loaded = self.home_ambient_backdrops.contains_key(&ambient_target)
+            || self
+                .home_ambient_backdrop
+                .as_ref()
+                .is_some_and(|(shown, _)| *shown == ambient_target);
         let ambient_requested = self
             .home_ambient_request
             .as_ref()
-            .is_some_and(|(_, wanted)| *wanted == ambient_target);
+            .is_some_and(|(_, wanted)| *wanted == ambient_target)
+            || self
+                .home_ambient_requests
+                .values()
+                .any(|wanted| wanted == &ambient_target);
         if !ambient_loaded && !ambient_requested {
             let request_id = self.allocate_request_id();
             if self.worker.as_ref().is_some_and(|worker| {
@@ -16636,6 +16692,7 @@ impl KattriApp {
     }
 
     pub(crate) fn ambient_texture(&self) -> Option<egui::load::SizedTexture> {
+        use crate::ui::ambient::{AmbientInput, AmbientPageKind, resolve_ambient_target};
         fn sized_texture(texture: &egui::TextureHandle) -> egui::load::SizedTexture {
             egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
         }
@@ -16644,14 +16701,78 @@ impl KattriApp {
             kattri_settings::BackdropPreference::Custom => {
                 self.custom_backdrop_texture.as_ref().map(sized_texture)
             }
-            // Only the blurred ambient layer is used here: the detail artwork is the sharp image
-            // and showing it behind the catalog is what made the backdrop look unblurred.
-            kattri_settings::BackdropPreference::Server => self
-                .home_ambient_backdrop
-                .as_ref()
-                .map(|(_, texture)| sized_texture(texture))
-                .or_else(|| self.home.hero_artwork())
-                .or_else(|| self.cached_ambient_backdrop.as_ref().map(sized_texture)),
+            kattri_settings::BackdropPreference::Server => {
+                let connected = matches!(self.connection, ConnectionStatus::Connected);
+                let page = if !connected {
+                    AmbientPageKind::Disconnected
+                } else if self.browse.details.selected_item_id.is_some() {
+                    AmbientPageKind::Details
+                } else if self.navigation.view == AppView::Home {
+                    AmbientPageKind::Home
+                } else if (self.navigation.view == AppView::Library
+                    && matches!(
+                        self.navigation.page,
+                        Page::Movies
+                            | Page::Series
+                            | Page::Music
+                            | Page::Collections
+                            | Page::Playlists
+                            | Page::LiveTv
+                    ))
+                    || self.submitted_search.is_some()
+                {
+                    AmbientPageKind::Browse
+                } else {
+                    AmbientPageKind::Utility
+                };
+                let hero_id = self.home.hero_item_id();
+                let page_fallback = if page == AmbientPageKind::Browse {
+                    self.items
+                        .first()
+                        .map(|item| item.backdrop_id.as_str())
+                        .or_else(|| {
+                            self.search
+                                .media
+                                .0
+                                .first()
+                                .map(|item| item.backdrop_id.as_str())
+                        })
+                } else {
+                    None
+                };
+                let target = resolve_ambient_target(AmbientInput {
+                    page,
+                    selected_item_id: self.browse.details.selected_item_id.as_deref(),
+                    hovered_backdrop_id: self.hovered_backdrop_id.as_deref(),
+                    hero_item_id: hero_id.as_deref(),
+                    hero_visible: self.home.hero_visible,
+                    page_fallback_id: page_fallback,
+                });
+                if let Some(id) = target.item_id {
+                    let exact = self
+                        .home_ambient_backdrops
+                        .get(id)
+                        .or_else(|| {
+                            self.home_ambient_backdrop
+                                .as_ref()
+                                .filter(|(shown, _)| shown == id)
+                                .map(|(_, texture)| texture)
+                        })
+                        .or_else(|| self.home_hero_backdrops.get(id))
+                        .map(sized_texture);
+                    if exact.is_some() || target.strict {
+                        return exact;
+                    }
+                }
+                if page == AmbientPageKind::Utility {
+                    return None;
+                }
+                self.home_ambient_backdrop
+                    .as_ref()
+                    .map(|(_, texture)| sized_texture(texture))
+                    .or_else(|| self.home.hero_artwork())
+                    .or_else(|| self.cached_ambient_backdrop.as_ref().map(sized_texture))
+            }
         }
     }
 
@@ -19966,12 +20087,14 @@ impl KattriApp {
                     width,
                     height,
                     rgba,
-                } if self.home_ambient_request.as_ref().is_some_and(
-                    |(wanted_request, wanted_item)| {
-                        *wanted_request == request_id && *wanted_item == item_id
-                    },
-                ) =>
+                } if self.home_ambient_requests.get(&request_id) == Some(&item_id)
+                    || self.home_ambient_request.as_ref().is_some_and(
+                        |(wanted_request, wanted_item)| {
+                            *wanted_request == request_id && *wanted_item == item_id
+                        },
+                    ) =>
                 {
+                    self.home_ambient_requests.remove(&request_id);
                     let color_image = egui::ColorImage::from_rgba_unmultiplied(
                         [width as usize, height as usize],
                         &rgba,
@@ -19989,7 +20112,19 @@ impl KattriApp {
                     ) {
                         let _ = worker.save_cached_ambient(path, width, height, rgba);
                     }
+                    self.home_ambient_backdrops
+                        .insert(item_id.clone(), texture.clone());
                     self.home_ambient_backdrop = Some((item_id, texture));
+                }
+                WorkerEvent::BackdropArtworkUnavailable {
+                    request_id,
+                    item_id,
+                }
+                | WorkerEvent::BackdropArtworkFailed {
+                    request_id,
+                    item_id,
+                } if self.home_ambient_requests.get(&request_id) == Some(&item_id) => {
+                    self.home_ambient_requests.remove(&request_id);
                 }
                 WorkerEvent::BackdropArtworkUnavailable {
                     request_id,

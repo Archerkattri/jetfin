@@ -525,13 +525,13 @@ fn bottom_fade_start(light_page: bool) -> f32 {
 fn paint_scrim(painter: &egui::Painter, rect: Rect, alpha: f32, page: Color32, rtl: bool) {
     // Keep a dark cinematic scrim behind hero artwork and ClearLogos even in light mode,
     // avoiding a milky white vignette while gently blending the bottom into the page.
-    let dark = Color32::from_black_alpha(190).gamma_multiply(alpha);
+    let dark = Color32::from_black_alpha(215).gamma_multiply(alpha);
     let clear = Color32::TRANSPARENT;
     let page_solid = page.gamma_multiply(alpha);
 
     let text_side_band = Rect::from_min_max(
         rect.left_top(),
-        Pos2::new(rect.left() + rect.width() * 0.58, rect.bottom()),
+        Pos2::new(rect.left() + rect.width() * 0.62, rect.bottom()),
     );
 
     if page.r() > 128 {
@@ -605,6 +605,19 @@ fn paint_scrim(painter: &egui::Painter, rect: Rect, alpha: f32, page: Color32, r
             painter,
             bottom_band,
             [clear, clear, page_solid, page_solid],
+            rect,
+            rtl,
+        );
+        // Subtle lower-left cushion ensures overview text stays crisp over bright artwork.
+        let lower_dark = Color32::from_black_alpha(150).gamma_multiply(alpha);
+        let text_band = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + rect.height() * 0.36),
+            Pos2::new(rect.left() + rect.width() * 0.60, rect.bottom()),
+        );
+        scrim_quad(
+            painter,
+            text_band,
+            [clear, clear, clear, lower_dark],
             rect,
             rtl,
         );

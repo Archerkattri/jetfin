@@ -1860,8 +1860,17 @@ fn discover_feed_pills(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
     ui.horizontal_wrapped(|ui| {
         for feed in SeerrDiscoverFeed::ALL {
             let selected = !active_search && state.discover_feed() == feed;
-            let text = RichText::new(feed.label()).size(12.5).color(if selected {
+            let accent_luma = (u16::from(colors.accent.r()) * 299
+                + u16::from(colors.accent.g()) * 587
+                + u16::from(colors.accent.b()) * 114)
+                / 1000;
+            let selected_text = if accent_luma > 150 {
+                Color32::from_rgb(0x11, 0x11, 0x14)
+            } else {
                 Color32::WHITE
+            };
+            let text = RichText::new(feed.label()).size(12.5).color(if selected {
+                selected_text
             } else {
                 colors.text
             });

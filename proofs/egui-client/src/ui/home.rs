@@ -283,6 +283,10 @@ pub struct HomeState {
     collections_status: RowStatus,
     collections_request_id: u64,
     collections: Vec<HomeCard>,
+    /// True when the Home hero banner is still visible in the scroll viewport this frame.
+    pub hero_visible: bool,
+    /// Backdrop id of the card currently hovered or keyboard-focused on Home.
+    pub hovered_backdrop_id: Option<String>,
 }
 
 /// Hidden Home cards: series ids hide every card of that show, item ids hide one card.
@@ -318,6 +322,8 @@ impl Default for HomeState {
             collections_status: RowStatus::Idle,
             collections_request_id: 0,
             collections: Vec::new(),
+            hero_visible: true,
+            hovered_backdrop_id: None,
         }
     }
 }
@@ -984,6 +990,9 @@ pub(super) fn show(
     }: HeroRotation,
 ) -> Option<HomeAction> {
     let mut action = None;
+    state.hero_visible = false;
+    state.hovered_backdrop_id = None;
+    let pointer_hover = ui.input(|i| i.pointer.hover_pos());
     let hero_rotation_paused = ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
     let suppression = state.suppression.clone();
     let can_hide = state.can_hide;
@@ -1071,6 +1080,8 @@ pub(super) fn show(
         hero,
         libraries,
         libraries_status,
+        hero_visible: hero_visible_out,
+        hovered_backdrop_id,
         ..
     } = state;
 
@@ -1113,6 +1124,10 @@ pub(super) fn show(
             logo: hero_logo,
         };
         let height = hero_height(ui.ctx().content_rect().height(), height_percent);
+        let hero_top = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let hero_visible =
+            (hero_top + height) > (clip.top() + 8.0) && hero_top < (clip.bottom() - 8.0);
         let options = HeroOptions {
             height,
             overview_lines: hero_overview_lines(height),
@@ -1130,6 +1145,7 @@ pub(super) fn show(
             ..HeroOptions::default()
         };
         let response = hero.show(ui, &item, &options);
+        *hero_visible_out = hero_visible;
         ui.add_space(22.0);
         if let Some(target) = response.jump_to {
             hero.set_rotation_index(target, now_seconds);
@@ -1201,6 +1217,22 @@ pub(super) fn show(
                     ..RowOptions::default()
                 };
                 let response = row.poster.show(ui, title, &cards, &options);
+                if hovered_backdrop_id.is_none() {
+                    if let Some(pos) = pointer_hover
+                        && let Some((index, _)) = response
+                            .visible_posters
+                            .iter()
+                            .find(|(_, rect)| rect.contains(pos))
+                        && let Some(card) = visible_cards.get(*index)
+                    {
+                        *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                    } else if response.focus_response.has_focus()
+                        && let Some(index) = response.focused
+                        && let Some(card) = visible_cards.get(index)
+                    {
+                        *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                    }
+                }
                 let overlay_handled = handle_row_card_actions(
                     ui,
                     &response,
@@ -1396,6 +1428,22 @@ pub(super) fn show(
                         },
                     );
                     let combined_refs: Vec<&HomeCard> = combined_cards.iter().collect();
+                    if hovered_backdrop_id.is_none() {
+                        if let Some(pos) = pointer_hover
+                            && let Some((index, _)) = response
+                                .visible_posters
+                                .iter()
+                                .find(|(_, rect)| rect.contains(pos))
+                            && let Some(card) = combined_refs.get(*index)
+                        {
+                            *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        } else if response.focus_response.has_focus()
+                            && let Some(index) = response.focused
+                            && let Some(card) = combined_refs.get(index)
+                        {
+                            *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        }
+                    }
                     let overlay_handled = handle_row_card_actions(
                         ui,
                         &response,

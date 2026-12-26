@@ -177,23 +177,29 @@ pub fn show(
 ) -> PlaylistResponse {
     let colors = crate::theme::active_palette();
     let mut response = PlaylistResponse::default();
-    ui.label(
-        egui::RichText::new(ui_text(ids::PLAYLISTS_HEADING_TITLE))
-            .size(26.0)
-            .strong()
-            .color(colors.text),
-    );
-    ui.add_space(theme::SPACE_XS);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(ui_text(ids::PLAYLISTS_HEADING_TITLE))
+                .size(28.0)
+                .strong()
+                .color(colors.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.horizontal(|ui| {
+                create_playlist_controls(ui, state, &mut response, colors);
+            });
+        });
+    });
+    ui.add_space(16.0);
     if let Some(error) = input.error {
         ui.colored_label(colors.danger, error);
+        ui.add_space(8.0);
     }
 
-    create_playlist_controls(ui, state, &mut response, colors);
-    ui.separator();
     playlist_cards(ui, input.playlists, &mut response, colors);
 
     if let Some(opened) = input.opened_playlist {
-        ui.separator();
+        ui.add_space(18.0);
         opened_playlist(
             ui,
             opened,
@@ -203,7 +209,12 @@ pub fn show(
             colors,
         );
     } else {
-        ui.label(ui_text(ids::PLAYLISTS_EMPTY_CHOOSE));
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(ui_text(ids::PLAYLISTS_EMPTY_CHOOSE))
+                .size(13.0)
+                .color(colors.muted),
+        );
     }
     response
 }
@@ -214,8 +225,7 @@ fn create_playlist_controls(
     response: &mut PlaylistResponse,
     colors: Palette,
 ) {
-    ui.label(ui_text(ids::PLAYLISTS_HEADING_CREATE));
-    ui.horizontal_wrapped(|ui| {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         let name_input = ui.add(
             egui::TextEdit::singleline(&mut state.create_name)
                 .id(egui::Id::unique("playlists-create-name"))
@@ -267,7 +277,13 @@ fn playlist_cards(
     response: &mut PlaylistResponse,
     colors: Palette,
 ) {
-    ui.heading(ui_text(ids::PLAYLISTS_HEADING_YOURS));
+    ui.label(
+        egui::RichText::new(ui_text(ids::PLAYLISTS_HEADING_YOURS))
+            .size(17.0)
+            .strong()
+            .color(colors.text),
+    );
+    ui.add_space(6.0);
     let shown = playlists.len().min(MAX_PLAYLIST_CARDS);
     if shown == 0 {
         ui.label(ui_text(ids::PLAYLISTS_EMPTY_NONE));
@@ -279,49 +295,87 @@ fn playlist_cards(
         ui_text(ids::PLAYLISTS_NOUN_PLAYLISTS),
     );
 
-    let card_radius = theme::corner_radius(theme::RADIUS_CARD);
-    let row_height = 42.0;
+    let card_radius = egui::CornerRadius::same(14);
+    let row_height = 68.0;
     egui::ScrollArea::vertical()
         .id_salt("playlist_cards")
-        .max_height(360.0)
+        .max_height(400.0)
         .auto_shrink([false, true])
         .show_rows(ui, row_height, shown, |ui, range| {
             for index in range {
                 let card = &playlists[index];
-                let label = match card.entry_count {
-                    Some(count) => ui_text_args(
-                        ids::PLAYLISTS_CARD_COUNT,
-                        &[
-                            ("name", bounded_label(&card.name).as_str()),
-                            ("count", &count.to_string()),
-                        ],
-                    ),
-                    None => bounded_label(&card.name),
-                };
+                let name = bounded_label(&card.name);
+                let initial = name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "P".to_owned());
+                let subtitle = card
+                    .entry_count
+                    .map(|count| format!("{count} items"))
+                    .unwrap_or_else(|| "Playlist".to_owned());
                 let enabled = valid_id(&card.playlist_id);
-                let button = ui.add_enabled(
-                    enabled,
-                    egui::Button::new(label)
-                        .fill(colors.panel)
-                        .stroke(egui::Stroke::new(1.0, colors.divider))
-                        .corner_radius(card_radius)
-                        .min_size(egui::vec2(ui.available_width(), 36.0)),
+                let (rect, response_btn) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 58.0),
+                    if enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
                 );
-                button.widget_info(|| {
+                let bg = if response_btn.hovered() && enabled {
+                    colors.raised
+                } else {
+                    colors.panel
+                };
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, card_radius, bg);
+                let badge = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 34.0, rect.center().y),
+                    egui::vec2(40.0, 40.0),
+                );
+                painter.rect_filled(badge, egui::CornerRadius::same(10), colors.raised);
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    initial,
+                    egui::FontId::proportional(16.0),
+                    colors.text,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 68.0, rect.center().y - 9.0),
+                    egui::Align2::LEFT_CENTER,
+                    &name,
+                    egui::FontId::proportional(15.5),
+                    colors.text,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 68.0, rect.center().y + 10.0),
+                    egui::Align2::LEFT_CENTER,
+                    subtitle,
+                    egui::FontId::proportional(12.0),
+                    colors.muted,
+                );
+                painter.text(
+                    egui::pos2(rect.right() - 22.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    "›",
+                    egui::FontId::proportional(20.0),
+                    colors.muted,
+                );
+                response_btn.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         Role::Button,
                         enabled,
-                        ui_text_args(
-                            ids::PLAYLISTS_A11Y_OPEN,
-                            &[("name", bounded_label(&card.name).as_str())],
-                        ),
+                        ui_text_args(ids::PLAYLISTS_A11Y_OPEN, &[("name", name.as_str())]),
                     )
                 });
-                if button.clicked() {
+                if response_btn.clicked() {
                     response.intents.push(PlaylistIntent::OpenPlaylist {
                         playlist_id: card.playlist_id.clone(),
                     });
                 }
+                ui.add_space(6.0);
             }
         });
 }

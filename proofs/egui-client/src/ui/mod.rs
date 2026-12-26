@@ -277,7 +277,16 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     let show_ambient = !connected
         || app.navigation.view == AppView::Home
         || (app.navigation.view == AppView::Library
-            && matches!(app.navigation.page, Page::Movies | Page::Series));
+            && matches!(
+                app.navigation.page,
+                Page::Movies
+                    | Page::Series
+                    | Page::Music
+                    | Page::Collections
+                    | Page::Playlists
+                    | Page::LiveTv
+            ))
+        || app.submitted_search.is_some();
     let bg_rect = root.content_rect();
     {
         let bg_painter = root.painter_at(bg_rect);
@@ -534,6 +543,25 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         })
         .inner;
     app.request_visible_artwork(visible_artwork);
+    if app.navigation.view == AppView::Library && app.navigation.page.is_catalog() {
+        let mut hovered_backdrop = None;
+        for entry in &card_focus {
+            if (entry.focused || entry.response.hovered())
+                && let HomeAction::Select(item_id) = &entry.selection
+            {
+                hovered_backdrop = app
+                    .items
+                    .iter()
+                    .find(|item| &item.id == item_id)
+                    .map(|item| item.backdrop_id.clone())
+                    .or_else(|| Some(item_id.clone()));
+                break;
+            }
+        }
+        app.hovered_backdrop_id = hovered_backdrop;
+    } else if app.navigation.view != AppView::Home {
+        app.hovered_backdrop_id = None;
+    }
     if app.navigation.view == AppView::Library && app.navigation.page.is_catalog() {
         // Each card occupies 150 px plus the 6 px shelf gap. Treat the number
         // visible across this window as one row when scheduling the next page.
@@ -2976,6 +3004,7 @@ fn home_view(
     ) {
         app.apply_home_action(action);
     }
+    app.hovered_backdrop_id = app.home.hovered_backdrop_id.clone();
 }
 
 fn connection_progress(ui: &mut egui::Ui, colors: Palette, message: &str) {
@@ -3753,24 +3782,6 @@ fn music_queue_panel(ui: &mut egui::Ui, app: &mut KattriApp, navigation: &[NavAc
 }
 
 fn playlists_page(ui: &mut egui::Ui, app: &mut KattriApp) {
-    // The local list is drawn first and regardless of server state: it belongs to this profile.
-    for intent in local_playlist::show(ui, app) {
-        match intent {
-            local_playlist::LocalPlaylistIntent::Play(entry_id) => {
-                app.play_local_playlist_entry(&entry_id);
-            }
-            local_playlist::LocalPlaylistIntent::Remove(entry_id) => {
-                app.remove_local_playlist_entry(&entry_id);
-            }
-            local_playlist::LocalPlaylistIntent::MoveUp(entry_id) => {
-                app.move_local_playlist_entry(&entry_id, true);
-            }
-            local_playlist::LocalPlaylistIntent::MoveDown(entry_id) => {
-                app.move_local_playlist_entry(&entry_id, false);
-            }
-        }
-    }
-    ui.add_space(16.0);
     use playlists::{
         AddableMedia, OpenPlaylist, PlaylistCard, PlaylistEntry as UiPlaylistEntry, PlaylistInput,
     };
@@ -3872,6 +3883,35 @@ fn playlists_page(ui: &mut egui::Ui, app: &mut KattriApp) {
     );
     for intent in response.intents {
         app.apply_playlist_intent(intent);
+    }
+
+    // Quietly render the profile-local playlist below server playlists inside a soft surface card.
+    ui.add_space(24.0);
+    let colors = theme::active_palette();
+    let local_intents = egui::Frame::new()
+        .fill(colors.panel)
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(20, 16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            local_playlist::show(ui, app)
+        })
+        .inner;
+    for intent in local_intents {
+        match intent {
+            local_playlist::LocalPlaylistIntent::Play(entry_id) => {
+                app.play_local_playlist_entry(&entry_id);
+            }
+            local_playlist::LocalPlaylistIntent::Remove(entry_id) => {
+                app.remove_local_playlist_entry(&entry_id);
+            }
+            local_playlist::LocalPlaylistIntent::MoveUp(entry_id) => {
+                app.move_local_playlist_entry(&entry_id, true);
+            }
+            local_playlist::LocalPlaylistIntent::MoveDown(entry_id) => {
+                app.move_local_playlist_entry(&entry_id, false);
+            }
+        }
     }
 }
 
@@ -6198,7 +6238,8 @@ fn linked_results_section(
     };
     let notice = app.linked_notice.clone();
     let library = app.linked_library.clone();
-    if linked.groups().is_empty() && notice.is_none() && library.is_none() {
+    // Hide empty "From other servers / no profile is signed in" noise on browse/search pages.
+    if linked.groups().is_empty() && library.is_none() {
         return;
     }
     let rows: Vec<(usize, String, String)> = linked

@@ -601,12 +601,29 @@ fn now_playing_label(session: &RemoteSession) -> Option<String> {
 }
 
 fn online_badge(ui: &mut egui::Ui, session: &RemoteSession, colors: Palette) {
-    let (text, color) = match session.is_active {
-        Some(true) => ("Online", colors.accent),
-        Some(false) => ("Offline", colors.muted),
-        None => ("Unknown", colors.muted),
+    let (text, dot, fill) = match session.is_active {
+        Some(true) => (
+            "Online",
+            Color32::from_rgb(0x34, 0xD3, 0x99),
+            Color32::from_rgba_unmultiplied(0x34, 0xD3, 0x99, 26),
+        ),
+        Some(false) => ("Offline", colors.muted, colors.raised),
+        None => ("Unknown", colors.muted, colors.raised),
     };
-    ui.label(RichText::new(text).small().color(color));
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, dot.gamma_multiply(0.35)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.5, dot);
+                ui.label(RichText::new(text).size(11.5).strong().color(dot));
+            });
+        });
 }
 
 pub(crate) fn show(
@@ -615,30 +632,44 @@ pub(crate) fn show(
     colors: Palette,
     gamepad_actions: &mut Vec<NavAction>,
 ) {
-    ui.heading(RichText::new("Devices").color(colors.text));
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Control another Jellyfin session, or play the selected item on it.")
-            .color(colors.muted),
-    );
-    ui.add_space(12.0);
-
     ui.horizontal(|ui| {
-        let refresh = ui.add_enabled(
-            !app.devices.is_loading(),
-            egui::Button::new(if app.devices.is_loading() {
-                "Refreshing…"
-            } else {
-                "Refresh"
-            }),
-        );
-        if refresh.clicked() {
-            app.request_remote_sessions();
-        }
-        if app.devices.is_loading() {
-            ui.spinner();
-        }
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Devices")
+                    .size(28.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.label(
+                RichText::new("Control another Jellyfin session, or play the selected item on it.")
+                    .size(13.0)
+                    .color(colors.muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let refresh = ui.add_enabled(
+                !app.devices.is_loading(),
+                egui::Button::new(
+                    RichText::new(if app.devices.is_loading() {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    })
+                    .size(13.0)
+                    .strong(),
+                )
+                .corner_radius(egui::CornerRadius::same(18))
+                .min_size(egui::vec2(96.0, 34.0)),
+            );
+            if refresh.clicked() {
+                app.request_remote_sessions();
+            }
+            if app.devices.is_loading() {
+                ui.spinner();
+            }
+        });
     });
+    ui.add_space(16.0);
 
     if let Some(notice) = app.devices.notice() {
         ui.add_space(6.0);
@@ -698,16 +729,38 @@ pub(crate) fn show(
                 let denied = app.devices.is_denied(&target);
                 let controllable = session.controllable() && !denied;
                 let feedback = app.devices.feedback(&target);
-                egui::Frame::group(ui.style())
+                egui::Frame::new()
                     .fill(colors.panel)
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            let dname = display_name(session);
+                            let initials: String = dname
+                                .split_whitespace()
+                                .filter_map(|w| w.chars().next())
+                                .take(2)
+                                .collect::<String>()
+                                .to_uppercase();
+                            let (tile, _) = ui
+                                .allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                tile,
+                                egui::CornerRadius::same(10),
+                                colors.raised,
+                            );
+                            ui.painter().text(
+                                tile.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if initials.is_empty() { "DV" } else { &initials },
+                                egui::FontId::proportional(14.0),
+                                colors.text,
+                            );
+                            ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(display_name(session))
-                                        .strong()
-                                        .color(colors.text),
+                                    RichText::new(dname).size(16.5).strong().color(colors.text),
                                 );
                                 let mut details = Vec::new();
                                 if let Some(client) = session
@@ -727,7 +780,7 @@ pub(crate) fn show(
                                 if !details.is_empty() {
                                     ui.label(
                                         RichText::new(details.join(" · "))
-                                            .small()
+                                            .size(12.5)
                                             .color(colors.muted),
                                     );
                                 }
@@ -743,13 +796,52 @@ pub(crate) fn show(
                             );
                         });
 
+                        ui.add_space(10.0);
                         if let Some(playing) = now_playing_label(session) {
-                            ui.label(RichText::new(playing).small().color(colors.accent));
+                            ui.label(
+                                RichText::new(playing)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(colors.text),
+                            );
+                            if DevicesScreenState::can_seek(session) {
+                                let max = DevicesScreenState::seek_max_ticks(session);
+                                let pos = app.devices.seek_draft_ticks(session);
+                                let frac = if max > 0 {
+                                    (pos as f32 / max as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add_space(4.0);
+                                let bar_w = ui.available_width().min(420.0);
+                                let (bar_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(bar_w, 5.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    egui::CornerRadius::same(3),
+                                    colors.raised,
+                                );
+                                let fill_rect = egui::Rect::from_min_size(
+                                    bar_rect.min,
+                                    egui::vec2(bar_rect.width() * frac, bar_rect.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    egui::CornerRadius::same(3),
+                                    colors.accent,
+                                );
+                            }
                         } else {
-                            ui.label(RichText::new("Nothing playing").small().color(colors.muted));
+                            ui.label(
+                                RichText::new("Nothing playing")
+                                    .size(12.5)
+                                    .color(colors.muted),
+                            );
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let mut col = 0;
                             let focus = app.devices.focus_position();
@@ -845,7 +937,7 @@ pub(crate) fn show(
                             }
                         });
                     });
-                ui.add_space(6.0);
+                ui.add_space(12.0);
             }
         });
 

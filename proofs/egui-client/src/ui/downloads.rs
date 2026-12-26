@@ -217,17 +217,31 @@ pub(crate) fn show(
     session: Option<SessionOwner<'_>>,
 ) -> Vec<DownloadIntent> {
     let mut intents = Vec::new();
-    ui.label(
-        RichText::new(ui_text(ids::DOWNLOADS_HEADING))
-            .color(colors.text)
-            .strong()
-            .size(26.0),
-    );
-    ui.add_space(theme::SPACE_SM);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(ui_text(ids::DOWNLOADS_HEADING))
+                    .color(colors.text)
+                    .strong()
+                    .size(28.0),
+            );
+            ui.label(
+                RichText::new("Offline movies and episodes saved on this device.")
+                    .color(colors.muted)
+                    .size(13.0),
+            );
+        });
+    });
+    ui.add_space(theme::SPACE_MD);
     if rows.is_empty() {
         ui.add_space(70.0);
         ui.vertical_centered(|ui| {
-            super::empty_state_panel(ui, colors, ui_text(ids::DOWNLOADS_EMPTY), "");
+            super::empty_state_panel(
+                ui,
+                colors,
+                ui_text(ids::DOWNLOADS_EMPTY),
+                "Open any movie or episode and select Download to watch offline.",
+            );
         });
         return intents;
     }

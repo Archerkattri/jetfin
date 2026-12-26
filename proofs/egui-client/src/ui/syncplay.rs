@@ -228,51 +228,112 @@ impl SyncPlayScreenState {
 }
 
 pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
-    ui.heading(RichText::new("Watch Together").color(colors.text));
-    ui.add_space(6.0);
-    ui.label(RichText::new("Create a group or join a room to watch in sync.").color(colors.muted));
-    ui.add_space(20.0);
+    let accent_luma = (u16::from(colors.accent.r()) * 299
+        + u16::from(colors.accent.g()) * 587
+        + u16::from(colors.accent.b()) * 114)
+        / 1000;
+    let accent_fg = if accent_luma > 150 {
+        Color32::from_rgb(0x11, 0x11, 0x14)
+    } else {
+        Color32::WHITE
+    };
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("New group").strong().color(colors.text));
-        ui.add_space(8.0);
-        let input = ui.add_sized(
-            [(ui.available_width() - 170.0).clamp(100.0, 320.0), 38.0],
-            egui::TextEdit::singleline(&mut app.sync_play_ui.group_name)
-                .id(egui::Id::unique("syncplay-group-name"))
-                .hint_text("Group name"),
-        );
-        input.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Group name"));
-        let create = ui.add_enabled(
-            !app.sync_play_ui.creating()
-                && app.joined_sync_play_group_id().is_none()
-                && !app.sync_play_ui.group_name.trim().is_empty(),
-            egui::Button::new(if app.sync_play_ui.creating() {
-                "Creating…"
-            } else {
-                "Create group"
-            }),
-        );
-        accessible_button(&create, "Create SyncPlay group");
-        if create.clicked() {
-            app.create_sync_play_group_from_ui();
-        }
-    });
-
-    ui.add_space(20.0);
     ui.horizontal(|ui| {
-        ui.heading(RichText::new("Available groups").color(colors.text));
-        ui.add_space(10.0);
-        let refresh = ui.button("Refresh");
-        accessible_button(&refresh, "Refresh available SyncPlay groups");
-        if refresh.clicked() {
-            app.request_sync_play_groups();
-        }
-        if app.sync_play_ui.is_loading() {
-            ui.spinner();
-            ui.label(RichText::new("Loading groups…").color(colors.muted));
-        }
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Watch Together")
+                    .size(28.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.label(
+                RichText::new("Create a group or join a room to watch in sync.")
+                    .size(13.0)
+                    .color(colors.muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let refresh = ui.add(
+                egui::Button::new(RichText::new("Refresh").size(13.0).strong())
+                    .corner_radius(egui::CornerRadius::same(18))
+                    .min_size(egui::vec2(96.0, 34.0)),
+            );
+            accessible_button(&refresh, "Refresh available SyncPlay groups");
+            if refresh.clicked() {
+                app.request_sync_play_groups();
+            }
+            if app.sync_play_ui.is_loading() {
+                ui.spinner();
+            }
+        });
     });
+    ui.add_space(18.0);
+
+    egui::Frame::new()
+        .fill(colors.panel)
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(20, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("New group")
+                        .size(13.5)
+                        .strong()
+                        .color(colors.muted),
+                );
+                ui.add_space(10.0);
+                let input = ui.add_sized(
+                    [(ui.available_width() - 180.0).clamp(140.0, 360.0), 38.0],
+                    egui::TextEdit::singleline(&mut app.sync_play_ui.group_name)
+                        .id(egui::Id::unique("syncplay-group-name"))
+                        .hint_text("Group name"),
+                );
+                input.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Group name")
+                });
+                let create_enabled = !app.sync_play_ui.creating()
+                    && app.joined_sync_play_group_id().is_none()
+                    && !app.sync_play_ui.group_name.trim().is_empty();
+                let create = ui.add_enabled(
+                    create_enabled,
+                    egui::Button::new(
+                        RichText::new(if app.sync_play_ui.creating() {
+                            "Creating…"
+                        } else {
+                            "Create group"
+                        })
+                        .size(13.0)
+                        .strong()
+                        .color(if create_enabled {
+                            accent_fg
+                        } else {
+                            colors.muted
+                        }),
+                    )
+                    .fill(if create_enabled {
+                        colors.accent
+                    } else {
+                        colors.raised
+                    })
+                    .corner_radius(egui::CornerRadius::same(18))
+                    .min_size(egui::vec2(126.0, 36.0)),
+                );
+                accessible_button(&create, "Create SyncPlay group");
+                if create.clicked() {
+                    app.create_sync_play_group_from_ui();
+                }
+            });
+        });
+
+    ui.add_space(22.0);
+    ui.label(
+        RichText::new("Available groups")
+            .size(17.0)
+            .strong()
+            .color(colors.text),
+    );
+    ui.add_space(6.0);
 
     if app.sync_play_ui.has_action_error()
         || app.sync_play_ui.has_list_failed()
@@ -368,23 +429,76 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                         } else {
                             group.group_name.as_str()
                         };
-                        egui::Frame::group(ui.style())
+                        egui::Frame::new()
                             .fill(colors.panel)
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::symmetric(20, 16))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
+                                    let room_initial: String = display_name
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.to_uppercase().to_string())
+                                        .unwrap_or_else(|| "W".to_owned());
+                                    let (badge, _) = ui.allocate_exact_size(
+                                        egui::vec2(44.0, 44.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        badge,
+                                        egui::CornerRadius::same(10),
+                                        colors.raised,
+                                    );
+                                    ui.painter().text(
+                                        badge.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        room_initial,
+                                        egui::FontId::proportional(17.0),
+                                        colors.text,
+                                    );
+                                    ui.add_space(12.0);
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new(display_name).strong().color(colors.text),
+                                            RichText::new(display_name)
+                                                .size(16.0)
+                                                .strong()
+                                                .color(colors.text),
                                         );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} · {:?}",
-                                                participant_count(group.participants.len()),
-                                                group.state
-                                            ))
-                                            .color(colors.muted),
-                                        );
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(participant_count(
+                                                    group.participants.len(),
+                                                ))
+                                                .size(12.5)
+                                                .color(colors.muted),
+                                            );
+                                            let state_label = format!("{:?}", group.state);
+                                            let state_color = match group.state {
+                                                GroupState::Playing => {
+                                                    Color32::from_rgb(0x34, 0xD3, 0x99)
+                                                }
+                                                GroupState::Paused => {
+                                                    Color32::from_rgb(0xFB, 0xBF, 0x24)
+                                                }
+                                                _ => colors.muted,
+                                            };
+                                            egui::Frame::new()
+                                                .fill(colors.raised)
+                                                .corner_radius(egui::CornerRadius::same(10))
+                                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(state_label)
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(state_color),
+                                                    );
+                                                });
+                                        });
                                         if !group.participants.is_empty() {
+                                            ui.add_space(3.0);
                                             ui.label(
                                                 RichText::new(participant_summary(
                                                     &group.participants,
@@ -399,15 +513,22 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                                         |ui| {
                                             let already_joined = joined_id.as_deref()
                                                 == Some(group.group_id.as_str());
+                                            let join_enabled = !already_joined
+                                                && joined_id.is_none()
+                                                && !app.sync_play_join_pending();
                                             let join = ui.add_enabled(
-                                                !already_joined
-                                                    && joined_id.is_none()
-                                                    && !app.sync_play_join_pending(),
-                                                egui::Button::new(if already_joined {
-                                                    "Joined"
-                                                } else {
-                                                    "Join"
-                                                }),
+                                                join_enabled,
+                                                egui::Button::new(
+                                                    RichText::new(if already_joined {
+                                                        "Joined"
+                                                    } else {
+                                                        "Join"
+                                                    })
+                                                    .size(13.0)
+                                                    .strong(),
+                                                )
+                                                .corner_radius(egui::CornerRadius::same(8))
+                                                .min_size(egui::vec2(84.0, 34.0)),
                                             );
                                             let access_name = if already_joined {
                                                 format!(
@@ -434,7 +555,7 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                                     );
                                 });
                             });
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
                     }
                 });
         }

@@ -3,6 +3,78 @@ use egui::{Color32, Rect, load::SizedTexture};
 use super::row::{cover_uv, gradient_quad};
 use crate::theme::Palette;
 
+/// Which view state determines the ambient backdrop rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmbientPageKind {
+    Disconnected,
+    Home,
+    Details,
+    Browse,
+    Utility,
+}
+
+/// Inputs used to choose which item drives the ambient backdrop this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct AmbientInput<'a> {
+    pub page: AmbientPageKind,
+    pub selected_item_id: Option<&'a str>,
+    pub hovered_backdrop_id: Option<&'a str>,
+    pub hero_item_id: Option<&'a str>,
+    pub hero_visible: bool,
+    pub page_fallback_id: Option<&'a str>,
+}
+
+/// Chosen ambient target for the current frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbientTarget<'a> {
+    pub item_id: Option<&'a str>,
+    /// When true, callers must only display artwork belonging to `item_id` (no stale previous slide).
+    pub strict: bool,
+}
+
+/// Pure per-page ambient backdrop selection rules:
+/// - Disconnected: cached ambient only (`item_id = None`).
+/// - Details: locked to the open item.
+/// - Home with hovered/TV-focused card: follows that card immediately.
+/// - Home with hero visible and no hover: strictly locked to the active hero slide.
+/// - Home scrolled past hero: unlimited (hovered card, otherwise hero/last ambient).
+/// - Browse / Search: hovered/TV-focused card, otherwise first page item or last ambient.
+/// - Utility / Settings: calm theme fallback glow (`item_id = None`).
+pub fn resolve_ambient_target(input: AmbientInput<'_>) -> AmbientTarget<'_> {
+    match input.page {
+        AmbientPageKind::Disconnected | AmbientPageKind::Utility => AmbientTarget {
+            item_id: None,
+            strict: false,
+        },
+        AmbientPageKind::Details => AmbientTarget {
+            item_id: input.selected_item_id,
+            strict: input.selected_item_id.is_some(),
+        },
+        AmbientPageKind::Home => {
+            if let Some(hovered) = input.hovered_backdrop_id {
+                AmbientTarget {
+                    item_id: Some(hovered),
+                    strict: false,
+                }
+            } else if input.hero_visible {
+                AmbientTarget {
+                    item_id: input.hero_item_id,
+                    strict: input.hero_item_id.is_some(),
+                }
+            } else {
+                AmbientTarget {
+                    item_id: input.hero_item_id.or(input.page_fallback_id),
+                    strict: false,
+                }
+            }
+        }
+        AmbientPageKind::Browse => AmbientTarget {
+            item_id: input.hovered_backdrop_id.or(input.page_fallback_id),
+            strict: false,
+        },
+    }
+}
+
 #[derive(Default)]
 pub struct AmbientBackdrop {
     current: Option<SizedTexture>,
@@ -141,5 +213,105 @@ mod tests {
             assert!(uv.min.is_finite() && uv.max.is_finite());
             assert!(uv.min.x >= 0.0 && uv.min.y >= 0.0 && uv.max.x <= 1.0 && uv.max.y <= 1.0);
         }
+    }
+
+    #[test]
+    fn home_hero_visible_is_strictly_locked_to_hero_slide() {
+        let target = resolve_ambient_target(AmbientInput {
+            page: AmbientPageKind::Home,
+            selected_item_id: None,
+            hovered_backdrop_id: None,
+            hero_item_id: Some("hero-2"),
+            hero_visible: true,
+            page_fallback_id: Some("fallback"),
+        });
+        assert_eq!(
+            target,
+            AmbientTarget {
+                item_id: Some("hero-2"),
+                strict: true,
+            }
+        );
+    }
+
+    #[test]
+    fn home_hover_overrides_hero_and_scrolled_is_unlimited() {
+        let hovered = resolve_ambient_target(AmbientInput {
+            page: AmbientPageKind::Home,
+            selected_item_id: None,
+            hovered_backdrop_id: Some("card-9"),
+            hero_item_id: Some("hero-2"),
+            hero_visible: true,
+            page_fallback_id: None,
+        });
+        assert_eq!(
+            hovered,
+            AmbientTarget {
+                item_id: Some("card-9"),
+                strict: false,
+            }
+        );
+
+        let scrolled = resolve_ambient_target(AmbientInput {
+            page: AmbientPageKind::Home,
+            selected_item_id: None,
+            hovered_backdrop_id: None,
+            hero_item_id: None,
+            hero_visible: false,
+            page_fallback_id: Some("row-item-1"),
+        });
+        assert_eq!(
+            scrolled,
+            AmbientTarget {
+                item_id: Some("row-item-1"),
+                strict: false,
+            }
+        );
+    }
+
+    #[test]
+    fn details_browse_and_utility_pages_follow_distinct_rules() {
+        assert_eq!(
+            resolve_ambient_target(AmbientInput {
+                page: AmbientPageKind::Details,
+                selected_item_id: Some("detail-1"),
+                hovered_backdrop_id: Some("other"),
+                hero_item_id: Some("hero"),
+                hero_visible: true,
+                page_fallback_id: None,
+            }),
+            AmbientTarget {
+                item_id: Some("detail-1"),
+                strict: true,
+            }
+        );
+        assert_eq!(
+            resolve_ambient_target(AmbientInput {
+                page: AmbientPageKind::Browse,
+                selected_item_id: None,
+                hovered_backdrop_id: None,
+                hero_item_id: None,
+                hero_visible: false,
+                page_fallback_id: Some("movie-1"),
+            }),
+            AmbientTarget {
+                item_id: Some("movie-1"),
+                strict: false,
+            }
+        );
+        assert_eq!(
+            resolve_ambient_target(AmbientInput {
+                page: AmbientPageKind::Utility,
+                selected_item_id: None,
+                hovered_backdrop_id: Some("movie-1"),
+                hero_item_id: Some("hero"),
+                hero_visible: true,
+                page_fallback_id: Some("movie-1"),
+            }),
+            AmbientTarget {
+                item_id: None,
+                strict: false,
+            }
+        );
     }
 }
