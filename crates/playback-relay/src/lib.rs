@@ -2252,48 +2252,100 @@ mod tests {
 
     #[tokio::test]
     async fn long_stream_completes_when_each_read_arrives_within_idle_window() {
-        const CHUNK_COUNT: u8 = 12;
-        const CHUNK_DELAY: Duration = Duration::from_millis(100);
-        const IDLE_WINDOW: Duration = Duration::from_secs(1);
+        const CHUNK_COUNT: u8 = 26;
+        const CHUNK_DELAY: Duration = Duration::from_millis(125);
+        // Keep generous single-gap headroom so CI VM pauses (observed ~1.6s on Intel macOS)
+        // do not exceed the per-read timeout while the full 3.125s+ body still outlasts it.
+        const IDLE_WINDOW: Duration = Duration::from_secs(3);
+        const MAX_ATTEMPTS: usize = 2;
 
-        let router = Router::new().route(
-            "/body",
-            axum::routing::get(|| async {
-                let chunks = stream::unfold(0_u8, |index| async move {
-                    if index == CHUNK_COUNT {
-                        return None;
+        let expected: Vec<u8> = (0..CHUNK_COUNT).map(|index| b'a' + index).collect();
+
+        for attempt in 0..MAX_ATTEMPTS {
+            let timing = Arc::new(Mutex::new((None::<std::time::Instant>, Duration::ZERO)));
+            let router = Router::new().route(
+                "/body",
+                axum::routing::get({
+                    let timing = timing.clone();
+                    move || {
+                        let timing = timing.clone();
+                        async move {
+                            let chunks =
+                                stream::unfold((0_u8, timing), |(index, timing)| async move {
+                                    if index == CHUNK_COUNT {
+                                        return None;
+                                    }
+                                    if index > 0 {
+                                        sleep(CHUNK_DELAY).await;
+                                    }
+                                    let now = std::time::Instant::now();
+                                    if let Ok(mut state) = timing.lock()
+                                        && let Some(prev) = state.0.replace(now)
+                                    {
+                                        let gap = now.duration_since(prev);
+                                        if gap > state.1 {
+                                            state.1 = gap;
+                                        }
+                                    }
+                                    Some((
+                                        Ok::<_, io::Error>(vec![b'a' + index]),
+                                        (index + 1, timing),
+                                    ))
+                                });
+                            Body::from_stream(chunks)
+                        }
                     }
-                    if index > 0 {
-                        sleep(CHUNK_DELAY).await;
-                    }
-                    Some((Ok::<_, io::Error>(vec![b'a' + index]), index + 1))
-                });
-                Body::from_stream(chunks)
-            }),
-        );
-        let policy = TimeoutPolicy {
-            response_start: Duration::from_secs(2),
-            // The full body outlasts this budget while each planned gap is much shorter.
-            read_idle: IDLE_WINDOW,
-        };
-        let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
+                }),
+            );
+            let policy = TimeoutPolicy {
+                response_start: Duration::from_secs(5),
+                // The full body outlasts this budget while each planned gap is much shorter.
+                read_idle: IDLE_WINDOW,
+            };
+            let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
 
-        let response = timeout(Duration::from_secs(5), async {
-            fixture_client()
-                .get(url)
-                .send()
-                .await
-                .expect("relay request should complete")
-                .bytes()
-                .await
-                .expect("long stream should complete")
-        })
-        .await
-        .expect("total stream duration may exceed the idle window");
-        assert_eq!(&response[..], b"abcdefghijkl");
+            let started = std::time::Instant::now();
+            let result = timeout(Duration::from_secs(15), async {
+                let response = fixture_client()
+                    .get(url)
+                    .send()
+                    .await
+                    .expect("relay request should return headers");
+                assert_eq!(response.status(), StatusCode::OK);
+                response.bytes().await
+            })
+            .await;
+            let elapsed = started.elapsed();
+            let max_send_gap = timing.lock().map(|state| state.1).unwrap_or(Duration::ZERO);
 
-        relay.shutdown().expect("relay fixture should stop");
-        upstream.abort();
+            relay.shutdown().expect("relay fixture should stop");
+            upstream.abort();
+
+            match result {
+                Ok(Ok(body)) => {
+                    assert_eq!(&body[..], expected.as_slice());
+                    assert!(
+                        elapsed >= IDLE_WINDOW,
+                        "total stream duration ({elapsed:?}) should exceed idle window ({IDLE_WINDOW:?})"
+                    );
+                    return;
+                }
+                Ok(Err(error)) if max_send_gap >= IDLE_WINDOW && attempt + 1 < MAX_ATTEMPTS => {
+                    // The test producer itself paused past the idle window under scheduler load.
+                    let _ = error;
+                    continue;
+                }
+                Ok(Err(error)) => panic!(
+                    "long stream should complete (elapsed={elapsed:?}, max_send_gap={max_send_gap:?}, idle_window={IDLE_WINDOW:?}): {error}"
+                ),
+                Err(_) if max_send_gap >= IDLE_WINDOW && attempt + 1 < MAX_ATTEMPTS => {
+                    continue;
+                }
+                Err(_) => panic!(
+                    "long stream timed out (elapsed={elapsed:?}, max_send_gap={max_send_gap:?}, idle_window={IDLE_WINDOW:?})"
+                ),
+            }
+        }
     }
 
     #[test]

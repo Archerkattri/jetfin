@@ -63,6 +63,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends pkg-config libudev-dev
 
       - name: Collect successful release workflow artifacts
+        id: collect_assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
@@ -74,6 +75,7 @@ jobs:
           --output-dir dist/release-assets
 
       - name: Install pinned SBOM and advisory tools
+        id: install_tools
         run: |
           set -euo pipefail
           cargo install --locked --version 0.7.7 cargo-auditable
@@ -84,6 +86,7 @@ jobs:
       # is recorded beside each release package, but it does not claim to be the packaged
       # Windows/macOS/Linux executable unless the hashes match a package-side executable.
       - name: Build the source-matched auditable Linux audit binary
+        id: build_audit_binary
         env:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: cargo auditable build --release --locked -p egui-gl-host-proof --bin jellyfin-kattri
@@ -92,12 +95,29 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/sbom
-          cargo audit --json bin target/release/jellyfin-kattri > dist/sbom/source-build-audit.json
+          # Hash the subject before auditing so the digest is always preserved even if
+          # cargo audit exits non-zero on a newly disclosed vulnerability.
           sha256sum target/release/jellyfin-kattri > dist/sbom/source-build-audit-binary.sha256
+          audit_args=(--json)
+          # Honor the documented, time-bounded RUSTSEC-2026-0293 exception in deny.toml
+          # (ringbuf 0.4.8 via librqbit-utp 0.7.0, where librqbit-utp stores u8 bytes with
+          # no panicking Drop; no safe upstream crates.io release yet). All other advisories
+          # continue to hard-fail, and this waiver automatically stops applying once expired
+          # or removed from deny.toml.
+          waiver_expiry="2027-01-22"
+          today="$(date -u +%Y-%m-%d)"
+          if [[ "$today" < "$waiver_expiry" || "$today" == "$waiver_expiry" ]] \
+            && grep -Eq '^[[:space:]]*\{[[:space:]]*id[[:space:]]*=[[:space:]]*"RUSTSEC-2026-0293"' deny.toml; then
+            echo "Applying unexpired deny.toml waiver for RUSTSEC-2026-0293 (expires ${waiver_expiry})"
+            audit_args+=(--ignore RUSTSEC-2026-0293)
+          fi
+          cargo audit "${audit_args[@]}" bin target/release/jellyfin-kattri > dist/sbom/source-build-audit.json
 
       - name: Export the Rust dependency SBOM from Cargo.lock
+        if: ${{ !cancelled() && steps.install_tools.outcome == 'success' }}
         run: |
           set -euo pipefail
+          mkdir -p dist/sbom
           cargo cyclonedx --manifest-path proofs/egui-gl-host/Cargo.toml \
             --format json --override-filename rust-dependencies
           # cargo-cyclonedx writes one BOM per workspace member. Bind the host package's BOM (it
@@ -113,8 +133,10 @@ jobs:
             | xargs -r rm -f
 
       - name: Scan exact release executable evidence
+        if: ${{ !cancelled() && steps.collect_assets.outcome == 'success' && steps.install_tools.outcome == 'success' }}
         run: |
           set -euo pipefail
+          mkdir -p dist/sbom
           python3 "$RUNNER_TEMP/kattri-sbom-tools/audit-release-executables.py" \
             --asset-root dist/release-assets \
             --output-dir dist/sbom
