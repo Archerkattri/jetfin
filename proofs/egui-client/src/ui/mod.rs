@@ -60,7 +60,7 @@ use crate::ui::selection::LibrarySelection;
 use crate::worker::HomeRowKind;
 use egui::{self, Align, Align2, Color32, CornerRadius, FontId, RichText, Stroke};
 use jellyfin_api::{ItemFilter, ItemSortOrder};
-use kattri_client_core::focus::{FocusGraph, FocusId, FocusNode, NavAction};
+use kattri_client_core::focus::{FocusGraph, FocusId, NavAction};
 use kattri_client_core::server_compat::{CompatibilityVerdict, ServerCompatibility};
 use kattri_i18n::ids;
 use std::time::Duration;
@@ -6785,22 +6785,13 @@ fn move_media_focus(
         enter_content,
         top_bar_tab,
     } = options;
+    let focused_item_was_removed = graph
+        .refresh_layout(entries, |entry| (entry.row, &entry.id, entry.center_x))
+        .ok()?;
     if entries.is_empty() {
-        let _ = graph.set_rows(Vec::new());
-        return None;
-    }
-
-    let previous = graph.current().cloned();
-    let row_count = entries.iter().map(|entry| entry.row).max().unwrap_or(0) + 1;
-    let mut rows = vec![Vec::new(); row_count];
-    for entry in entries {
-        rows[entry.row].push(FocusNode::new(entry.id.clone(), entry.center_x));
-    }
-    if graph.set_rows(rows).is_err() {
         return None;
     }
     let current = graph.current().cloned();
-    let focused_item_was_removed = previous.is_some() && previous != current;
     if !focused_item_was_removed && let Some(active) = entries.iter().find(|entry| entry.focused) {
         graph.focus(&active.id);
     }
