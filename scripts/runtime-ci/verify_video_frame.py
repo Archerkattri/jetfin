@@ -20,9 +20,13 @@ def paeth(left: int, above: int, upper_left: int) -> int:
 
 
 def decode_png(path: Path) -> tuple[int, int, int, bytes]:
-    data = path.read_bytes()
-    if not data or len(data) > MAX_FILE_BYTES:
+    size = path.stat().st_size
+    if not 0 < size <= MAX_FILE_BYTES:
         raise ValueError("frame PNG is empty or exceeds the 16 MiB bound")
+    with path.open("rb") as stream:
+        data = stream.read(size + 1)
+    if len(data) != size:
+        raise ValueError("frame PNG size changed while reading")
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError("frame capture is not a PNG")
 
@@ -36,9 +40,9 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
         chunk_end = offset + 12 + length
         if chunk_end > len(data):
             raise ValueError("PNG chunk exceeds the file bound")
-        body = data[offset + 8 : offset + 8 + length]
+        body = memoryview(data)[offset + 8 : offset + 8 + length]
         declared_crc = int.from_bytes(data[offset + 8 + length : chunk_end], "big")
-        if zlib.crc32(kind + body) & 0xFFFFFFFF != declared_crc:
+        if zlib.crc32(body, zlib.crc32(kind)) & 0xFFFFFFFF != declared_crc:
             raise ValueError("PNG chunk checksum is invalid")
         if kind == b"IHDR":
             if width is not None or length != 13:
@@ -63,8 +67,10 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
     channels = 3 if color_type == 2 else 4
     stride = width * channels
     expected = height * (stride + 1)
+    del body, data
     inflater = zlib.decompressobj()
-    raster = inflater.decompress(bytes(compressed), expected + 1)
+    raster = inflater.decompress(compressed, expected + 1)
+    del compressed
     if len(raster) > expected or inflater.unconsumed_tail:
         raise ValueError("PNG pixel data exceeds its declared dimensions")
     raster += inflater.flush()
@@ -77,6 +83,10 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
         filter_type = raster[source]
         source += 1
         row_start = y * stride
+        if filter_type == 0:
+            rows[row_start : row_start + stride] = raster[source : source + stride]
+            source += stride
+            continue
         prior_start = (y - 1) * stride
         for index in range(stride):
             value = raster[source + index]
@@ -95,6 +105,7 @@ def decode_png(path: Path) -> tuple[int, int, int, bytes]:
                 raise ValueError("PNG uses an unknown row filter")
             rows[row_start + index] = value & 0xFF
         source += stride
+    del raster
     return width, height, channels, bytes(rows)
 
 

@@ -1442,15 +1442,13 @@ impl MergeIndex {
     fn place(&mut self, copy: MediaCopy) -> IngestOutcome {
         let providers = copy.provider_ids.all();
         if providers.is_empty() {
-            let key = copy.group_key();
-            return if let Some(group_index) = self.groups.iter().position(|group| group.key == key)
-            {
-                self.join_group(group_index, copy)
-            } else if self.groups.len() >= MAX_MERGED_GROUPS {
-                IngestOutcome::GroupLimit
-            } else {
-                self.push_group(key, copy)
-            };
+            // A scoped group contains only this item. Ingest already checked by_copy,
+            // and re-keying removes the old copy before placement or rollback.
+            debug_assert!(!self.by_copy.contains_key(&copy.item));
+            if self.groups.len() >= MAX_MERGED_GROUPS {
+                return IngestOutcome::GroupLimit;
+            }
+            return self.push_group(copy.group_key(), copy);
         }
 
         let media = copy.media;

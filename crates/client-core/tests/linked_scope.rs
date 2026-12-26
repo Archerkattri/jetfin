@@ -1016,6 +1016,110 @@ mod original {
     }
 
     #[test]
+    fn scoped_copy_survives_rejected_rekey_and_index_shifts() {
+        let a = server(GUID_A);
+        let profile = profile("main");
+        let links = linked(&profile, &[&a]);
+        let boundary = session(&profile, &[&a]);
+        let tag = boundary.tag_for(&a).expect("tag");
+        let mut index = MergeIndex::new(profile);
+        let scoped = copy(&a, "local", None, false);
+        let known = copy_titled(&a, "known", Some("42"), Some("tt1"), "Known", false, false);
+        let conflict = copy_titled(&a, "local", Some("42"), Some("tt2"), "Local", false, false);
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, scoped.clone()),
+            IngestOutcome::NewGroup(0)
+        );
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, known.clone()),
+            IngestOutcome::NewGroup(1)
+        );
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, conflict),
+            IngestOutcome::Rejected(IngestRejection::ConflictingProviderIds)
+        );
+        // Removal shifted the known group, then rollback appended the scoped copy.
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, known),
+            IngestOutcome::UpdatedCopy(0)
+        );
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, scoped.clone()),
+            IngestOutcome::UpdatedCopy(1)
+        );
+        assert_eq!(
+            index.ingest(
+                &tag,
+                &boundary,
+                &links,
+                copy(&a, "local", Some("42"), false)
+            ),
+            IngestOutcome::UpdatedCopy(0)
+        );
+        assert_eq!(index.len(), 1);
+        assert_eq!(
+            index.ingest(&tag, &boundary, &links, scoped),
+            IngestOutcome::UpdatedCopy(1)
+        );
+        let local = item(&a, "local");
+        let group = index.group_for(&local).expect("restored scoped group");
+        assert_eq!(group.key(), &GroupKey::Scoped(local));
+        assert_eq!(group.copies().len(), 1);
+        assert_eq!(index.copy_count(), 2);
+    }
+
+    /// cargo test -p kattri-client-core --release --test linked_scope bench_ingest -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual timing of linked-library ingest"]
+    fn bench_ingest() {
+        let a = server(GUID_A);
+        let profile = profile("main");
+        let links = linked(&profile, &[&a]);
+        let mut offline = links.clone();
+        offline
+            .set_connection(&a, ServerConnection::Offline)
+            .expect("linked");
+        let boundary = session(&profile, &[&a]);
+        let tag = boundary.tag_for(&a).expect("tag");
+        let mut signed_out = boundary.clone();
+        signed_out.server_signed_out(&a);
+
+        for (count, case) in [
+            (100, "scoped"),
+            (1_000, "scoped"),
+            (5_000, "scoped"),
+            (5_000, "mixed"),
+            (5_000, "provider"),
+            (5_000, "offline"),
+            (5_000, "stale"),
+        ] {
+            let rows: Vec<_> = (1..=count)
+                .map(|i| {
+                    let provider = case == "provider" || (case == "mixed" && i % 2 == 0);
+                    let tmdb = provider.then(|| i.to_string());
+                    copy(&a, &format!("{i:032x}"), tmdb.as_deref(), false)
+                })
+                .collect();
+            let mut index = MergeIndex::new(profile.clone());
+            let (scope, servers) = match case {
+                "offline" => (&boundary, &offline),
+                "stale" => (&signed_out, &links),
+                _ => (&boundary, &links),
+            };
+            let input = rows.clone();
+            let start = std::time::Instant::now();
+            for row in input {
+                std::hint::black_box(index.ingest(&tag, scope, servers, row));
+            }
+            let elapsed = start.elapsed();
+            let expected = if case == "stale" { 0 } else { count };
+            assert_eq!(index.len(), expected);
+            assert_eq!(index.copy_count(), expected);
+            println!("{case} {count} {} ns", elapsed.as_nanos());
+        }
+    }
+
+    #[test]
     fn group_and_report_bounds_hold() {
         let a = server(GUID_A);
         let profile = profile("main");
