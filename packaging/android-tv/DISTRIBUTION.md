@@ -15,11 +15,11 @@ linked primary sources before submitting.
 | Item | State |
 | --- | --- |
 | Debug-signed APK path | Preserved as the default (`--signing debug`). Output name still ends in `-debug.apk`. Debug APKs from `4490648` (1.0.13, ARM64 and x86-64) were rebuilt, signature-checked, and exercised on the API 36 TV emulator; the UI uses the shared desktop egui components in TV mode. The older `v1.0.12-dev` preview APK predates this UI and is stale. |
-| Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a`, `--profile release`, using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; no real owner key was supplied. |
+| Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a`, `--profile release`, using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; the real owner-signed `1.0.14` APK was built and published by GitHub Actions run `52002326554` on 2026-12-26. |
 | Stable app ID and device data | Application ID remains `org.jetfin.tv`; JNI entry point and manifest package are unchanged. In-place updates with the same certificate keep app data. |
 | Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.13`, `versionCode` is `1000013` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
-| GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; not run or published. |
-| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner and current changelog `1000013.txt` (with `1000012.txt` kept for the earlier preview code) are in `fastlane/metadata/android/en-US/`. Real Android TV screenshots are still missing. |
+| GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; `52002326554` succeeded and attached `Jetfin-TV-1.0.14-arm64-v8a.apk` (32,881,167 bytes) and `.sha256` to `v1.0.14`. Certificate signer SHA-256: `3c6dc267010bbf7ce8aafe12dd1e41678e8afd59eaeb3d69a499786139aeacb2`. |
+| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner and changelog `1000014.txt` (older changelogs kept for earlier preview codes) are in `fastlane/metadata/android/en-US/`. Real Android TV screenshots are still missing. |
 | Obtainium / Downloader | Instructions below. No short code was registered. |
 | Store submissions / AAB / Vega / phone-tablet | Not implemented. See blockers and feasibility notes below. |
 
@@ -181,8 +181,8 @@ desktop update feed.
 
 ## Obtainium and Downloader (no registered code)
 
-These instructions assume the owner has published a production APK and its `.sha256` on
-a GitHub Release for `https://github.com/Archerkattri/jetfin` (check the canonical
+The owner-signed production APK and its `.sha256` are published on the `v1.0.14`
+GitHub Release for `https://github.com/Archerkattri/jetfin` (check the canonical
 repository before relying on the URL).
 
 ### Obtainium
@@ -205,14 +205,13 @@ repository before relying on the URL).
 1. On a Fire TV running Fire OS (not Vega OS), install **Downloader by AFTVnews** from
    the Amazon Appstore. Enable unknown-source installation for Downloader when Fire OS
    asks.
-2. Enter the full GitHub Release asset URL directly, for example
-   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.13/Jetfin-TV-1.0.13-arm64-v8a.apk`.
-   The URL above is a pattern for a future owner-published release; it is not live until
-   the owner publishes it. No Downloader short code was registered.
+2. Enter the full GitHub Release asset URL directly:
+   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk`.
+   No Downloader short code was registered.
 3. Download and open the APK, then confirm installation. Downloader is not available on
    Vega OS devices, which cannot run APKs at all.
 4. To compare the download with the release checksum when ADB is available:
-   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.13-arm64-v8a.apk` (the exact
+   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.14-arm64-v8a.apk` (the exact
    Downloader folder can vary). Compare with the `.sha256` file from the release.
 
 ## Fastlane metadata
@@ -228,7 +227,7 @@ for IzzyOnDroid).
 | `images/icon.png` | 512x512 RGBA PNG, upscaled from `packaging/icons/kattri-128.rgba` |
 | `images/featureGraphic.png` | 1024x500 24-bit RGB PNG (no alpha) |
 | `images/tvBanner.png` | 1280x720 24-bit RGB PNG (Play store TV banner size; in-APK launcher banner is separately generated at 320x180) |
-| `changelogs/1000013.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.13` (`1000012.txt` remains for the earlier preview) |
+| `changelogs/1000014.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.14` (`1000013.txt` / `1000012.txt` remain for earlier previews) |
 
 **Still missing:** real, unaltered 16:9 Android TV screenshots of the current UI under
 `images/tvScreenshots/` (and `phoneScreenshots/` if IzzyOnDroid's review requires its
@@ -243,7 +242,7 @@ structurally prepared but not listing-complete.
 
 | Channel | What is viable now | Blockers / decisions before submission |
 | --- | --- | --- |
-| GitHub Releases + Obtainium | Owner-signed, non-debuggable ARM64 APK + checksum can be attached to a stable GitHub Release. Workflow config is ready. | Owner key and GitHub secrets are not supplied; no real-device/playback validation was done; release is not published. Debug-preview users must uninstall once to move to the owner key. |
+| GitHub Releases + Obtainium | Owner-signed, non-debuggable ARM64 APK + checksum are attached to the `v1.0.14` GitHub Release; Obtainium and Downloader URLs are live. | No real-device/playback validation was done. Debug-preview users must uninstall once to move to the owner key. |
 | IzzyOnDroid | Matches the preferred model: developer-signed release APK attached to GitHub Releases, FOSS app, stable package ID, Fastlane metadata. The validated APK is 29,215,247 bytes (under the 30 MB limit, though with only ~0.78 MB decimal headroom). It does not require building from source. | Missing real screenshots; **AI policy:** apps fully or partly created by generative AI are rejected, and this includes code, not just app behavior. The owner must assess the provenance of app code and decide whether AI-authored packaging code such as this runbook's changes can be submitted. No inclusion request was filed. |
 | F-Droid main | Fastlane metadata and FOSS license are suitable starting points. | **Not buildable under current rules without work:** `build.py` downloads the prebuilt libmpv archive from a GitHub Release (not an F-Droid-authorized trusted source), downloads the Rustls verifier AAR from `raw.githubusercontent.com` (also not a trusted Maven repository), and fetches from the network during the build. F-Droid requires building from source with its FLOSS/Debian toolchain or dependencies from trusted Maven/source. A recipe would need vendored Cargo sources, offline artifacts, an NDK/build-tools recipe, and a source build of libmpv/FFmpeg/libplacebo/dav1d or an accepted reproducible-build approach. Its Upstream metadata also cannot read `versionCode` from the manifest (the Python script passes it to `aapt2`), so update tracking needs `UpdateCheckData`/manual build blocks. F-Droid signs builds with its own key unless reproducible builds are established; switching later loses Android app data. No adopted AI-specific rule was found in the published Inclusion Policy; a GitLab proposal exists (see AI section). |
 | Amazon Appstore (Fire OS) | Accepts an APK (AAB optional). A zipaligned, owner-signed ARM64 APK targeting API 34 meets Fire OS 7 (min target 28), Fire OS 8 (30) and Fire OS 14 (34). Account registration is free. | Fire OS 16 requires `targetSdkVersion` 36, so the current API 34 build is not eligible for Fire OS 16 devices. ARM64-only excludes 32-bit Fire TV devices. Amazon removes the developer signature and re-signs/wraps the app with an Amazon signature; Amazon-installed builds cannot update over GitHub-signed builds (and vice versa). Needs physical-device testing, reviewer test credentials/Jellyfin server, listing images/privacy labels/content rating. Current preview loses sign-in after restart. No separate AI-code ban was found in the Appstore Policy Center, but Appstore Content Policy still applies. |

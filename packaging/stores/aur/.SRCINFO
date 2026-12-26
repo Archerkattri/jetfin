@@ -1,0 +1,15 @@
+pkgbase = jetfin-bin
+	pkgdesc = Native Rust desktop client for Jellyfin built with egui and libmpv
+	pkgver = 1.0.14
+	pkgrel = 1
+	url = https://github.com/Archerkattri/jetfin
+	arch = x86_64
+	license = GPL-3.0-only
+	depends = zlib
+	depends = hicolor-icon-theme
+	depends = glibc
+	options = !strip
+	source_x86_64 = kattri-1.0.14-linux-x64.AppImage::https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage
+	sha256sums_x86_64 = 990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb
+
+pkgname = jetfin-bin

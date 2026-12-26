@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>jetfin</id>
+    <version>1.0.14</version>
+    <title>Jetfin</title>
+    <authors>Archerkattri</authors>
+    <owners>Archerkattri</owners>
+    <projectUrl>https://github.com/Archerkattri/jetfin</projectUrl>
+    <projectSourceUrl>https://github.com/Archerkattri/jetfin</projectSourceUrl>
+    <packageSourceUrl>https://github.com/Archerkattri/jetfin/tree/rust-main/packaging/stores/chocolatey</packageSourceUrl>
+    <licenseUrl>https://github.com/Archerkattri/jetfin/blob/rust-main/LICENSE</licenseUrl>
+    <iconUrl>https://raw.githubusercontent.com/Archerkattri/jetfin/rust-main/fastlane/metadata/android/en-US/images/icon.png</iconUrl>
+    <releaseNotes>https://github.com/Archerkattri/jetfin/releases/tag/v1.0.14</releaseNotes>
+    <tags>jellyfin media media-player streaming rust mpv</tags>
+    <summary>Native Rust desktop client for Jellyfin built with egui and libmpv.</summary>
+    <description>Jetfin is a fast, native Jellyfin desktop client written in Rust with egui, OpenGL, and libmpv. It supports desktop and 10-foot TV modes, synced ambient backdrops, hardware-decoded playback, offline downloads, Live TV, Watch Together, and Requests &amp; Manage.</description>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <dependencies>
+      <dependency id="chocolatey-core.extension" version="1.4.0" />
+    </dependencies>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
