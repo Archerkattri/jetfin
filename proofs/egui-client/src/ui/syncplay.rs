@@ -228,9 +228,9 @@ impl SyncPlayScreenState {
 }
 
 pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
-    let accent_luma = (u16::from(colors.accent.r()) * 299
-        + u16::from(colors.accent.g()) * 587
-        + u16::from(colors.accent.b()) * 114)
+    let accent_luma = (u32::from(colors.accent.r()) * 299
+        + u32::from(colors.accent.g()) * 587
+        + u32::from(colors.accent.b()) * 114)
         / 1000;
     let accent_fg = if accent_luma > 150 {
         Color32::from_rgb(0x11, 0x11, 0x14)
