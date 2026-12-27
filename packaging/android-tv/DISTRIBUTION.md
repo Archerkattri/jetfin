@@ -240,14 +240,16 @@ for IzzyOnDroid).
 | `images/tvBanner.png` | 1280x720 24-bit RGB PNG (Play store TV banner size; in-APK launcher banner is separately generated at 320x180) |
 | `changelogs/1000014.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.14` (`1000013.txt` / `1000012.txt` remain for earlier previews) |
 
-**Still missing:** real, unaltered 16:9 Android TV screenshots of the current UI under
-`images/tvScreenshots/` (and `phoneScreenshots/` if IzzyOnDroid's review requires its
-currently selected screenshot folder; IzzyOnDroid says it picks `phoneScreenshots` even
-for its listing). The existing `assets/screenshots/*.jpg` are desktop captures and must
-not be passed off as TV screenshots. Capture at least one (Play TV requires at least one
-16:9 TV screenshot; F-Droid Latest-tab criteria expect a graphic and changelog) on real
-Android TV hardware before store submission. The Fastlane metadata is therefore
-structurally prepared but not listing-complete.
+Six emulator 16:9 Android TV screenshots are committed under
+`images/tvScreenshots/` (`01-tv-home.png` through `06-tv-collections.png`).
+**Still missing:** physical-hardware Android TV/Fire TV screenshots (and
+`phoneScreenshots/` if IzzyOnDroid's review requires its currently selected
+screenshot folder; IzzyOnDroid says it picks `phoneScreenshots` even for TV
+listings). The existing `assets/screenshots/*.jpg` are desktop captures and must
+not be passed off as TV screenshots. Capture unaltered screenshots on real
+Android TV hardware when available before final store verification. The
+Fastlane metadata is therefore prepared with emulator screenshots but not yet
+hardware-validated.
 
 ## Store readiness audit
 

@@ -1301,7 +1301,7 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     });
     ui.add_space(12.0);
     settings_card(ui, |ui| {
-        subsection_heading(ui, "Updates", colors);
+        subsection_heading(ui, ui_text(ids::UPDATE_HEADING_TITLE), colors);
         ui.checkbox(
             &mut app.settings.settings_mut().updates.check_for_updates,
             "Check for updates on startup",
@@ -1312,12 +1312,11 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             "Checks GitHub Releases on startup for new Jetfin versions.",
             12.0,
         );
+        ui.add_space(8.0);
+        super::update::show_install(ui, app, colors);
     });
     ui.add_space(12.0);
     diagnostics_section(ui, app, colors);
-    ui.add_space(12.0);
-    super::update::show_install(ui, app, colors);
-    ui.add_space(12.0);
     ui.add_space(12.0);
     super::settings_parental::show(ui, app, colors);
     finish_page(ui, app, colors, &before);
@@ -1993,7 +1992,7 @@ fn path_field(ui: &mut Ui, label: &str, value: &mut Option<PathBuf>) {
     });
 }
 
-fn about_page(ui: &mut Ui, app: &KattriApp, colors: Palette) {
+fn about_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     settings_card(ui, |ui| {
         for (label, value) in about_rows(&AboutInfo::current(
             app.runtime_about(),
@@ -2014,6 +2013,11 @@ fn about_page(ui: &mut Ui, app: &KattriApp, colors: Palette) {
                 .color(colors.text),
         );
         muted(ui, colors, scope_text(), 12.0);
+    });
+    ui.add_space(12.0);
+    settings_card(ui, |ui| {
+        subsection_heading(ui, ui_text(ids::UPDATE_HEADING_TITLE), colors);
+        super::update::show(ui, app, colors);
     });
 }
 
@@ -2919,5 +2923,76 @@ mod tests {
             super::service_settings_link("http://user:pw@host:5055", "/settings/main").is_none()
         );
         assert!(super::service_settings_link("http://host:5055?a=1", "/settings/main").is_none());
+    }
+
+    #[test]
+    fn about_page_renders_updates_section_across_themes_and_statuses() {
+        use crate::app::KattriApp;
+        use crate::worker::update::ReleaseCheckStatus;
+
+        let statuses = [
+            ReleaseCheckStatus::Idle,
+            ReleaseCheckStatus::Current {
+                version: "1.0.14".to_owned(),
+            },
+            ReleaseCheckStatus::Newer {
+                version: "1.0.15".to_owned(),
+                download_url: Some(
+                    "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi"
+                        .to_owned(),
+                ),
+                sha256_url: Some(
+                    "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi.sha256"
+                        .to_owned(),
+                ),
+            },
+        ];
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            let colors = crate::theme::palette_for(preset);
+            for status in &statuses {
+                let context = egui::Context::default();
+                context.enable_accesskit();
+                let mut app = KattriApp::new_for_test(context.clone());
+                app.update.release_check = status.clone();
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1024.0, 768.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        super::about_page(ui, &mut app, colors);
+                    },
+                );
+                output.textures_delta.clear();
+                let tree = output
+                    .platform_output
+                    .accesskit_update
+                    .expect("about page produces an accessibility tree");
+                let has_check_button = tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some("Check for updates")
+                });
+                assert!(
+                    has_check_button,
+                    "missing Check for updates button for {preset:?} / {status:?}"
+                );
+                let has_update_now = tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label() == Some("Update now")
+                });
+                assert_eq!(
+                    has_update_now,
+                    matches!(status, ReleaseCheckStatus::Newer { .. }),
+                    "unexpected Update now button visibility for {preset:?} / {status:?}"
+                );
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-Jetfin 1.0.14 (upcoming):
+Jetfin 1.0.14:
 - External stream relay fixes and credential isolation.
 - Zeroizing storage and redacted debug output for stream add-on metadata.
 - Explicit multi-file episode selection for torrent streams.

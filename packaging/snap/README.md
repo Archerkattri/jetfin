@@ -1,18 +1,19 @@
 # Jetfin Snapcraft scaffold (Linux x86_64)
 
 Optional distribution scaffold that packages the published Jetfin 1.0.14
-Linux x64 AppImage for Snapcraft. It has **not been built, installed, or run**
-in the preparation environment.
+Linux x64 AppImage for Snapcraft. GitHub Actions run `52050835039` built the
+snap on Ubuntu and inspected its packaged files; Snap install/launch under
+strict confinement remains unvalidated locally.
 
 ## Status
 
 | Item | State |
 | --- | --- |
 | YAML file | Written; parses as YAML (`python3` + PyYAML static check) |
-| `snapcraft pack` | **Not run** - snapcraft is not installed on the host |
+| `snapcraft pack` | **Passed** in GitHub Actions run `52050835039` (`snap` job) |
 | Snap install / launch / strict confinement | **Not validated** - no snapd/snap run |
-| AppImage extraction in `override-build` | **Not validated** with the real toolchain |
-| Launcher shell syntax | Checked with `sh -n`/`bash -n` only; wrapper has not run under snapd |
+| AppImage extraction in `override-build` | **Built** in GitHub Actions; launcher runtime unvalidated |
+| Launcher shell syntax | Checked with `sh -n`/`bash -n` and disposable launcher test |
 
 No Snap Store account, login, or publication step was performed. A Snap Store
 submission needs the owner's account, a tested build, and review of store

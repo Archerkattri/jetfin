@@ -150,6 +150,8 @@ brew install --cask archerkattri/jetfin/jetfin
 
 Every release asset includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
+> **Updating from 1.0.12 or 1.0.13?** Those builds had the in-app update button accidentally removed during the 1.0.12 release integration. Download and run the `v1.0.14` installer above once; `v1.0.14` restores the banner **Update now** button and **Settings → General → Updates** check/install flow. `rust-main` (for the next release) also adds **Settings → About → Updates → Check for updates**.
+
 | Platform | Packages |
 | --- | --- |
 | **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64-portable.zip) |
@@ -170,11 +172,11 @@ Every release asset includes a matching `.sha256` sidecar file for verification.
 | **AppImageHub** | Pending indexing | Source entry merged via [PR #14503](https://github.com/AppImage/appimage.github.io/pull/14503); public catalog page not indexed yet &mdash; use the direct GitHub AppImage above |
 | **WinGet** | Submitted | Open [PR #518287](https://github.com/microsoft/winget-pkgs/pull/518287) awaiting merge |
 | **AUR (`jetfin-bin`)** | Prepared | `PKGBUILD` and `.SRCINFO` ready locally; AUR registration was temporarily closed |
-| **Chocolatey (`jetfin`)** | Submitted | Pending automated moderation: https://community.chocolatey.org/packages/jetfin/1.0.14 |
+| **Chocolatey (`jetfin`)** | Ready for review | Validation, verification, and virus scan passed; awaiting human moderator approval: https://community.chocolatey.org/packages/jetfin/1.0.14 |
 | **IzzyOnDroid** | Submitted | [Codeberg issue #1254](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) awaiting review |
 | **Amazon Appstore** | In Review | Fire TV release submitted with the universal ARM64 + ARMv7 APK |
-| **F-Droid** | Recipe prepared | Draft source/offline recipe and disabled metadata in `packaging/fdroid/`; not submitted or buildserver-validated |
-| **Snapcraft / Nixpkgs** | Scaffolds prepared | `packaging/snap/` and `packaging/stores/nix/`; manual Linux build workflow in `.github/workflows/check-linux-packages.yml` |
+| **F-Droid** | Recipe prepared | Draft source/offline recipe and disabled metadata in `packaging/fdroid/`; Kotlin verifier AAR built from source locally and recipe/static tests pass; full Linux/F-Droid buildserver validation (including source-built `libmpv`) remains pending before fdroiddata submission |
+| **Snapcraft / Nixpkgs** | Packages built | `packaging/snap/` and `packaging/stores/nix/` built in Linux workflow `52050835039`; not submitted to Snap Store/nixpkgs; Snap runtime confinement unvalidated |
 | **Flatpak** | Direct download | [Download the Linux x64 `.flatpak` bundle](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.flatpak) and install it with `flatpak install --user ./kattri-1.0.14-linux-x64.flatpak` |
 
 Flathub store submission is not being pursued; the prepared reference files remain in `packaging/flatpak/flathub/`.

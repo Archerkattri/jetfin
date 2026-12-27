@@ -7,12 +7,13 @@ is a convenience wrapper for `nix-build`.
 
 ## Status
 
-**Not evaluated or built with Nix in the preparation environment.** There is
-no `nix` binary on the host, and this task did not install one or download
-nixpkgs. The only checks performed were static: the file exists, the pinned URL
-and SRI hash match the `v1.0.14` release asset and `packaging/stores/aur/PKGBUILD`
+**Built in GitHub Actions run `52050835039`** (`nix` job): `nix-build
+--no-out-link packaging/stores/nix` succeeded and the executable, icon, and
+desktop-entry assertions passed on Ubuntu. The pinned URL and SRI hash match
+the `v1.0.14` release asset and `packaging/stores/aur/PKGBUILD`
 (`sha256 990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb`,
 size 30,685,688 bytes), and `appimageTools.wrapType2` is used as required.
+Runtime GUI/playback testing under NixOS was not performed.
 
 The package has not been added to nixpkgs; that needs a tested derivation and
 nixpkgs maintainer review. It is a local expression only.

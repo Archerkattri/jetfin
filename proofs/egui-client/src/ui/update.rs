@@ -1,9 +1,10 @@
-//! Manual update install, its status line and the rollback button (M4-16).
+//! Manual update install, release check UI, its status line, and the rollback button (M4-16).
 //!
-//! Kattri does not download updates (owner decision 2026-10-22). The user names a signed
-//! envelope and a build that is already on disk, and the verified apply runs on that.
-//! Rollback is offered after a successful apply and runs only when the user clicks the button.
-//! Nothing here rolls back on its own (ADR 0004 section 11).
+//! Offline envelope installation applies a user-supplied signed envelope and build already on
+//! disk. Release checks query GitHub Releases and, when a newer build with a matching `.sha256`
+//! sidecar is published, **Update now** downloads, verifies, and launches it.
+//! Rollback is offered after a successful offline apply and runs only when the user clicks the
+//! button. Nothing here rolls back on its own (ADR 0004 section 11).
 
 use super::{ui_text, ui_text_args};
 use kattri_i18n::ids;
@@ -92,23 +93,33 @@ pub(crate) fn status_line(status: &UpdateStatus) -> Option<String> {
     Some(line)
 }
 
-/// Draw the last update result and, after an apply, the rollback button.
-pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
+/// Draw the GitHub Releases check/install controls, last update result, and rollback button.
+pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     if ui.button(ui_text(ids::RELEASE_CHECK_BUTTON)).clicked() {
         app.check_releases();
     }
-    ui.label(ui_text(ids::RELEASE_CHECK_HELP));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(ui_text(ids::RELEASE_CHECK_HELP))
+            .size(12.0)
+            .color(colors.muted),
+    );
     let mut install_clicked = false;
     match &app.update.release_check {
         ReleaseCheckStatus::Idle => {}
         ReleaseCheckStatus::Checking => {
-            ui.label(ui_text(ids::RELEASE_CHECK_CHECKING));
+            ui.add_space(4.0);
+            ui.label(RichText::new(ui_text(ids::RELEASE_CHECK_CHECKING)).color(colors.muted));
         }
         ReleaseCheckStatus::Current { version } => {
-            ui.label(ui_text_args(
-                ids::RELEASE_CHECK_CURRENT,
-                &[("version", version)],
-            ));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(ui_text_args(
+                    ids::RELEASE_CHECK_CURRENT,
+                    &[("version", version)],
+                ))
+                .color(colors.text),
+            );
             ui.hyperlink_to(
                 ui_text(ids::RELEASE_CHECK_OFFICIAL_LINK),
                 crate::worker::release_check::RELEASE_PAGE_URL,
@@ -119,10 +130,14 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
             download_url,
             sha256_url,
         } => {
-            ui.label(ui_text_args(
-                ids::RELEASE_CHECK_NEWER,
-                &[("version", version)],
-            ));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(ui_text_args(
+                    ids::RELEASE_CHECK_NEWER,
+                    &[("version", version)],
+                ))
+                .color(colors.text),
+            );
             ui.horizontal(|ui| {
                 if download_url.is_some()
                     && sha256_url.is_some()
@@ -145,16 +160,25 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
             match &app.update.release_install {
                 ReleaseInstallStatus::Idle => {}
                 ReleaseInstallStatus::Installing { version } => {
-                    ui.label(format!("Downloading and verifying Jetfin {version}…"));
+                    ui.label(
+                        RichText::new(format!("Downloading and verifying Jetfin {version}…"))
+                            .color(colors.text),
+                    );
                 }
                 ReleaseInstallStatus::Launched { version } => {
-                    ui.label(format!("Installer launched for Jetfin {version}."));
+                    ui.label(
+                        RichText::new(format!("Installer launched for Jetfin {version}."))
+                            .color(colors.text),
+                    );
                 }
                 ReleaseInstallStatus::Opened { version } => {
-                    ui.label(format!("Opened the downloaded file for Jetfin {version}."));
+                    ui.label(
+                        RichText::new(format!("Opened the downloaded file for Jetfin {version}."))
+                            .color(colors.text),
+                    );
                 }
                 ReleaseInstallStatus::Failed { reason, .. } => {
-                    ui.label(reason);
+                    ui.label(RichText::new(reason).color(colors.danger));
                 }
             }
         }
@@ -173,10 +197,14 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
                     ui_text(ids::RELEASE_CHECK_ERROR_INVALID)
                 }
             };
-            ui.label(ui_text_args(
-                ids::RELEASE_CHECK_ERROR,
-                &[("reason", reason)],
-            ));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(ui_text_args(
+                    ids::RELEASE_CHECK_ERROR,
+                    &[("reason", reason)],
+                ))
+                .color(colors.danger),
+            );
         }
     }
     if install_clicked {
@@ -185,7 +213,14 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
     let Some(line) = status_line(&app.update.status) else {
         return;
     };
-    ui.label(line);
+    ui.add_space(4.0);
+    let status_color = match &app.update.status {
+        UpdateStatus::Refused { .. }
+        | UpdateStatus::Failed { .. }
+        | UpdateStatus::RollbackFailed { .. } => colors.danger,
+        _ => colors.text,
+    };
+    ui.label(RichText::new(line).color(status_color));
     if matches!(
         app.update.status,
         UpdateStatus::Staged { .. } | UpdateStatus::RollbackOffered { .. }
@@ -196,21 +231,21 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp) {
 }
 
 /// The manual install form (M4-16): a signed envelope file, a staged build, and the update
-/// folder. Paths are typed; no file dialog is in the crate set. Only the Settings page calls it.
+/// folder. Paths are typed; no file dialog is in the crate set. The caller renders the card
+/// heading so Settings pages do not repeat "Updates".
 pub(crate) fn show_install(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let id = Id::unique(INSTALL_FORM_ID);
-    let mut form: InstallForm = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-    ui.label(
-        RichText::new(ui_text(ids::UPDATE_HEADING_TITLE))
-            .size(16.0)
-            .strong()
-            .color(colors.text),
-    );
     if !Keyring::release().is_ok_and(|keyring| !keyring.is_empty()) {
-        ui.label(ui_text(ids::UPDATE_INSTALL_UNAVAILABLE));
-        show(ui, app);
+        show(ui, app, colors);
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(ui_text(ids::UPDATE_INSTALL_UNAVAILABLE))
+                .size(12.0)
+                .color(colors.muted),
+        );
         return;
     }
+    let mut form: InstallForm = ui.data(|data| data.get_temp(id)).unwrap_or_default();
     ui.label(
         RichText::new(ui_text(ids::UPDATE_HELP_NO_DOWNLOAD))
             .size(12.0)
@@ -243,7 +278,8 @@ pub(crate) fn show_install(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     {
         install_from_form(app, &form);
     }
-    show(ui, app);
+    ui.add_space(8.0);
+    show(ui, app, colors);
     ui.data_mut(|data| data.insert_temp(id, form));
 }
 
@@ -331,8 +367,40 @@ fn default_store_dir() -> Option<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::status_line;
-    use crate::worker::update::UpdateStatus;
+    use super::{show, status_line};
+    use crate::app::KattriApp;
+    use crate::theme::palette_for;
+    use crate::worker::update::{ReleaseCheckStatus, ReleaseInstallStatus, UpdateStatus};
+    use kattri_settings::ThemePreset;
+
+    fn render_update_panel(context: &egui::Context, app: &mut KattriApp) -> egui::FullOutput {
+        context.enable_accesskit();
+        let colors = palette_for(ThemePreset::JellyfinDark);
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| show(ui, app, colors),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn has_button(output: &egui::FullOutput, label: &str) -> bool {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .is_some_and(|tree| {
+                tree.nodes.iter().any(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                })
+            })
+    }
 
     #[test]
     fn idle_panel_shows_nothing() {
@@ -380,7 +448,6 @@ mod tests {
     #[test]
     fn install_with_a_missing_envelope_is_refused_before_any_write() {
         use super::{InstallForm, install_from_form};
-        use crate::app::KattriApp;
 
         let mut app = KattriApp::new_for_test(egui::Context::default());
         let form = InstallForm {
@@ -399,7 +466,6 @@ mod tests {
     #[test]
     fn install_without_a_staged_build_is_refused() {
         use super::{InstallForm, install_from_form};
-        use crate::app::KattriApp;
 
         let mut app = KattriApp::new_for_test(egui::Context::default());
         let form = InstallForm {
@@ -413,5 +479,49 @@ mod tests {
             UpdateStatus::Refused { version: None, reason }
                 if reason == "Choose the staged build file first."
         ));
+    }
+
+    #[test]
+    fn show_renders_check_button_and_gates_update_now_while_installing() {
+        let context = egui::Context::default();
+        let mut app = KattriApp::new_for_test(context.clone());
+        app.update.release_check = ReleaseCheckStatus::Newer {
+            version: "1.0.15".to_owned(),
+            download_url: Some(
+                "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi"
+                    .to_owned(),
+            ),
+            sha256_url: Some(
+                "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi.sha256"
+                    .to_owned(),
+            ),
+        };
+        let idle_out = render_update_panel(&context, &mut app);
+        assert!(has_button(&idle_out, "Check for updates"));
+        assert!(has_button(&idle_out, "Update now"));
+
+        app.update.release_install = ReleaseInstallStatus::Installing {
+            version: "1.0.15".to_owned(),
+        };
+        let installing_out = render_update_panel(&context, &mut app);
+        assert!(has_button(&installing_out, "Check for updates"));
+        assert!(!has_button(&installing_out, "Update now"));
+    }
+
+    #[test]
+    fn show_hides_update_now_without_matching_checksum_url() {
+        let context = egui::Context::default();
+        let mut app = KattriApp::new_for_test(context.clone());
+        app.update.release_check = ReleaseCheckStatus::Newer {
+            version: "1.0.15".to_owned(),
+            download_url: Some(
+                "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi"
+                    .to_owned(),
+            ),
+            sha256_url: None,
+        };
+        let out = render_update_panel(&context, &mut app);
+        assert!(has_button(&out, "Check for updates"));
+        assert!(!has_button(&out, "Update now"));
     }
 }
