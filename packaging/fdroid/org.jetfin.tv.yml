@@ -35,7 +35,7 @@ Builds:
     # TODO: replace with the full 40-char SHA of the commit that adds these recipe
     # files. The v1.0.14 tag commit is f0bf1f7ff3880285098dc444de90621255838079,
     # but it predates packaging/fdroid/recipes.
-    commit: REPLACE_WITH_FULL_40_CHAR_SHA_OF_COMMIT_ADDING_RECIPES
+    commit: 8443090bc5d5e78243e1f275c750c1a9b281077b
     ndk: 27.0.12077973
     timeout: 14400
     disable: "Draft only: unproven on Linux/F-Droid buildserver (source-built libmpv/verifier AAR, Cargo vendoring, prebuild network/cache access, buildserver toolchain packages, unsigned output signing path and real device playback all require validation)."

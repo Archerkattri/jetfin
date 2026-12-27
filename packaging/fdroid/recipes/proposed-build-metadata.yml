@@ -37,7 +37,7 @@ CurrentVersionCode: 1000014
 Builds:
   - versionName: '1.0.14'
     versionCode: 1000014
-    commit: REPLACE_WITH_FULL_40_CHAR_SHA_OF_COMMIT_ADDING_RECIPES
+    commit: 8443090bc5d5e78243e1f275c750c1a9b281077b
     ndk: 27.0.12077973
     timeout: 14400
     disable: "Draft only: unproven on Linux/F-Droid buildserver (source-built libmpv/verifier AAR, Cargo vendoring, prebuild network/cache access, buildserver toolchain packages, unsigned output signing path and real device playback all require validation)."
