@@ -1,0 +1,300 @@
+# Pinned inputs and provenance for the Jetfin F-Droid source-build recipe.
+#
+# STATUS: research/recipe data only. No value in this file has been validated
+# by running the F-Droid buildserver or fdroidserver. See README.md.
+#
+# Each sha256 field is a lowercase 64-hex SHA-256 digest. Keep this file in
+# sync with packaging/android-tv/build.py, Cargo.lock and packaging/libmpv.
+
+schema_version = 1
+
+[release]
+version = "1.0.14"
+appimage_name = "kattri-1.0.14-linux-x64.AppImage"
+appimage_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage"
+appimage_sha256 = "990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb"
+appimage_size = 30685688
+# v1.0.14 tag object resolves to this commit. The tag does not contain these
+# new recipe files; F-Droid's Builds.commit must name the commit that adds them.
+tag_commit = "f0bf1f7ff3880285098dc444de90621255838079"
+
+[android_build]
+package_id = "org.jetfin.tv"
+build_script = "packaging/android-tv/build.py"
+min_sdk = 28
+target_sdk = 34
+compile_sdk = 34
+build_tools = "36.1.0"
+ndk_version = "27.0.12077973"
+rust_toolchain = "1.99.1"
+# build.py fetches exactly these four names via urllib. build_offline.py
+# serves them from a staged artifact directory without editing build.py.
+staged_artifacts = [
+  "rustls-platform-verifier-0.2.0.aar",
+  "kotlin-stdlib-2.2.20.jar",
+  "libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz",
+  "default-armeabi-v7a.jar",
+]
+
+[verifier]
+# crates.io crates resolved by Cargo.lock. The Android shim crate contains
+# only documentation in lib.rs; the AAR is a separate Kotlin deliverable
+# published to the upstream repository's maven-archive Git branch.
+crate = "rustls-platform-verifier"
+crate_version = "0.7.1"
+crate_checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
+shim_crate = "rustls-platform-verifier-android"
+shim_version = "0.2.0"
+shim_checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
+upstream_repo = "https://github.com/rustls/rustls-platform-verifier"
+# Same commit recorded in .cargo_vcs_info.json of both crates.io source trees
+# in this host's Cargo cache (rustls-platform-verifier-0.7.1 and
+# rustls-platform-verifier-android-0.2.0).
+upstream_commit = "252e25161a91af476cbea620e29d277592d27ec7"
+# AAR currently fetched by packaging/android-tv/build.py from raw.githubusercontent.com.
+current_aar_url = "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/maven-archive/android-release-support/maven/org/rustls/rustls-platform-verifier/0.2.0/rustls-platform-verifier-0.2.0.aar"
+current_aar_sha256 = "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b"
+kotlin_version = "2.2.10"
+kotlin_compiler_url = "https://github.com/JetBrains/kotlin/releases/download/v2.2.10/kotlin-compiler-2.2.10.zip"
+kotlin_compiler_sha256 = "302d1d8e671e5c3207e6ed62ff11fb555462a628e22a1158254dcaaf7e7394bc"
+# Same artifact packaging/android-tv/build.py already fetches from Maven Central.
+kotlin_stdlib_name = "kotlin-stdlib-2.2.20.jar"
+kotlin_stdlib_url = "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.2.20/kotlin-stdlib-2.2.20.jar"
+kotlin_stdlib_sha256 = "8836ccffd3585fadda9901244b20d42901d2f3cd581058d8434e2ffabcf3a3e7"
+
+# Upstream Kotlin/Android sources that the AAR is built from. Paths are
+# relative to the rustls-platform-verifier checkout at upstream_commit.
+[[verifier.source_files]]
+path = "android/rustls-platform-verifier/src/main/java/org/rustls/platformverifier/CertificateVerifier.kt"
+sha256 = "251031aec27214398328c4755744cd3274c54e9d51e10952712bcd5ba64bc4ed"
+
+[[verifier.source_files]]
+path = "android/rustls-platform-verifier/src/main/res/xml/network_security_config.xml"
+sha256 = "a81434f9139f3780412c358d1cc782fe25339182d3dc141b35413f23d2b29f6a"
+
+[[verifier.source_files]]
+path = "android/rustls-platform-verifier/src/main/AndroidManifest.xml"
+sha256 = "a5c52c41bc88c56b64219e557c289b960dd6cf5e69ac8bc0a21abaefe95b6124"
+
+[libmpv_android]
+# Existing prebuilt archives fetched by build.py (the F-Droid blockers).
+prebuilt_arm64_name = "libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz"
+prebuilt_arm64_url = "https://github.com/jason-yau/mpv-prebuilt/releases/download/20260906162952/libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz"
+prebuilt_arm64_sha256 = "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993"
+prebuilt_armv7_name = "default-armeabi-v7a.jar"
+prebuilt_armv7_url = "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.11/default-armeabi-v7a.jar"
+prebuilt_armv7_sha256 = "a9926cb4f8f42032769d411390b812f08a10a8048c67518e1e325803468da047"
+
+# Pinned upstream source-build harness (MIT, jason-yau/mpv-prebuild tag
+# 20260906162952). That tag produced the Android archive build.py uses today.
+# Running its pinned scripts rebuilds FFmpeg/mpv from the SHA-256-verified
+# source tarballs it downloads. The harness itself is source, not a binary.
+harness_repo = "https://github.com/jason-yau/mpv-prebuilt.git"
+harness_tag = "20260906162952"
+harness_commit = "2da537b8e25b875bed911cb9058785d9a77f13e9"
+harness_license = "MIT"
+harness_artifact_label = "20260906162952"
+# The LGPL flavor is required: -Dgpl=false and FFmpeg without --enable-gpl.
+flavor = "lgpl"
+
+[[libmpv_android.harness_files]]
+path = "config/versions.env"
+sha256 = "018aed9cbe94ebb1f1815d099d674f9fb98bbb6cbf70d95eda3da7f13f3abd09"
+
+[[libmpv_android.harness_files]]
+path = "scripts/build.sh"
+sha256 = "f94973e5465f99e7d12e7687cb7667cadf4adb7a3d9ee136247181fca6cfcaf0"
+
+[[libmpv_android.harness_files]]
+path = "scripts/download.sh"
+sha256 = "7dd41260a60cf7537a212102301f3ea28eaac7b4aa45112b7b5f12a0df884928"
+
+[[libmpv_android.harness_files]]
+path = "scripts/lib.sh"
+sha256 = "3457a532a8a372bc4266c5df3f40162e3fe2449b4f9922ed1d6b30cce1200597"
+
+[[libmpv_android.harness_files]]
+path = "scripts/package.sh"
+sha256 = "af6842a312d1ee4597872d85973ec8ced4b3f7917217b4398f84c90606da05ca"
+
+[[libmpv_android.harness_files]]
+path = "scripts/pkgs.sh"
+sha256 = "7a3d1f1c24f1ff5bab43dbaf77cc022ac6c126def44a93d63befe189b3b02f4d"
+
+[[libmpv_android.harness_files]]
+path = "scripts/toolchain.sh"
+sha256 = "98a890519e2ca88edd1da7b72ee84a6d661ef21da487ec3162c6796d9d2ce8f4"
+
+# Mirror of the source pins in the verified harness config/versions.env.
+# The harness download.sh checks these same digests before extracting. GPL-only
+# (x264), Windows-only (SPIRV-Cross), and macOS-only (gas-preprocessor) pins
+# are intentionally not listed here; the Android LGPL build does not use them.
+# CONFIDENCE: values were read from the pinned harness file; the tarballs were
+# not downloaded or rebuilt on the preparation host.
+[[libmpv_android.source_pins]]
+name = "mpv"
+version = "0.41.0"
+url = "https://github.com/mpv-player/mpv/archive/refs/tags/v0.41.0.tar.gz"
+sha256 = "ee21092a5ee427353392360929dc64645c54479aefdb5babc5cfbb5fad626209"
+
+[[libmpv_android.source_pins]]
+name = "ffmpeg"
+version = "9.0.1"
+url = "https://ffmpeg.org/releases/ffmpeg-9.0.1.tar.xz"
+sha256 = "cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635"
+
+[[libmpv_android.source_pins]]
+name = "dav1d"
+version = "1.5.4"
+url = "https://github.com/videolan/dav1d/archive/refs/tags/1.5.4.tar.gz"
+sha256 = "a1d5b63d2d38ec9bd03acf643caa51fa22edd1e89c5a109c4807717216bbec07"
+
+[[libmpv_android.source_pins]]
+name = "mbedtls"
+version = "3.6.7"
+url = "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.7/mbedtls-3.6.7.tar.bz2"
+sha256 = "a7e8bcbec0e6f761b4af24f25677626b35f762f68eef79c08677a363212d11f6"
+
+[[libmpv_android.source_pins]]
+name = "libxml2"
+version = "2.15.3"
+url = "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.3.tar.xz"
+sha256 = "78262a6e7ac170d6528ebfe2efccdf220191a5af6a6cd61ea4a9a9a5042c7a07"
+
+[[libmpv_android.source_pins]]
+name = "zlib"
+version = "1.3.2"
+url = "https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz"
+sha256 = "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+
+[[libmpv_android.source_pins]]
+name = "libpng"
+version = "1.6.58"
+url = "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.58.tar.gz"
+sha256 = "a9d4df463d36a6e5f9c29bd6f4967312d17e996c1854f3511f833924eb1993cf"
+
+[[libmpv_android.source_pins]]
+name = "freetype"
+version = "2.14.3"
+url = "https://downloads.sourceforge.net/freetype/freetype-2.14.3.tar.xz"
+sha256 = "36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f"
+
+[[libmpv_android.source_pins]]
+name = "harfbuzz"
+version = "14.4.0"
+url = "https://github.com/harfbuzz/harfbuzz/releases/download/14.4.0/harfbuzz-14.4.0.tar.xz"
+sha256 = "2357ed966c6ced7bfa720b0640c0231065af01158fbea215093ffa15aed44371"
+
+[[libmpv_android.source_pins]]
+name = "fribidi"
+version = "1.0.16"
+url = "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz"
+sha256 = "1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c"
+
+[[libmpv_android.source_pins]]
+name = "libass"
+version = "0.17.5"
+url = "https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz"
+sha256 = "2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc"
+
+[[libmpv_android.source_pins]]
+name = "uchardet"
+version = "0.0.8"
+url = "https://deb.debian.org/debian/pool/main/u/uchardet/uchardet_0.0.8.orig.tar.xz"
+sha256 = "e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0"
+
+[[libmpv_android.source_pins]]
+name = "libiconv"
+version = "1.18"
+url = "https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz"
+sha256 = "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8"
+
+[[libmpv_android.source_pins]]
+name = "libplacebo"
+version = "7.360.1"
+url = "https://github.com/haasn/libplacebo/archive/refs/tags/v7.360.1.tar.gz"
+sha256 = "d05fdf90bea2f629eaa2d115e909fd356388ac639e54f77b87a018a6d76224bd"
+
+[[libmpv_android.source_pins]]
+name = "libdisplay-info"
+version = "0.3.0"
+url = "https://deb.debian.org/debian/pool/main/libd/libdisplay-info/libdisplay-info_0.3.0.orig.tar.bz2"
+sha256 = "915cc6713b7b2e173a90f9db248fb8994f9668171fecc1e9fded5e36bb34d890"
+
+[[libmpv_android.source_pins]]
+name = "wayland"
+version = "1.23.1"
+url = "https://deb.debian.org/debian/pool/main/w/wayland/wayland_1.23.1.orig.tar.gz"
+sha256 = "158ec49af498f2558c7fbf7e8b070d010d4e270cc6076003a18a6c813f87e244"
+
+[[libmpv_android.source_pins]]
+name = "wayland-protocols"
+version = "1.44"
+url = "https://deb.debian.org/debian/pool/main/w/wayland-protocols/wayland-protocols_1.44.orig.tar.xz"
+sha256 = "3df1107ecf8bfd6ee878aeca5d3b7afd81248a48031e14caf6ae01f14eebb50e"
+
+[[libmpv_android.source_pins]]
+name = "glad"
+version = "2.0.8"
+url = "https://github.com/Dav1dde/glad/archive/refs/tags/v2.0.8.tar.gz"
+sha256 = "44f06f9195427c7017f5028d0894f57eb216b0a8f7c4eda7ce883732aeb2d0fc"
+
+[[libmpv_android.source_pins]]
+name = "fast_float"
+version = "8.2.2"
+url = "https://github.com/fastfloat/fast_float/archive/refs/tags/v8.2.2.tar.gz"
+sha256 = "e64b5fff88e04959154adbd5fb83331d91f2e04ac06454671cdfcbdff172b158"
+
+[[libmpv_android.source_pins]]
+name = "xxhash"
+version = "0.8.3"
+url = "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz"
+sha256 = "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80"
+
+[[libmpv_android.source_pins]]
+name = "vulkan-headers"
+version = "1.4.321"
+url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.321.tar.gz"
+sha256 = "7c1874f9186d9e7d5245e279cdccaa77a66ed8f52871b428630aeb771dc7623c"
+
+[[libmpv_android.source_pins]]
+name = "vulkan-loader"
+version = "1.4.321"
+url = "https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/v1.4.321.tar.gz"
+sha256 = "00669f6bb2db35c8df07f0b118c09bfe0ebffecaad7d80647a429eece0e37ac3"
+
+[[libmpv_android.source_pins]]
+name = "lcms2"
+version = "2.17"
+url = "https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.17.tar.gz"
+sha256 = "6e6f6411db50e85ae8ff7777f01b2da0614aac13b7b9fcbea66dc56a1bc71418"
+
+[[libmpv_android.source_pins]]
+name = "libdovi"
+version = "3.3.2"
+url = "https://github.com/quietvoid/dovi_tool/archive/refs/tags/libdovi-3.3.2.tar.gz"
+sha256 = "8ccb1922d7dbb57bc4f2c15c10b90c462f7a5f292efe317c116db923728dd3f1"
+
+[[libmpv_android.source_pins]]
+name = "shaderc"
+version = "2025.4"
+url = "https://github.com/google/shaderc/archive/refs/tags/v2025.4.tar.gz"
+sha256 = "8a89fb6612ace8954470aae004623374a8fc8b7a34a4277bee5527173b064faf"
+
+[[libmpv_android.source_pins]]
+name = "glslang"
+version = "d213562e35573012b6348b2d584457c3704ac09b"
+url = "https://github.com/KhronosGroup/glslang/archive/d213562e35573012b6348b2d584457c3704ac09b.tar.gz"
+sha256 = "9537e5896d10bc493775675153687e078d83aead3a5a3b90e9ac28af2bc966fc"
+
+[[libmpv_android.source_pins]]
+name = "spirv-headers"
+version = "01e0577914a75a2569c846778c2f93aa8e6feddd"
+url = "https://github.com/KhronosGroup/SPIRV-Headers/archive/01e0577914a75a2569c846778c2f93aa8e6feddd.tar.gz"
+sha256 = "494bd30dc13ba798af70edd989f8df82c90757c8ce9433598480f5e00e04c454"
+
+[[libmpv_android.source_pins]]
+name = "spirv-tools"
+version = "19042c8921f35f7bec56b9e5c96c5f5691588ca8"
+url = "https://github.com/KhronosGroup/SPIRV-Tools/archive/19042c8921f35f7bec56b9e5c96c5f5691588ca8.tar.gz"
+sha256 = "7ab19030df38a50cc93be26ebd3913c3e7ef3a118e1ded65a829e63b0c7ccf12"

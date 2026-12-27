@@ -2252,100 +2252,79 @@ mod tests {
 
     #[tokio::test]
     async fn long_stream_completes_when_each_read_arrives_within_idle_window() {
-        const CHUNK_COUNT: u8 = 26;
-        const CHUNK_DELAY: Duration = Duration::from_millis(125);
-        // Keep generous single-gap headroom so CI VM pauses (observed ~1.6s on Intel macOS)
-        // do not exceed the per-read timeout while the full 3.125s+ body still outlasts it.
         const IDLE_WINDOW: Duration = Duration::from_secs(3);
-        const MAX_ATTEMPTS: usize = 2;
+        const CHUNK_DELAY: Duration = Duration::from_millis(125);
+        const EXPECTED: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 
-        let expected: Vec<u8> = (0..CHUNK_COUNT).map(|index| b'a' + index).collect();
-
-        for attempt in 0..MAX_ATTEMPTS {
-            let timing = Arc::new(Mutex::new((None::<std::time::Instant>, Duration::ZERO)));
-            let router = Router::new().route(
-                "/body",
-                axum::routing::get({
-                    let timing = timing.clone();
-                    move || {
-                        let timing = timing.clone();
-                        async move {
-                            let chunks =
-                                stream::unfold((0_u8, timing), |(index, timing)| async move {
-                                    if index == CHUNK_COUNT {
-                                        return None;
-                                    }
-                                    if index > 0 {
-                                        sleep(CHUNK_DELAY).await;
-                                    }
-                                    let now = std::time::Instant::now();
-                                    if let Ok(mut state) = timing.lock()
-                                        && let Some(prev) = state.0.replace(now)
-                                    {
-                                        let gap = now.duration_since(prev);
-                                        if gap > state.1 {
-                                            state.1 = gap;
-                                        }
-                                    }
-                                    Some((
-                                        Ok::<_, io::Error>(vec![b'a' + index]),
-                                        (index + 1, timing),
-                                    ))
-                                });
-                            Body::from_stream(chunks)
-                        }
+        // Producer timestamps alone cannot show that a read reached the client.
+        // Allow only one byte in flight, so every delay follows a completed read.
+        let received = Arc::new(tokio::sync::Notify::new());
+        let router = Router::new().route(
+            "/body",
+            axum::routing::get({
+                let received = received.clone();
+                move || {
+                    let received = received.clone();
+                    async move {
+                        let chunks =
+                            stream::unfold((0, received), |(index, received)| async move {
+                                let byte = *EXPECTED.get(index)?;
+                                if index > 0 {
+                                    received.notified().await;
+                                    sleep(CHUNK_DELAY).await;
+                                }
+                                Some((Ok::<_, io::Error>(vec![byte]), (index + 1, received)))
+                            });
+                        Body::from_stream(chunks)
                     }
-                }),
-            );
-            let policy = TimeoutPolicy {
-                response_start: Duration::from_secs(5),
-                // The full body outlasts this budget while each planned gap is much shorter.
-                read_idle: IDLE_WINDOW,
-            };
-            let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
-
-            let started = std::time::Instant::now();
-            let result = timeout(Duration::from_secs(15), async {
-                let response = fixture_client()
-                    .get(url)
-                    .send()
+                }
+            }),
+        );
+        let policy = TimeoutPolicy {
+            response_start: Duration::from_secs(5),
+            read_idle: IDLE_WINDOW,
+        };
+        let (url, relay, upstream) = start_timeout_fixture(router, "body", policy).await;
+        timeout(Duration::from_secs(15), async {
+            let response = fixture_client()
+                .get(url)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .expect("relay request should return headers");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.bytes_stream();
+            let mut previous = std::time::Instant::now();
+            let mut first = None;
+            for (index, expected) in EXPECTED.iter().enumerate() {
+                let chunk = body
+                    .next()
                     .await
-                    .expect("relay request should return headers");
-                assert_eq!(response.status(), StatusCode::OK);
-                response.bytes().await
-            })
-            .await;
-            let elapsed = started.elapsed();
-            let max_send_gap = timing.lock().map(|state| state.1).unwrap_or(Duration::ZERO);
-
-            relay.shutdown().expect("relay fixture should stop");
-            upstream.abort();
-
-            match result {
-                Ok(Ok(body)) => {
-                    assert_eq!(&body[..], expected.as_slice());
-                    assert!(
-                        elapsed >= IDLE_WINDOW,
-                        "total stream duration ({elapsed:?}) should exceed idle window ({IDLE_WINDOW:?})"
-                    );
-                    return;
-                }
-                Ok(Err(error)) if max_send_gap >= IDLE_WINDOW && attempt + 1 < MAX_ATTEMPTS => {
-                    // The test producer itself paused past the idle window under scheduler load.
-                    let _ = error;
-                    continue;
-                }
-                Ok(Err(error)) => panic!(
-                    "long stream should complete (elapsed={elapsed:?}, max_send_gap={max_send_gap:?}, idle_window={IDLE_WINDOW:?}): {error}"
-                ),
-                Err(_) if max_send_gap >= IDLE_WINDOW && attempt + 1 < MAX_ATTEMPTS => {
-                    continue;
-                }
-                Err(_) => panic!(
-                    "long stream timed out (elapsed={elapsed:?}, max_send_gap={max_send_gap:?}, idle_window={IDLE_WINDOW:?})"
-                ),
+                    .expect("premature end of stream")
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "read {index} after {:?}: {}",
+                            previous.elapsed(),
+                            error.without_url()
+                        )
+                    });
+                let now = std::time::Instant::now();
+                assert!(
+                    now.duration_since(previous) < IDLE_WINDOW,
+                    "idle at read {index}"
+                );
+                assert_eq!(chunk.as_ref(), &[*expected]);
+                first.get_or_insert(now);
+                previous = now;
+                received.notify_one();
             }
-        }
+            assert!(body.next().await.is_none(), "expected clean end of stream");
+            assert!(previous.duration_since(first.unwrap()) > IDLE_WINDOW);
+        })
+        .await
+        .expect("long stream exceeded fixture deadline");
+        relay.shutdown().expect("relay fixture should stop");
+        upstream.abort();
     }
 
     #[test]

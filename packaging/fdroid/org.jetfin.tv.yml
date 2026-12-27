@@ -1,0 +1,56 @@
+# Draft F-Droid main-repository metadata for Jetfin (Android TV), package org.jetfin.tv.
+#
+# STATUS: DRAFT ONLY. Disabled at both top level and build level. Nothing here has
+# been submitted to fdroiddata, linted with `fdroid lint`, or built with `fdroid
+# build`/the F-Droid buildserver. The recipe builds the Android native
+# dependencies from pinned source and runs the APK build offline, but it still has
+# unresolved Linux/buildserver validation blockers listed in packaging/fdroid/README.md.
+#
+# Keep this file parsed-equal to packaging/fdroid/recipes/proposed-build-metadata.yml.
+
+Categories:
+  - Multimedia
+License: GPL-3.0-only
+AuthorName: Kattri
+WebSite: https://github.com/Archerkattri/jetfin
+SourceCode: https://github.com/Archerkattri/jetfin
+IssueTracker: https://github.com/Archerkattri/jetfin/issues
+
+RepoType: git
+Repo: https://github.com/Archerkattri/jetfin.git
+
+Disabled: "Draft only: source-only offline recipe has not been validated on Linux or the F-Droid buildserver; keep disabled until proven."
+
+# build.py derives versionCode from Cargo.toml's workspace SemVer (1.0.14 => 1000014)
+# and passes it to aapt2; AndroidManifest.xml has no versionCode/versionName.
+# F-Droid's default manifest/tag update checks cannot read it, so keep static manual
+# update blocks until a validated UpdateCheckData or version extraction path exists.
+UpdateCheckMode: Static
+CurrentVersion: 1.0.14
+CurrentVersionCode: 1000014
+
+Builds:
+  - versionName: '1.0.14'
+    versionCode: 1000014
+    # TODO: replace with the full 40-char SHA of the commit that adds these recipe
+    # files. The v1.0.14 tag commit is f0bf1f7ff3880285098dc444de90621255838079,
+    # but it predates packaging/fdroid/recipes.
+    commit: REPLACE_WITH_FULL_40_CHAR_SHA_OF_COMMIT_ADDING_RECIPES
+    ndk: 27.0.12077973
+    timeout: 14400
+    disable: "Draft only: unproven on Linux/F-Droid buildserver (source-built libmpv/verifier AAR, Cargo vendoring, prebuild network/cache access, buildserver toolchain packages, unsigned output signing path and real device playback all require validation)."
+    # Draft buildserver package preparation; not validated with fdroid build.
+    sudo:
+      - apt-get update
+      - apt-get install -y --no-install-recommends autoconf automake build-essential cmake curl git libtool meson nasm ninja-build pkg-config python3-jinja2 python3-pil unzip
+    prebuild:
+      - bash packaging/fdroid/recipes/bootstrap_sources.sh --with-kotlin
+      - bash packaging/fdroid/recipes/fetch_kotlin_stdlib.sh
+      - bash packaging/fdroid/recipes/vendor_cargo.sh
+      - bash packaging/fdroid/recipes/libmpv/build_libmpv_android.sh --ndk "$$NDK$$" --fetch-only
+    build:
+      - python3 packaging/fdroid/recipes/verifier/build_verifier_aar.py --upstream-dir target/fdroid/src/rustls-platform-verifier --kotlinc target/fdroid/tools/kotlin-2.2.10/bin/kotlinc --android-jar "$$SDK$$/platforms/android-34/android.jar"
+      - bash packaging/fdroid/recipes/libmpv/build_libmpv_android.sh --ndk "$$NDK$$" --arch arm64 --skip-download
+      - (cd target/fdroid/artifacts && sha256sum rustls-platform-verifier-0.2.0.aar kotlin-stdlib-2.2.20.jar libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz > SHA256SUMS)
+      - CARGO_HOME="$PWD/target/fdroid/cargo-home" python3 packaging/fdroid/recipes/build_offline.py --artifacts target/fdroid/artifacts --sdk "$$SDK$$" --ndk "$$NDK$$" --java-home "${JAVA_HOME:?}" --profile release --signing unsigned --abi arm64-v8a --offline
+    output: target/android-tv/Jetfin-TV-1.0.14-arm64-v8a-unsigned.apk

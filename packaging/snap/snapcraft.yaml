@@ -1,0 +1,94 @@
+# Snapcraft scaffold for Jetfin 1.0.14 (Linux x64 AppImage payload).
+#
+# STATUS: SCAFFOLD ONLY. Snapcraft/snapd are not installed on the preparation
+# host, so this file has NOT been built with `snapcraft pack`, installed, or
+# launched under strict confinement. Only YAML parsing and shell syntax of the
+# launcher were checked. See README.md for the full validation status and for
+# the manual interface connections the app likely needs.
+#
+# The published AppImage is pinned by URL and SHA-256 (v1.0.14 release asset,
+# 30,685,688 bytes, same digest as packaging/stores/aur/PKGBUILD). It is
+# extracted at build time because FUSE mounts are unavailable inside strict
+# snap confinement; the launcher runs the extracted usr/bin/kattri with the
+# bundled usr/lib on LD_LIBRARY_PATH, matching packaging/linux/appimage/AppRun.
+
+name: jetfin
+title: Jetfin
+base: core22
+version: '1.0.14'
+summary: Browse and play media from your Jellyfin server
+description: |
+  Jetfin is a native desktop client for Jellyfin built with egui and libmpv.
+  This snap repackages the published Linux x64 AppImage release with a
+  launcher for strict confinement. It requires OpenGL ES/OpenGL 3 drivers
+  from the host and network access to the user's Jellyfin server.
+
+grade: devel
+confinement: strict
+icon: snap/gui/kattri.svg
+contact: https://github.com/Archerkattri/jetfin/issues
+issues: https://github.com/Archerkattri/jetfin/issues
+website: https://github.com/Archerkattri/jetfin
+source-code: https://github.com/Archerkattri/jetfin
+license: GPL-3.0-only
+architectures:
+  - amd64
+
+apps:
+  jetfin:
+    command: bin/jetfin
+    extensions: [gnome]
+    plugs:
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - audio-playback
+      - network
+      - network-bind
+      - home
+      - joystick
+      # Linux credential storage uses the freedesktop Secret Service. This
+      # interface is not auto-connected; users must run:
+      #   snap connect jetfin:password-manager-service
+      - password-manager-service
+
+parts:
+  jetfin-appimage:
+    plugin: nil
+    source: https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage
+    source-type: file
+    source-checksum: sha256/990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb
+    override-build: |
+      set -eu
+      set -- "$CRAFT_PART_SRC"/kattri-*-linux-x64.AppImage
+      test "$#" -eq 1
+      appimage="$1"
+      test -s "$appimage"
+      work="$(mktemp -d "$CRAFT_PART_BUILD/appimage-extract.XXXXXX")"
+      mkdir -p "$CRAFT_PART_INSTALL/opt/jetfin"
+      cp "$appimage" "$work/jetfin.AppImage"
+      chmod 755 "$work/jetfin.AppImage"
+      # --appimage-extract only unpacks the embedded SquashFS; it does not need
+      # /dev/fuse or execute the AppImage runtime mount path.
+      (cd "$work" && "$work/jetfin.AppImage" --appimage-extract >/dev/null)
+      if [ ! -x "$work/squashfs-root/usr/bin/kattri" ]; then
+        echo "error: extracted AppImage has no executable usr/bin/kattri" >&2
+        exit 1
+      fi
+      test -s "$work/squashfs-root/usr/lib/libmpv.so.2"
+      test -s "$work/squashfs-root/usr/lib/libjpeg.so.8"
+      cp -a "$work/squashfs-root/usr" "$CRAFT_PART_INSTALL/opt/jetfin/"
+      chmod 755 "$CRAFT_PART_INSTALL/opt/jetfin/usr/bin/kattri"
+
+  launcher:
+    after:
+      - jetfin-appimage
+    plugin: dump
+    source: launcher
+    organize:
+      jetfin: bin/jetfin
+    override-prime: |
+      craftctl default
+      chmod 755 "$CRAFT_PRIME/bin/jetfin"

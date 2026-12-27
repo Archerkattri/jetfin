@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a debug- or owner-signed Jetfin Android TV APK using the SDK and NDK."""
+"""Build a debug-signed, unsigned, or owner-signed Jetfin Android TV APK."""
 
 import argparse
 import hashlib
@@ -81,6 +81,8 @@ KEYSTORE_PASSWORD_ENV = "JETFIN_ANDROID_KEYSTORE_PASSWORD"
 KEY_PASSWORD_ENV = "JETFIN_ANDROID_KEY_PASSWORD"
 EXPECTED_CERT_ENV = "JETFIN_ANDROID_CERT_SHA256"
 CARGO_JOBS_ENV = "JETFIN_ANDROID_CARGO_JOBS"
+ARTIFACT_DIR_ENV = "JETFIN_ANDROID_ARTIFACT_DIR"
+CARGO_NET_OFFLINE_ENV = "CARGO_NET_OFFLINE"
 
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
@@ -93,13 +95,55 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def fetch(name, url, digest):
-    target = CACHE / name
+def resolve_artifact_dir(value=None, env=None):
+    """Resolve an optional local artifact directory from an argument or environment."""
+    env = os.environ if env is None else env
+    raw = value if value is not None else env.get(ARTIFACT_DIR_ENV)
+    if raw is None or str(raw).strip() == "":
+        return None
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"Android artifact directory does not exist: {path}")
+    return path
+
+
+def resolve_offline(flag=False, env=None):
+    """Honor --offline and Cargo's CARGO_NET_OFFLINE setting for downloads and Cargo."""
+    if flag:
+        return True
+    env = os.environ if env is None else env
+    value = env.get(CARGO_NET_OFFLINE_ENV, "").strip().lower()
+    if value in ("", "false", "0", "no"):
+        return False
+    if value in ("true", "1", "yes"):
+        return True
+    raise ValueError(f"{CARGO_NET_OFFLINE_ENV} must be true or false, got {value!r}")
+
+
+def fetch(name, url, digest, *, artifact_dir=None, cache=None, offline=False):
+    """Return a SHA-256-verified artifact from cache, a local directory, or the network."""
+    cache = CACHE if cache is None else Path(cache)
+    target = cache / name
     if target.is_file() and sha256_file(target) == digest:
         return target
+    if artifact_dir is not None:
+        local = Path(artifact_dir) / name
+        if local.is_file():
+            if sha256_file(local) != digest:
+                raise ValueError(f"SHA-256 mismatch for local artifact {local}")
+            return local
+    if offline:
+        searched = [str(target)]
+        if artifact_dir is not None:
+            searched.append(str(Path(artifact_dir) / name))
+        raise ValueError(
+            f"Offline mode: {name} was not found with the expected SHA-256 in "
+            f"{', '.join(searched)}"
+        )
+    cache.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     total = 0
-    with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as part:
+    with tempfile.NamedTemporaryFile(dir=cache, delete=False) as part:
         temporary = Path(part.name)
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
@@ -153,6 +197,17 @@ def cargo_jobs(env):
     return value
 
 
+def cargo_rustc_args(profile, target, jobs, offline=False):
+    """Build the per-target cargo rustc command, optionally enforcing offline mode."""
+    args = [
+        "cargo", "rustc", "--locked", "-p", "egui-gl-host-proof", "--lib",
+        "--target", target, "--profile", profile, "-j", jobs,
+    ]
+    if offline:
+        args.append("--offline")
+    return args
+
+
 def strip_flag(profile):
     """Strip all symbols for release APKs; keep symbols for dev debugging."""
     return "--strip-all" if profile == "release" else "--strip-debug"
@@ -183,6 +238,26 @@ def check_manifest():
         raise ValueError(f"AndroidManifest.xml package must remain {APP_ID}")
 
 
+OUTPUT_SUFFIXES = {
+    "debug": "-debug",
+    "unsigned": "-unsigned",
+    "release": "",
+}
+
+
+def output_suffix(signing_mode):
+    """Return the output filename suffix for a validated signing mode."""
+    try:
+        return OUTPUT_SUFFIXES[signing_mode]
+    except KeyError as error:
+        raise ValueError(f"Unknown signing mode: {signing_mode}") from error
+
+
+def apk_filename(version, abi, signing_mode):
+    """Return the target/android-tv APK filename for a build configuration."""
+    return f"Jetfin-TV-{version}-{abi}{output_suffix(signing_mode)}.apk"
+
+
 def resolve_signing(
     mode,
     profile,
@@ -195,12 +270,12 @@ def resolve_signing(
 ):
     """Validate signing inputs without ever placing a password in argv or a file."""
     env = os.environ if env is None else env
-    if mode == "debug":
+    if mode in ("debug", "unsigned"):
         if keystore is not None or key_alias is not None or expected_sha256 is not None:
             raise ValueError(
                 "--keystore, --key-alias and --expected-signer-sha256 require --signing release"
             )
-        return {"mode": "debug"}
+        return {"mode": mode}
 
     if mode != "release":
         raise ValueError(f"Unknown signing mode: {mode}")
@@ -317,9 +392,10 @@ def verify_notice_freshness(root=ROOT):
         )
 
 
-def package(sdk, java, abi, profile, signing):
+def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=False, ndk_root=None):
     check_manifest()
     verify_notice_freshness(ROOT)
+    CACHE.mkdir(parents=True, exist_ok=True)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
     code = version_code(version)
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))["package"]
@@ -327,22 +403,27 @@ def package(sdk, java, abi, profile, signing):
                for p in packages):
         raise ValueError("Update the pinned Android TLS verifier to match Cargo.lock")
 
+    fetch_options = {"artifact_dir": artifact_dir, "offline": offline}
     verifier = fetch(VERIFIER, f"{MAVEN}/{VERIFIER_VERSION}/{VERIFIER}",
-                     "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b")
+                     "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b",
+                     **fetch_options)
     kotlin = fetch(KOTLIN, f"https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/"
                            f"kotlin-stdlib/2.2.20/{KOTLIN}",
-                   "8836ccffd3585fadda9901244b20d42901d2f3cd581058d8434e2ffabcf3a3e7")
+                   "8836ccffd3585fadda9901244b20d42901d2f3cd581058d8434e2ffabcf3a3e7",
+                   **fetch_options)
     abis = target_abis(abi)
     mpv_arm64 = None
     mpv_armv7 = None
     if "arm64-v8a" in abis:
         mpv_arm64 = fetch(MPV, MPV_RELEASE.replace("/tag/", "/download/") + "/" + MPV,
-                          "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993")
+                          "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993",
+                          **fetch_options)
     if "armeabi-v7a" in abis:
         mpv_armv7 = fetch(
             MPV_ARMV7,
             MPV_ARMV7_RELEASE.replace("/tag/", "/download/") + "/" + MPV_ARMV7,
             MPV_ARMV7_SHA256,
+            **fetch_options,
         )
 
     windows = os.name == "nt"
@@ -371,7 +452,8 @@ def package(sdk, java, abi, profile, signing):
     host = {"Windows": "windows-x86_64", "Linux": "linux-x86_64", "Darwin": "darwin-x86_64"}[
         platform.system()
     ]
-    ndk = sdk / "ndk" / "27.0.12077973" / "toolchains" / "llvm" / "prebuilt" / host / "bin"
+    ndk_root = ndk_root or sdk / "ndk" / "27.0.12077973"
+    ndk = ndk_root / "toolchains" / "llvm" / "prebuilt" / host / "bin"
     env["CARGO_TARGET_DIR"] = str(ROOT / "target")
     jobs = cargo_jobs(env)
     apply_release_build_env(env, profile)
@@ -383,10 +465,7 @@ def package(sdk, java, abi, profile, signing):
         env[f"CARGO_TARGET_{target.replace('-', '_').upper()}_LINKER"] = str(clang)
         env[f"CC_{target.replace('-', '_')}"] = str(clang)
         env[f"AR_{target.replace('-', '_')}"] = str(ndk / ("llvm-ar.exe" if windows else "llvm-ar"))
-        rustc_args = [
-            "cargo", "rustc", "--locked", "-p", "egui-gl-host-proof", "--lib",
-            "--target", target, "--profile", profile, "-j", jobs,
-        ]
+        rustc_args = cargo_rustc_args(profile, target, jobs, offline)
         if spec["page_size_16k"]:
             # NDK r27 needs these flags to load the APK on 64-bit devices with 16 KiB pages.
             rustc_args.extend([
@@ -398,8 +477,7 @@ def package(sdk, java, abi, profile, signing):
         built_shared[concrete_abi] = (
             ROOT / "target" / target / ("debug" if profile == "dev" else profile) / "libjetfin_tv.so"
         )
-    suffix = "-debug" if signing["mode"] == "debug" else ""
-    apk_path = CACHE / f"Jetfin-TV-{version}-{abi}{suffix}.apk"
+    apk_path = CACHE / apk_filename(version, abi, signing["mode"])
 
     with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
         work = Path(temporary)
@@ -473,59 +551,72 @@ def package(sdk, java, abi, profile, signing):
                 )
         aligned = work / "aligned.apk"
         run(sdk_tool("zipalign"), "-f", "4", unsigned, aligned)
-        signed = work / "signed.apk"
-        if signing["mode"] == "debug":
-            keystore = CACHE / "android-tv-debug.keystore"
-            if not keystore.exists():
-                run(java / "bin" / ("keytool.exe" if windows else "keytool"), "-genkeypair",
-                    "-keystore", keystore, "-storepass", "android", "-keypass", "android",
-                    "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048",
-                    "-validity", "10000", "-dname", "CN=Jetfin TV Debug")
-            run(sdk_tool("apksigner", jvm=True), "sign", "--ks", keystore, "--ks-pass", "pass:android",
-                "--out", signed, aligned)
+        if signing["mode"] == "unsigned":
+            # F-Droid's buildserver signs the aligned unsigned APK with its own key.
+            print("Unsigned aligned APK; no signer certificate was embedded")
+            aligned.replace(apk_path)
         else:
-            run(sdk_tool("apksigner", jvm=True), "sign",
-                "--ks", signing["keystore"], "--ks-key-alias", signing["alias"],
-                "--ks-pass", f"env:{KEYSTORE_PASSWORD_ENV}",
-                "--key-pass", f"env:{signing['key_password_env']}",
-                "--out", signed, aligned)
-        verified = run(sdk_tool("apksigner", jvm=True), "verify", "--verbose", "--print-certs",
-                       signed, capture=True)
-        print(verified.stdout, end="")
-        if verified.stderr:
-            print(verified.stderr, end="", file=sys.stderr)
-        digests = re.findall(
-            r"Signer #1 certificate SHA-256 digest: ([0-9A-Fa-f:]+)", verified.stdout
-        )
-        if len(digests) != 1:
-            raise ValueError("Could not read the signer certificate SHA-256 from apksigner")
-        fingerprint = normalize_fingerprint(digests[0])
-        if signing["mode"] == "release" and signing["expected_sha256"] not in (None, fingerprint):
-            raise ValueError(
-                f"Signer certificate SHA-256 mismatch: got {fingerprint}, "
-                f"expected {signing['expected_sha256']}"
+            signed = work / "signed.apk"
+            if signing["mode"] == "debug":
+                keystore = CACHE / "android-tv-debug.keystore"
+                if not keystore.exists():
+                    run(java / "bin" / ("keytool.exe" if windows else "keytool"), "-genkeypair",
+                        "-keystore", keystore, "-storepass", "android", "-keypass", "android",
+                        "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048",
+                        "-validity", "10000", "-dname", "CN=Jetfin TV Debug")
+                run(sdk_tool("apksigner", jvm=True), "sign", "--ks", keystore, "--ks-pass", "pass:android",
+                    "--out", signed, aligned)
+            else:
+                run(sdk_tool("apksigner", jvm=True), "sign",
+                    "--ks", signing["keystore"], "--ks-key-alias", signing["alias"],
+                    "--ks-pass", f"env:{KEYSTORE_PASSWORD_ENV}",
+                    "--key-pass", f"env:{signing['key_password_env']}",
+                    "--out", signed, aligned)
+            verified = run(sdk_tool("apksigner", jvm=True), "verify", "--verbose", "--print-certs",
+                           signed, capture=True)
+            print(verified.stdout, end="")
+            if verified.stderr:
+                print(verified.stderr, end="", file=sys.stderr)
+            digests = re.findall(
+                r"Signer #1 certificate SHA-256 digest: ([0-9A-Fa-f:]+)", verified.stdout
             )
-        print(f"Signer certificate SHA-256: {fingerprint}")
-        if signing["mode"] == "release":
-            print(f"Android versionCode: {code}")
-        signed.replace(apk_path)
+            if len(digests) != 1:
+                raise ValueError("Could not read the signer certificate SHA-256 from apksigner")
+            fingerprint = normalize_fingerprint(digests[0])
+            if signing["mode"] == "release" and signing["expected_sha256"] not in (None, fingerprint):
+                raise ValueError(
+                    f"Signer certificate SHA-256 mismatch: got {fingerprint}, "
+                    f"expected {signing['expected_sha256']}"
+                )
+            print(f"Signer certificate SHA-256: {fingerprint}")
+            if signing["mode"] == "release":
+                print(f"Android versionCode: {code}")
+            signed.replace(apk_path)
     print(apk_path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sdk", type=Path, default=os.environ.get("ANDROID_HOME"), required=not os.environ.get("ANDROID_HOME"))
+    parser.add_argument("--ndk", type=Path, help="NDK root if installed outside the SDK")
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"), required=not os.environ.get("JAVA_HOME"))
     parser.add_argument("--abi", choices=("arm64-v8a", "armeabi-v7a", "universal", "x86_64"), default="arm64-v8a")
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
-    parser.add_argument("--signing", choices=("debug", "release"), default="debug",
-                        help="debug keeps the local debug key; release requires an owner-supplied key")
+    parser.add_argument("--signing", choices=("debug", "unsigned", "release"), default="debug",
+                        help="debug keeps the local debug key; unsigned emits an aligned unsigned "
+                             "APK for external signing (F-Droid); release requires an owner key")
     parser.add_argument("--keystore", type=Path, default=None,
                         help=f"release keystore outside the checkout (or {KEYSTORE_ENV})")
     parser.add_argument("--key-alias", default=None,
                         help=f"release key alias (or {KEY_ALIAS_ENV})")
     parser.add_argument("--expected-signer-sha256", default=None,
                         help=f"expected release certificate SHA-256 (or {EXPECTED_CERT_ENV})")
+    parser.add_argument("--artifact-dir", type=Path, default=None,
+                        help="local directory of pre-fetched, SHA-256-checked Android artifacts "
+                             f"(or {ARTIFACT_DIR_ENV})")
+    parser.add_argument("--offline", action="store_true",
+                        help="never download Android artifacts or let Cargo access the network "
+                             f"(also enabled by {CARGO_NET_OFFLINE_ENV}=true)")
     args = parser.parse_args()
     try:
         signing = resolve_signing(
@@ -536,11 +627,15 @@ def main():
             args.key_alias,
             args.expected_signer_sha256,
         )
+        artifact_dir = resolve_artifact_dir(args.artifact_dir)
+        offline = resolve_offline(args.offline)
     except ValueError as error:
         parser.error(str(error))
     CACHE.mkdir(parents=True, exist_ok=True)
     try:
-        package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile, signing)
+        package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile, signing,
+                artifact_dir=artifact_dir, offline=offline,
+                ndk_root=args.ndk.resolve() if args.ndk else None)
     except ValueError as error:
         parser.exit(1, f"error: {error}\n")
 

@@ -169,9 +169,15 @@ Every release asset includes a matching `.sha256` sidecar file for verification.
 | **Homebrew** (`Archerkattri/homebrew-jetfin`) | Live | Dedicated cask tap (`Jetfin.app`) |
 | **AppImageHub** | Pending indexing | Source entry merged via [PR #14503](https://github.com/AppImage/appimage.github.io/pull/14503); public catalog page not indexed yet &mdash; use the direct GitHub AppImage above |
 | **WinGet** | Submitted | Open [PR #518287](https://github.com/microsoft/winget-pkgs/pull/518287) awaiting merge |
-| **AUR (`jetfin-bin`)** | Prepared | `PKGBUILD` and `.SRCINFO` ready locally; not yet published on AUR |
-| **Chocolatey (`jetfin`)** | Prepared | Package scripts ready locally; not yet published on Chocolatey |
-| **Flathub** | Not submitted | Direct `.flatpak` bundle is available on GitHub Releases |
+| **AUR (`jetfin-bin`)** | Prepared | `PKGBUILD` and `.SRCINFO` ready locally; AUR registration was temporarily closed |
+| **Chocolatey (`jetfin`)** | Submitted | Pending automated moderation: https://community.chocolatey.org/packages/jetfin/1.0.14 |
+| **IzzyOnDroid** | Submitted | [Codeberg issue #1254](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) awaiting review |
+| **Amazon Appstore** | In Review | Fire TV release submitted with the universal ARM64 + ARMv7 APK |
+| **F-Droid** | Recipe prepared | Draft source/offline recipe and disabled metadata in `packaging/fdroid/`; not submitted or buildserver-validated |
+| **Snapcraft / Nixpkgs** | Scaffolds prepared | `packaging/snap/` and `packaging/stores/nix/`; manual Linux build workflow in `.github/workflows/check-linux-packages.yml` |
+| **Flatpak** | Direct download | [Download the Linux x64 `.flatpak` bundle](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.flatpak) and install it with `flatpak install --user ./kattri-1.0.14-linux-x64.flatpak` |
+
+Flathub store submission is not being pursued; the prepared reference files remain in `packaging/flatpak/flathub/`.
 
 ### TV Platforms
 

@@ -38,6 +38,10 @@ device-id
 !/packaging/*/libmpv-licenses/LICENSE.md
 !/packaging/android-tv/README.md
 !/packaging/android-tv/DISTRIBUTION.md
+!/packaging/fdroid/README.md
+!/packaging/fdroid/recipes/README.md
+!/packaging/snap/README.md
+!/packaging/stores/nix/README.md
 !/packaging/tizen-tv/README.md
 !/README.md
 !/CHANGELOG.md

@@ -31,6 +31,10 @@ For an owner-signed production APK, pass `--signing release --profile release` w
 a keystore outside the checkout, key alias and password environment variables; see
 [the distribution runbook](DISTRIBUTION.md) for signing inputs, versioning, GitHub
 APK/checksum configuration, sideloading and store blockers and feasibility notes.
+Pass `--signing unsigned` to emit an aligned unsigned APK named
+`Jetfin-TV-<version>-<abi>-unsigned.apk` for an external signer such as F-Droid; no
+owner or debug key is read and `apksigner` is not run. The draft F-Droid source recipe
+and disabled metadata live in [`../fdroid/`](../fdroid/README.md).
 
 The same ARM64 APK is intended for Fire TV (Fire OS 7, 8, and 14) devices with API 28+,
 the Leanback launcher, OpenGL ES 3.0, and 64-bit ARM. Fire TV hardware has not been

@@ -1,0 +1,26 @@
+#!/bin/sh
+# Snap launcher for Jetfin. This is a wrapper around the AppImage payload that
+# snapcraft.yaml extracts to $SNAP/opt/jetfin at build time.
+#
+# STATUS: NOT RUN under snapd. Only shell syntax was checked. Under strict
+# confinement the snap has no FUSE, so the AppImage is not mounted at runtime;
+# this runs the extracted usr/bin/kattri directly with the AppImage's bundled
+# usr/lib first on LD_LIBRARY_PATH (the same setup as the AppImage's AppRun).
+
+set -eu
+
+APP_DIR="${SNAP:?SNAP is not set; run this launcher through the jetfin snap}/opt/jetfin"
+
+if [ ! -x "$APP_DIR/usr/bin/kattri" ]; then
+  echo "jetfin: extracted AppImage missing at $APP_DIR" >&2
+  exit 1
+fi
+
+# Keep writable settings/cache inside the snap's private user data directory.
+# The home interface covers user-selected media; the Secret Service plug
+# (password-manager-service) is needed for stored Jellyfin credentials.
+export HOME="${SNAP_USER_DATA:-$HOME}"
+mkdir -p "$HOME"
+export LD_LIBRARY_PATH="$APP_DIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+exec "$APP_DIR/usr/bin/kattri" "$@"

@@ -1,10 +1,12 @@
 """Tests for the Android TV packaging and signing inputs (run with unittest)."""
 
+import hashlib
 import importlib.util
 from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 from PIL import Image
@@ -63,6 +65,13 @@ class VersionCodeTests(unittest.TestCase):
         dev_env = {}
         build.apply_release_build_env(dev_env, "dev")
         self.assertNotIn("CARGO_PROFILE_RELEASE_OPT_LEVEL", dev_env)
+
+    def test_cargo_rustc_args_add_offline_without_changing_default_order(self):
+        online = build.cargo_rustc_args("release", "aarch64-linux-android", "2")
+        self.assertEqual(online[:4], ["cargo", "rustc", "--locked", "-p"])
+        self.assertNotIn("--offline", online)
+        offline = build.cargo_rustc_args("release", "aarch64-linux-android", "2", offline=True)
+        self.assertEqual(offline, online + ["--offline"])
 
     def test_manifest_keeps_stable_app_id_and_tv_features(self):
         manifest = ET.parse(PACKAGE / "AndroidManifest.xml").getroot()
@@ -148,6 +157,36 @@ class SigningInputTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.resolve(mode="debug")
 
+    def test_unsigned_needs_no_signing_inputs_and_has_distinct_output_suffix(self):
+        self.assertEqual(
+            build.resolve_signing("unsigned", "release", "arm64-v8a", env={}, root=self.root),
+            {"mode": "unsigned"},
+        )
+        self.assertEqual(
+            build.resolve_signing("unsigned", "dev", "x86_64", env=self.env, root=self.root),
+            {"mode": "unsigned"},
+        )
+        self.assertEqual(build.output_suffix("debug"), "-debug")
+        self.assertEqual(build.output_suffix("unsigned"), "-unsigned")
+        self.assertEqual(build.output_suffix("release"), "")
+        self.assertEqual(
+            build.apk_filename("1.2.3", "arm64-v8a", "unsigned"),
+            "Jetfin-TV-1.2.3-arm64-v8a-unsigned.apk",
+        )
+        self.assertEqual(
+            build.apk_filename("1.2.3", "arm64-v8a", "release"),
+            "Jetfin-TV-1.2.3-arm64-v8a.apk",
+        )
+        with self.assertRaises(ValueError):
+            build.output_suffix("unknown")
+        for overrides in (
+            {"keystore": self.keystore},
+            {"key_alias": "jetfin-tv"},
+            {"expected_sha256": "aa" * 32},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                self.resolve(mode="unsigned", **overrides)
+
     def test_release_accepts_owner_key_and_environment_aliases(self):
         env = {
             build.KEYSTORE_ENV: str(self.keystore),
@@ -190,6 +229,129 @@ class SigningInputTests(unittest.TestCase):
         for overrides in bad:
             with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                 self.resolve(**overrides)
+
+
+class ArtifactCacheTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+            self.offset = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, size=-1):
+            if self.offset >= len(self.payload):
+                return b""
+            end = len(self.payload) if size < 0 else self.offset + size
+            chunk = self.payload[self.offset:end]
+            self.offset += len(chunk)
+            return chunk
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name)
+        self.cache = self.base / "cache"
+        self.cache.mkdir()
+        self.artifacts = self.base / "artifacts"
+        self.artifacts.mkdir()
+        self.payload = b"prefetched android artifact bytes"
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_resolve_artifact_dir_uses_argument_or_environment(self):
+        self.assertIsNone(build.resolve_artifact_dir(None, env={}))
+        self.assertIsNone(build.resolve_artifact_dir(None, env={build.ARTIFACT_DIR_ENV: ""}))
+        resolved = build.resolve_artifact_dir(self.artifacts, env={})
+        self.assertEqual(resolved, self.artifacts.resolve())
+        from_env = build.resolve_artifact_dir(
+            None, env={build.ARTIFACT_DIR_ENV: str(self.artifacts)}
+        )
+        self.assertEqual(from_env, self.artifacts.resolve())
+        with self.assertRaises(ValueError):
+            build.resolve_artifact_dir(self.base / "missing", env={})
+
+    def test_resolve_offline_honors_flag_and_cargo_environment(self):
+        self.assertFalse(build.resolve_offline(False, env={}))
+        self.assertTrue(build.resolve_offline(True, env={}))
+        for value in ("true", "TRUE", "1", "yes"):
+            with self.subTest(value=value):
+                self.assertTrue(
+                    build.resolve_offline(False, env={build.CARGO_NET_OFFLINE_ENV: value})
+                )
+        for value in ("false", "FALSE", "0", "no"):
+            with self.subTest(value=value):
+                self.assertFalse(
+                    build.resolve_offline(False, env={build.CARGO_NET_OFFLINE_ENV: value})
+                )
+        with self.assertRaises(ValueError):
+            build.resolve_offline(False, env={build.CARGO_NET_OFFLINE_ENV: "sometimes"})
+
+    def test_offline_fetch_uses_verified_cache_without_network(self):
+        (self.cache / "artifact.bin").write_bytes(self.payload)
+        with mock.patch.object(build.urllib.request, "urlopen") as urlopen:
+            path = build.fetch(
+                "artifact.bin", "https://example.invalid/artifact.bin", self.digest,
+                artifact_dir=self.artifacts, cache=self.cache, offline=True,
+            )
+        self.assertEqual(path, self.cache / "artifact.bin")
+        urlopen.assert_not_called()
+
+    def test_offline_fetch_uses_verified_local_artifact_dir_without_network(self):
+        (self.artifacts / "artifact.bin").write_bytes(self.payload)
+        with mock.patch.object(build.urllib.request, "urlopen") as urlopen:
+            path = build.fetch(
+                "artifact.bin", "https://example.invalid/artifact.bin", self.digest,
+                artifact_dir=self.artifacts, cache=self.cache, offline=True,
+            )
+        self.assertEqual(path, self.artifacts / "artifact.bin")
+        urlopen.assert_not_called()
+        self.assertFalse((self.cache / "artifact.bin").exists())
+
+    def test_local_artifact_with_wrong_digest_is_rejected_without_download(self):
+        (self.artifacts / "artifact.bin").write_bytes(b"corrupted")
+        with mock.patch.object(build.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch for local artifact"):
+                build.fetch(
+                    "artifact.bin", "https://example.invalid/artifact.bin", self.digest,
+                    artifact_dir=self.artifacts, cache=self.cache, offline=False,
+                )
+        urlopen.assert_not_called()
+
+    def test_offline_fetch_missing_artifact_fails_without_network(self):
+        with mock.patch.object(build.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(ValueError, "Offline mode"):
+                build.fetch(
+                    "artifact.bin", "https://example.invalid/artifact.bin", self.digest,
+                    artifact_dir=self.artifacts, cache=self.cache, offline=True,
+                )
+        urlopen.assert_not_called()
+
+    def test_online_fetch_downloads_and_verifies_artifact(self):
+        with mock.patch.object(build.urllib.request, "urlopen",
+                               return_value=self.FakeResponse(self.payload)):
+            path = build.fetch(
+                "artifact.bin", "https://example.invalid/artifact.bin", self.digest,
+                artifact_dir=self.artifacts, cache=self.cache, offline=False,
+            )
+        self.assertEqual(path, self.cache / "artifact.bin")
+        self.assertEqual(path.read_bytes(), self.payload)
+
+    def test_online_fetch_rejects_digest_mismatch_and_leaves_no_target(self):
+        with mock.patch.object(build.urllib.request, "urlopen",
+                               return_value=self.FakeResponse(self.payload)):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch for artifact.bin"):
+                build.fetch(
+                    "artifact.bin", "https://example.invalid/artifact.bin", "0" * 64,
+                    cache=self.cache, offline=False,
+                )
+        self.assertFalse((self.cache / "artifact.bin").exists())
+        self.assertEqual(list(self.cache.iterdir()), [])
 
 
 class StoreMetadataTests(unittest.TestCase):
@@ -247,6 +409,34 @@ class StoreMetadataTests(unittest.TestCase):
             (root / "THIRD_PARTY_LICENSES.md").write_text("", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "tables differ"):
                 build.verify_notice_freshness(root)
+
+    def test_unsigned_cli_forwards_external_ndk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = ["build.py", "--sdk", str(root / "sdk"), "--java-home", str(root / "jdk"),
+                    "--ndk", str(root / "external ndk"), "--offline", "--signing", "unsigned"]
+            with mock.patch("sys.argv", args), mock.patch.object(build, "CACHE", root), \
+                    mock.patch.object(build, "package") as package:
+                build.main()
+            self.assertEqual(package.call_args.kwargs["ndk_root"], (root / "external ndk").resolve())
+            self.assertTrue(package.call_args.kwargs["offline"])
+            self.assertEqual(package.call_args.args[4]["mode"], "unsigned")
+
+    def test_fdroid_draft_metadata_is_pinned_unsigned_and_disabled(self):
+        metadata = (ROOT / "packaging/fdroid/org.jetfin.tv.yml").read_text("utf-8")
+        version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+        code = build.version_code(version)
+        self.assertIn(f"CurrentVersion: {version}\n", metadata)
+        self.assertIn(f"CurrentVersionCode: {code}\n", metadata)
+        self.assertIn(f"versionCode: {code}\n", metadata)
+        self.assertIn("Disabled:", metadata)
+        self.assertIn("disable:", metadata)
+        self.assertIn("--offline", metadata)
+        self.assertIn("--signing unsigned", metadata)
+        self.assertIn("vendor_cargo.sh", metadata)
+        self.assertIn(f"Jetfin-TV-{version}-arm64-v8a-unsigned.apk", metadata)
+        self.assertNotIn("--signing debug", metadata)
+        self.assertNotIn("--signing release", metadata)
 
     def test_verify_notice_freshness_rejects_stale_inventory(self):
         with tempfile.TemporaryDirectory() as temporary:

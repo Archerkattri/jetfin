@@ -1,5 +1,7 @@
 * text=auto
 *.sh text eol=lf
+packaging/snap/launcher/jetfin text eol=lf
+packaging/snap/snap/gui/*.desktop text eol=lf
 *.bat text eol=crlf
 packaging/linux/deb/changelog text eol=lf
 
