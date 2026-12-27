@@ -151,6 +151,12 @@ brew install --cask archerkattri/jetfin/jetfin
 Every release asset includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
 > **Updating from 1.0.12 or 1.0.13?** Those builds had the in-app update button accidentally removed during the 1.0.12 release integration. Download and run the `v1.0.14` installer above once; `v1.0.14` restores the banner **Update now** button and **Settings → General → Updates** check/install flow. `rust-main` (for the next release) also adds **Settings → About → Updates → Check for updates**.
+>
+> Or run the one-time Windows updater from PowerShell — it downloads the latest MSI, verifies its SHA-256, and launches the installer:
+> ```powershell
+> Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Archerkattri/jetfin/rust-main/scripts/update-jetfin.ps1" -OutFile "$env:TEMP\update-jetfin.ps1"
+> powershell -ExecutionPolicy Bypass -File "$env:TEMP\update-jetfin.ps1"
+> ```
 
 | Platform | Packages |
 | --- | --- |
