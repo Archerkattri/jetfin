@@ -8740,8 +8740,11 @@ async fn execute_command(
                 send_event(events, ctx, event).await;
             }
             WorkerCommand::LoadExternalArtwork { generation, key, url } => {
-                let event = match media_requests::fetch_external_artwork(&url).await {
-                    Ok(bytes) => match decode_artwork(bytes, false, events).await {
+                let is_backdrop = key.starts_with("seerr:hero:");
+                let event = match media_requests::fetch_external_artwork_sized(&url, is_backdrop)
+                    .await
+                {
+                    Ok(bytes) => match decode_external_artwork(bytes, is_backdrop, events).await {
                         Ok((width, height, rgba)) => WorkerEvent::ExternalArtworkLoaded {
                             generation,
                             key,
@@ -9128,6 +9131,57 @@ fn decode_trickplay_sheet_bytes(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), (
     }
     Ok((width, height, image.into_raw()))
 }
+fn decode_external_artwork_bytes(
+    bytes: Vec<u8>,
+    is_backdrop: bool,
+) -> Result<(u32, u32, Vec<u8>), ()> {
+    const MAX_INPUT_DIMENSION: u32 = 4096;
+    const MAX_INPUT_ALLOC: u64 = 64 * 1024 * 1024;
+    let (max_w, max_h) = if is_backdrop { (1280, 720) } else { (360, 540) };
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ())?;
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return Err(());
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_INPUT_DIMENSION);
+    limits.max_image_height = Some(MAX_INPUT_DIMENSION);
+    limits.max_alloc = Some(MAX_INPUT_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| ())?;
+    let image = if image.width() > max_w || image.height() > max_h {
+        image.thumbnail(max_w, max_h)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return Err(());
+    }
+    Ok((width, height, rgba.into_raw()))
+}
+
+async fn decode_external_artwork(
+    bytes: Vec<u8>,
+    is_backdrop: bool,
+    events: &WorkerSink,
+) -> Result<(u32, u32, Vec<u8>), ()> {
+    let permit = events
+        .decoders
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        decode_external_artwork_bytes(bytes, is_backdrop)
+    })
+    .await
+    .map_err(|_| ())?
+}
+
 async fn decode_artwork(
     bytes: Vec<u8>,
     person: bool,
@@ -13157,6 +13211,36 @@ mod media_requests_snapshot_tests {
         state.media_requests = Arc::new(media_requests::MediaRequestsServices::default());
         assert!(snapshot.media_requests.configured().seerr());
         assert!(!state.media_requests.configured().seerr());
+    }
+
+    #[test]
+    fn external_artwork_decoder_downscales_large_posters_and_backdrops() {
+        use image::{ImageFormat, RgbImage};
+        use std::io::Cursor;
+
+        fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+            let img = RgbImage::from_pixel(width, height, image::Rgb([40, 80, 120]));
+            let mut out = Vec::new();
+            img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                .expect("encode png");
+            out
+        }
+
+        let poster = png_bytes(1000, 1500);
+        assert!(
+            super::decode_primary_artwork(poster.clone()).is_err(),
+            "primary card decoder rejects 1000x1500 posters"
+        );
+        let (pw, ph, prgba) =
+            super::decode_external_artwork_bytes(poster, false).expect("poster decodes");
+        assert!(pw <= 360 && ph <= 540, "poster scaled to {pw}x{ph}");
+        assert_eq!(prgba.len(), (pw * ph * 4) as usize);
+
+        let backdrop = png_bytes(1600, 900);
+        let (bw, bh, brgba) =
+            super::decode_external_artwork_bytes(backdrop, true).expect("backdrop decodes");
+        assert!(bw <= 1280 && bh <= 720, "backdrop scaled to {bw}x{bh}");
+        assert_eq!(brgba.len(), (bw * bh * 4) as usize);
     }
 }
 

@@ -2106,6 +2106,19 @@ impl<'session> GlHost<'session> {
         {
             output.platform_output.ime = None;
         }
+        // `egui-winit` is compiled without the `links` feature, so handle validated
+        // external browser links directly instead of dropping `OutputCommand::OpenUrl`.
+        let mut open_urls = Vec::new();
+        output.platform_output.commands.retain(|cmd| match cmd {
+            egui::OutputCommand::OpenUrl(open) => {
+                open_urls.push(open.url.clone());
+                false
+            }
+            _ => true,
+        });
+        for url in open_urls {
+            open_external_browser_url(&url);
+        }
         self.egui_winit.handle_platform_output_with_event_loop(
             &self.window,
             event_loop,
@@ -6876,5 +6889,114 @@ mod restart_tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["--profile", "kids"]);
+    }
+}
+
+/// Validate an external browser URL emitted by the UI before handing it to the OS opener.
+/// Allows only `http://` and `https://` URLs with no userinfo, whitespace, quotes, or control
+/// characters, and rejects excessively long inputs.
+fn validate_external_browser_url(raw: &str) -> Option<&str> {
+    const MAX_EXTERNAL_URL_BYTES: usize = 2048;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URL_BYTES {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    if trimmed.chars().any(|ch| {
+        ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '\\')
+    }) {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inner = &after_open[..close];
+        if inner.is_empty() {
+            return None;
+        }
+        let trailing = &after_open[close + 1..];
+        if !trailing.is_empty() && !trailing.starts_with(':') {
+            return None;
+        }
+        inner
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn open_external_browser_url(raw: &str) {
+    let Some(url) = validate_external_browser_url(raw) else {
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+    }
+}
+
+#[cfg(test)]
+mod external_url_tests {
+    use super::validate_external_browser_url;
+
+    #[test]
+    fn accepts_valid_http_and_https_urls() {
+        for url in [
+            "http://10.50.0.10:5055/settings/main",
+            "https://github.com/Archerkattri/jetfin/releases",
+            "http://[::1]:7878/settings/general",
+        ] {
+            assert_eq!(validate_external_browser_url(url), Some(url));
+        }
+        assert_eq!(
+            validate_external_browser_url("  https://example.org/a  "),
+            Some("https://example.org/a")
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_malformed_and_oversized_urls() {
+        let oversized = format!("https://example.org/{}", "a".repeat(2048));
+        for url in [
+            "",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "cmd:/c calc",
+            "http://user:pass@10.0.0.1:5055",
+            "https://example.org/a b",
+            "https://example.org/a\nb",
+            "https://example.org/\"quoted\"",
+            "https://example.org/'single'",
+            "https://example.org/<tag>",
+            "https://example.org/\\slash",
+            "http:///path",
+            "http://[]:5055",
+            "HTTP://example.org",
+            oversized.as_str(),
+        ] {
+            assert_eq!(validate_external_browser_url(url), None, "should reject {url:?}");
+        }
     }
 }

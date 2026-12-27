@@ -33,14 +33,16 @@ pub(crate) const MAX_TITLE_CHARS: usize = 160;
 /// round-trip cannot corrupt it again.
 const LOADING_TEXT: &str = "Loading\u{2026}";
 /// Maximum decoded external artwork textures retained by the Requests screen.
-const MAX_ARTWORK_TEXTURES: usize = 80;
+const MAX_ARTWORK_TEXTURES: usize = 160;
 /// Maximum external artwork downloads queued in flight at once.
-const MAX_CONCURRENT_ARTWORK: usize = 6;
+const MAX_CONCURRENT_ARTWORK: usize = 10;
 /// Maximum failed fetch attempts per artwork URL before stopping retries.
 const MAX_ARTWORK_RETRIES: u8 = 3;
 /// Card poster width/height (2:3 ratio).
-const CARD_POSTER_W: f32 = 148.0;
-const CARD_POSTER_H: f32 = 222.0;
+const CARD_POSTER_W: f32 = 156.0;
+const CARD_POSTER_H: f32 = 234.0;
+/// Maximum width of hero copy so bright artwork stays visible on the right.
+const HERO_TEXT_MAX_W: f32 = 560.0;
 
 /// Bounded texture cache for external TMDB and MediaCover artwork.
 #[derive(Default)]
@@ -261,6 +263,7 @@ pub(crate) enum ConfigIndicator {
 }
 
 impl ConfigIndicator {
+    #[cfg(test)]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Configured => "Configured",
@@ -328,6 +331,7 @@ impl ServiceConfig {
     }
 
     /// One redacted line per service, for the header.
+    #[cfg(test)]
     pub(crate) fn summary(self) -> String {
         Service::ALL
             .into_iter()
@@ -948,6 +952,8 @@ pub(crate) struct MediaRequestsState {
     series_search: Vec<String>,
     /// Flattened `(series index, season index)` rows, capped at [`MAX_ROWS`].
     series_visible: Vec<(usize, Option<usize>)>,
+    /// Sonarr series IDs whose season drawer is currently expanded.
+    expanded_series: HashSet<i64>,
     calendar: LoadState<ReleaseSnapshot>,
     wanted: LoadState<ReleaseSnapshot>,
     queue: LoadState<QueueSnapshot>,
@@ -980,6 +986,7 @@ impl Default for MediaRequestsState {
             series: LoadState::NotLoaded,
             series_search: Vec::new(),
             series_visible: Vec::new(),
+            expanded_series: HashSet::new(),
             calendar: LoadState::NotLoaded,
             wanted: LoadState::NotLoaded,
             queue: LoadState::NotLoaded,
@@ -1155,6 +1162,7 @@ impl MediaRequestsState {
         self.series = LoadState::NotLoaded;
         self.series_search.clear();
         self.series_visible.clear();
+        self.expanded_series.clear();
         self.calendar = LoadState::NotLoaded;
         self.wanted = LoadState::NotLoaded;
         self.queue = LoadState::NotLoaded;
@@ -1328,10 +1336,6 @@ impl MediaRequestsState {
         &self.discover
     }
 
-    pub(crate) fn requests(&self) -> &LoadState<Vec<SeerrRequestResponse>> {
-        &self.requests
-    }
-
     #[cfg(test)]
     pub(crate) fn movies(&self) -> &LoadState<Vec<RadarrMovie>> {
         &self.movies
@@ -1360,6 +1364,7 @@ impl MediaRequestsState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn request_rows(&self) -> Vec<&SeerrRequestResponse> {
         self.requests.rows().iter().take(MAX_ROWS).collect()
     }
@@ -1553,55 +1558,305 @@ pub(crate) fn episode_counts(stats: SonarrSeasonStats) -> String {
     )
 }
 
+/// Header actions returned alongside item actions from [`show`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestsChrome {
+    pub(crate) open_service_connections: bool,
+    pub(crate) dismiss_notice: bool,
+}
+
+fn contrast_on(fill: Color32) -> Color32 {
+    let luma =
+        (u32::from(fill.r()) * 299 + u32::from(fill.g()) * 587 + u32::from(fill.b()) * 114) / 1000;
+    if luma > 150 {
+        Color32::from_rgb(0x11, 0x11, 0x14)
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn status_tone(status: SeerrMediaStatus, colors: Palette) -> Color32 {
+    match status {
+        SeerrMediaStatus::Available => colors.success,
+        SeerrMediaStatus::Processing => colors.warning,
+        SeerrMediaStatus::Pending => colors.accent,
+        SeerrMediaStatus::PartiallyAvailable => {
+            if colors.background.r() > 128 {
+                Color32::from_rgb(0x0F, 0x76, 0x6E)
+            } else {
+                Color32::from_rgb(0x2D, 0xD4, 0xBF)
+            }
+        }
+        SeerrMediaStatus::Unknown => colors.muted,
+    }
+}
+
+fn compact_status_label(status: SeerrMediaStatus) -> &'static str {
+    match status {
+        SeerrMediaStatus::Unknown => "Not requested",
+        SeerrMediaStatus::Pending => "Pending",
+        SeerrMediaStatus::Processing => "Processing",
+        SeerrMediaStatus::PartiallyAvailable => "Partial",
+        SeerrMediaStatus::Available => "Available",
+    }
+}
+
+fn pill_badge(ui: &mut Ui, label: &str, tone: Color32, filled: bool) {
+    let (bg, fg, stroke) = if filled {
+        (tone, contrast_on(tone), Stroke::NONE)
+    } else {
+        (
+            tone.gamma_multiply(0.16),
+            tone,
+            Stroke::new(1.0, tone.gamma_multiply(0.32)),
+        )
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).color(fg).strong().size(11.0));
+        });
+}
+
+fn action_pill(ui: &mut Ui, label: &str, primary: bool, colors: Palette) -> bool {
+    let (fill, fg, stroke) = if primary {
+        (colors.accent, contrast_on(colors.accent), Stroke::NONE)
+    } else {
+        (colors.panel, colors.text, Stroke::new(1.0, colors.divider))
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).color(fg).size(12.0))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(14))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+    .clicked()
+}
+
+fn hero_primary_cta(ui: &mut Ui, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .color(Color32::from_rgb(0x11, 0x11, 0x14))
+                .strong()
+                .size(13.5),
+        )
+        .fill(Color32::WHITE)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(18))
+        .min_size(Vec2::new(148.0, 36.0)),
+    )
+    .clicked()
+}
+
+fn paint_progress_bar(ui: &mut Ui, width: f32, fraction: f32, tint: Color32, colors: Palette) {
+    let clamped = fraction.clamp(0.0, 1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(24.0), 6.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(3),
+        colors.divider.gamma_multiply(0.75),
+    );
+    if clamped > 0.0 {
+        let fill_w = (rect.width() * clamped).max(6.0).min(rect.width());
+        let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill, CornerRadius::same(3), tint);
+    }
+}
+
+fn card_frame(colors: Palette, pad_v: i8) -> egui::Frame {
+    egui::Frame::new()
+        .fill(colors.raised)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, pad_v))
+}
+
+fn tab_count(state: &MediaRequestsState, tab: RequestsTab) -> Option<usize> {
+    match tab {
+        RequestsTab::Requests => state.requests.loaded().map(Vec::len).filter(|n| *n > 0),
+        RequestsTab::Movies => state.movies.loaded().map(Vec::len).filter(|n| *n > 0),
+        RequestsTab::Series => state.series.loaded().map(Vec::len).filter(|n| *n > 0),
+        RequestsTab::Queue => (!state.queue_rows.is_empty()).then_some(state.queue_rows.len()),
+        _ => None,
+    }
+}
+
+fn notice_tone(notice: &str, colors: Palette) -> Color32 {
+    let lower = notice.to_ascii_lowercase();
+    if lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("could not")
+        || lower.contains("timed out")
+        || lower.contains("denied")
+        || lower.contains("rejected")
+        || lower.contains("http ")
+        || lower.contains("not configured")
+    {
+        colors.danger
+    } else if lower.contains("already requested") {
+        colors.warning
+    } else {
+        colors.success
+    }
+}
+
 /// Draw the screen and return every action clicked this frame.
 pub(crate) fn show(
     ui: &mut Ui,
     state: &mut MediaRequestsState,
     colors: Palette,
-) -> Vec<MediaRequestsAction> {
+    notice: Option<&str>,
+) -> (Vec<MediaRequestsAction>, RequestsChrome) {
     let mut actions = Vec::new();
+    let mut chrome = RequestsChrome::default();
 
-    ui.label(
-        RichText::new("Requests & Manage")
-            .color(colors.text)
-            .strong()
-            .size(26.0),
-    );
-    ui.add_space(theme::SPACE_XS);
-    ui.label(
-        RichText::new(state.services().summary())
-            .color(colors.muted)
-            .size(12.5),
-    );
-    ui.add_space(theme::SPACE_SM);
+    // Single editorial header row: title + service status chips on the left,
+    // Service Connections pill right-aligned on the same baseline.
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Requests & Manage")
+                    .color(colors.text)
+                    .strong()
+                    .size(28.0),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for service in Service::ALL {
+                    let configured = state.services().configured(service);
+                    let dot = if configured {
+                        colors.success
+                    } else {
+                        colors.muted
+                    };
+                    egui::Frame::new()
+                        .fill(dot.gamma_multiply(0.12))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(RichText::new("\u{25cf}").color(dot).size(9.5));
+                                ui.label(
+                                    RichText::new(service.label())
+                                        .color(if configured {
+                                            colors.text
+                                        } else {
+                                            colors.muted
+                                        })
+                                        .size(11.5),
+                                );
+                            });
+                        });
+                }
+            });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn = egui::Button::new(
+                RichText::new("Service Connections")
+                    .color(colors.text)
+                    .size(12.5),
+            )
+            .fill(colors.raised)
+            .stroke(Stroke::new(1.0, colors.divider))
+            .corner_radius(CornerRadius::same(16))
+            .min_size(Vec2::new(0.0, 32.0));
+            if ui.add(btn).clicked() {
+                chrome.open_service_connections = true;
+            }
+        });
+    });
 
-    ui.horizontal_wrapped(|ui| {
-        for tab in RequestsTab::ALL {
-            let selected = state.tab() == tab;
-            if ui.selectable_label(selected, tab.label()).clicked() && !selected {
-                state.select_tab(tab);
+    if let Some(text) = notice {
+        ui.add_space(theme::SPACE_SM);
+        let tone = notice_tone(text, colors);
+        egui::Frame::new()
+            .fill(tone.gamma_multiply(0.12))
+            .stroke(Stroke::new(1.0, tone.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("\u{25cf}").color(tone).size(10.0));
+                    ui.label(RichText::new(text).color(colors.text).size(12.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Dismiss").color(colors.text).size(11.5),
+                                )
+                                .fill(colors.raised)
+                                .stroke(Stroke::new(1.0, colors.divider))
+                                .corner_radius(CornerRadius::same(12)),
+                            )
+                            .clicked()
+                        {
+                            chrome.dismiss_notice = true;
+                        }
+                    });
+                });
+            });
+    }
+
+    ui.add_space(theme::SPACE_MD);
+
+    // Compact segmented tab bar with inline right-aligned search.
+    let tab = state.tab();
+    let show_search = matches!(
+        tab,
+        RequestsTab::Discover | RequestsTab::Movies | RequestsTab::Series
+    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for candidate in RequestsTab::ALL {
+            let selected = tab == candidate;
+            let text = match tab_count(state, candidate) {
+                Some(count) => format!("{}  {count}", candidate.label()),
+                None => candidate.label().to_owned(),
+            };
+            let (fill, fg) = if selected {
+                (colors.accent, contrast_on(colors.accent))
+            } else {
+                (Color32::TRANSPARENT, colors.muted)
+            };
+            let button = egui::Button::new(RichText::new(text).color(fg).strong().size(12.5))
+                .fill(fill)
+                .stroke(if selected {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0, colors.divider.gamma_multiply(0.6))
+                })
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::new(0.0, 30.0));
+            if ui.add(button).clicked() && !selected {
+                state.select_tab(candidate);
             }
         }
+        if show_search {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                search_row(ui, state, colors);
+            });
+        }
     });
-    ui.separator();
+
+    ui.add_space(theme::SPACE_SM);
+    let tab = state.tab();
+    if tab == RequestsTab::Discover {
+        discover_feed_and_page_row(ui, state, colors);
+        ui.add_space(theme::SPACE_SM);
+    }
 
     stream_picker_panel(ui, state, colors);
 
-    let tab = state.tab();
-    if matches!(
-        tab,
-        RequestsTab::Discover | RequestsTab::Movies | RequestsTab::Series
-    ) {
-        search_row(ui, state);
-    }
-    if tab == RequestsTab::Discover {
-        discover_feed_pills(ui, state, colors);
-        page_row(ui, state, colors);
-    }
-
     if !tab.available(state.services()) {
         empty_panel(ui, colors, tab.configuration_notice());
-        return actions;
+        return (actions, chrome);
     }
 
     let retry = match tab {
@@ -1617,7 +1872,7 @@ pub(crate) fn show(
         state.request_retry(tab);
     }
 
-    actions
+    (actions, chrome)
 }
 
 fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
@@ -1628,18 +1883,18 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
     egui::Frame::new()
         .fill(colors.raised)
         .stroke(Stroke::new(1.0, colors.divider))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(12))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("Streams: {}", shorten(&picker.title)))
+                    RichText::new(format!("Streams \u{00b7} {}", shorten(&picker.title)))
                         .color(colors.text)
                         .strong()
-                        .size(14.5),
+                        .size(15.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if action_pill(ui, "Close", false, colors) {
                         close = true;
                     }
                 });
@@ -1651,14 +1906,18 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 .color(colors.muted)
                 .size(11.5),
             );
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let mut requested_torrent = None;
             let needs_index = matches!(&picker.releases, LoadState::Loaded(rows) if !rows.is_empty())
                 || matches!(&picker.streams, LoadState::Loaded(streams)
                     if streams.iter().take(12).any(|stream| stream.is_torrent() && stream.file_idx.is_none()));
             if needs_index {
                 ui.horizontal(|ui| {
-                    ui.label("File index for season packs (starts at 0)");
+                    ui.label(
+                        RichText::new("File index for season packs (starts at 0)")
+                            .color(colors.muted)
+                            .size(12.0),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut picker.file_idx_input)
                             .id(egui::Id::unique("torrent-file-index"))
@@ -1666,7 +1925,7 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                             .hint_text("auto"),
                     );
                 });
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
             match &picker.releases {
                 LoadState::Loaded(releases) if releases.is_empty() => {
@@ -1678,21 +1937,40 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 }
                 LoadState::Loaded(releases) => {
                     for release in releases.iter().take(20) {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Stream").clicked() {
-                                requested_torrent = Some((release.magnet_or_hash.clone(), None));
-                            }
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} \u{00b7} {} \u{00b7} {} seeders",
-                                    shorten_chars(&release.title, 72),
-                                    release.size_label,
-                                    release.seeders
-                                ))
-                                .color(colors.text)
-                                .size(12.5),
-                            );
-                        });
+                        egui::Frame::new()
+                            .fill(colors.panel)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(shorten_chars(&release.title, 76))
+                                            .color(colors.text)
+                                            .size(12.5),
+                                    );
+                                    pill_badge(ui, &release.size_label, colors.muted, false);
+                                    pill_badge(
+                                        ui,
+                                        &format!("{} seeders", release.seeders),
+                                        if release.seeders > 10 {
+                                            colors.success
+                                        } else {
+                                            colors.warning
+                                        },
+                                        false,
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if action_pill(ui, "Stream", true, colors) {
+                                                requested_torrent =
+                                                    Some((release.magnet_or_hash.clone(), None));
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
                     }
                 }
                 _ => {}
@@ -1720,42 +1998,60 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 }
                 LoadState::Loaded(streams) => {
                     for stream in streams.iter().take(12) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(shorten_chars(&stream.display_label(), 80))
-                                    .color(colors.text)
-                                    .size(12.5),
-                            );
-                            if stream.is_direct_http() {
-                                if ui.button("Play").clicked()
-                                    && let Some(raw_url) = stream.url.as_deref()
-                                {
-                                    let headers = stream
-                                        .behavior_hints
-                                        .as_ref()
-                                        .and_then(|h| h.proxy_headers.as_ref())
-                                        .map(|p| {
-                                            p.request
-                                                .iter()
-                                                .map(|(k, v)| (k.clone(), v.clone()))
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    picker.pending_launch = Some(ExternalStreamLaunch {
-                                        title: picker.title.clone(),
-                                        url: zeroize::Zeroizing::new(raw_url.trim().to_owned()),
-                                        headers,
-                                    });
-                                    picker.selected_notice =
-                                        Some("Starting local playback relay\u{2026}".to_owned());
-                                }
-                            } else if stream.is_torrent()
-                                && ui.button("Stream").clicked()
-                                && let Some(hash) = stream.info_hash.as_ref()
-                            {
-                                requested_torrent = Some((hash.clone(), stream.file_idx));
-                            }
-                        });
+                        egui::Frame::new()
+                            .fill(colors.panel)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(shorten_chars(&stream.display_label(), 80))
+                                            .color(colors.text)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if stream.is_direct_http() {
+                                                if action_pill(ui, "Play", true, colors)
+                                                    && let Some(raw_url) = stream.url.as_deref()
+                                                {
+                                                    let headers = stream
+                                                        .behavior_hints
+                                                        .as_ref()
+                                                        .and_then(|h| h.proxy_headers.as_ref())
+                                                        .map(|p| {
+                                                            p.request
+                                                                .iter()
+                                                                .map(|(k, v)| (k.clone(), v.clone()))
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    picker.pending_launch =
+                                                        Some(ExternalStreamLaunch {
+                                                            title: picker.title.clone(),
+                                                            url: zeroize::Zeroizing::new(
+                                                                raw_url.trim().to_owned(),
+                                                            ),
+                                                            headers,
+                                                        });
+                                                    picker.selected_notice = Some(
+                                                        "Starting local playback relay\u{2026}"
+                                                            .to_owned(),
+                                                    );
+                                                }
+                                            } else if stream.is_torrent()
+                                                && action_pill(ui, "Stream", true, colors)
+                                                && let Some(hash) = stream.info_hash.as_ref()
+                                            {
+                                                requested_torrent =
+                                                    Some((hash.clone(), stream.file_idx));
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
                     }
                 }
             }
@@ -1773,7 +2069,8 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                             magnet_or_hash,
                             file_idx,
                         });
-                        picker.selected_notice = Some("Starting Jetfin torrent stream\u{2026}".to_owned());
+                        picker.selected_notice =
+                            Some("Starting Jetfin torrent stream\u{2026}".to_owned());
                     }
                     Err(_) => {
                         picker.selected_notice = Some(
@@ -1793,45 +2090,32 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
     }
 }
 
-fn search_row(ui: &mut Ui, state: &mut MediaRequestsState) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Search").size(13.0));
-        let mut text = state.query().to_owned();
-        let response = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .id(egui::Id::unique("media-requests-search-title"))
-                .hint_text("Title")
-                .desired_width(260.0),
-        );
-        if response.changed() {
-            state.set_query(&text);
-        }
-        if ui.button("Clear").clicked() {
-            state.set_query("");
-        }
-    });
-}
-
-fn page_row(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("Page {}", state.page()))
-                .color(colors.muted)
-                .size(12.5),
-        );
-        if ui
-            .add_enabled(state.page() > 1, egui::Button::new("Previous"))
+fn search_row(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
+    let has_query = !state.query().is_empty();
+    if has_query
+        && ui
+            .add(
+                egui::Button::new(RichText::new("\u{00d7}").color(colors.muted).size(13.0))
+                    .fill(colors.raised)
+                    .stroke(Stroke::new(1.0, colors.divider))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(26.0, 26.0)),
+            )
+            .on_hover_text("Clear search")
             .clicked()
-        {
-            state.previous_page();
-        }
-        if ui
-            .add_enabled(state.page() < MAX_SEARCH_PAGE, egui::Button::new("Next"))
-            .clicked()
-        {
-            state.next_page();
-        }
-    });
+    {
+        state.set_query("");
+    }
+    let mut text = state.query().to_owned();
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .id(egui::Id::unique("media-requests-search-title"))
+            .hint_text("Search titles\u{2026}")
+            .desired_width(220.0),
+    );
+    if response.changed() {
+        state.set_query(&text);
+    }
 }
 
 fn empty_panel(ui: &mut Ui, colors: Palette, text: &str) {
@@ -1857,56 +2141,68 @@ fn failed(
     tab: RequestsTab,
 ) {
     empty_panel(ui, colors, &format!("Could not load {what}. Try again."));
-    if ui.button("Try again").clicked() {
-        *retry = Some(tab);
-    }
+    ui.add_space(theme::SPACE_SM);
+    ui.vertical_centered(|ui| {
+        if action_pill(ui, "Try again", false, colors) {
+            *retry = Some(tab);
+        }
+    });
 }
 
-fn action_button(ui: &mut Ui, action: &MediaRequestsAction) -> bool {
-    ui.add(egui::Button::new(action.label())).clicked()
-}
-
-fn discover_feed_pills(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
+fn discover_feed_and_page_row(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
     let active_search = !state.query().trim().is_empty();
-    ui.add_space(theme::SPACE_XS);
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for feed in SeerrDiscoverFeed::ALL {
             let selected = !active_search && state.discover_feed() == feed;
-            let accent_luma = (u32::from(colors.accent.r()) * 299
-                + u32::from(colors.accent.g()) * 587
-                + u32::from(colors.accent.b()) * 114)
-                / 1000;
-            let selected_text = if accent_luma > 150 {
-                Color32::from_rgb(0x11, 0x11, 0x14)
+            let (fill, fg, stroke) = if selected {
+                (colors.accent, contrast_on(colors.accent), Stroke::NONE)
             } else {
-                Color32::WHITE
+                (colors.raised, colors.text, Stroke::new(1.0, colors.divider))
             };
-            let text = RichText::new(feed.label()).size(12.5).color(if selected {
-                selected_text
-            } else {
-                colors.text
-            });
-            let button = egui::Button::new(text)
-                .fill(if selected {
-                    colors.accent
-                } else {
-                    colors.raised
-                })
+            let button = egui::Button::new(RichText::new(feed.label()).size(12.0).color(fg))
+                .fill(fill)
                 .corner_radius(CornerRadius::same(14))
-                .stroke(Stroke::new(
-                    1.0,
-                    if selected {
-                        colors.accent
-                    } else {
-                        colors.divider
-                    },
-                ));
+                .stroke(stroke)
+                .min_size(Vec2::new(0.0, 28.0));
             if ui.add(button).clicked() {
                 state.set_discover_feed(feed);
             }
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let next_btn =
+                egui::Button::new(RichText::new("\u{203a}").color(colors.text).size(14.0))
+                    .fill(colors.raised)
+                    .stroke(Stroke::new(1.0, colors.divider))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(28.0, 28.0));
+            if ui
+                .add_enabled(state.page() < MAX_SEARCH_PAGE, next_btn)
+                .on_hover_text("Next page")
+                .clicked()
+            {
+                state.next_page();
+            }
+            ui.label(
+                RichText::new(format!("Page {}", state.page()))
+                    .color(colors.muted)
+                    .size(12.0),
+            );
+            let prev_btn =
+                egui::Button::new(RichText::new("\u{2039}").color(colors.text).size(14.0))
+                    .fill(colors.raised)
+                    .stroke(Stroke::new(1.0, colors.divider))
+                    .corner_radius(CornerRadius::same(14))
+                    .min_size(Vec2::new(28.0, 28.0));
+            if ui
+                .add_enabled(state.page() > 1, prev_btn)
+                .on_hover_text("Previous page")
+                .clicked()
+            {
+                state.previous_page();
+            }
+        });
     });
-    ui.add_space(theme::SPACE_XS);
 }
 
 fn discover_year(result: &SeerrSearchResult) -> Option<&str> {
@@ -2026,77 +2322,153 @@ fn discover_hero_banner(
         DiscoverKind::Unsupported => "Media",
     };
 
-    let desired_w = ui.available_width().max(320.0);
-    let banner_h = 200.0;
+    let desired_w = ui.available_width().max(360.0);
+    let banner_h = 250.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(desired_w, banner_h), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(12), colors.raised);
+    let radius = CornerRadius::same(14);
+    painter.rect_filled(rect, radius, colors.raised);
     if let Some(tex) = texture {
         painter.image(
             tex.id,
             rect,
             super::row::cover_uv(tex.size, rect.size()),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+            Color32::WHITE,
         );
+    } else {
+        let (top, bottom) = super::row::seed_colors(&format!("seerr:{}", result.id));
+        super::row::gradient_quad(&painter, rect, [top, top, bottom, bottom]);
     }
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(12, 14, 18, 175),
+    // Directional scrim: dark left side for crisp copy, vivid right side for artwork.
+    let left_end = rect.left() + rect.width() * 0.68;
+    let left_mid = rect.left() + rect.width() * 0.36;
+    let dark_solid = Color32::from_black_alpha(232);
+    let dark_mid = Color32::from_black_alpha(158);
+    let clear = Color32::TRANSPARENT;
+    super::row::gradient_quad(
+        &painter,
+        egui::Rect::from_min_max(rect.left_top(), egui::Pos2::new(left_mid, rect.bottom())),
+        [dark_solid, dark_mid, dark_mid, dark_solid],
+    );
+    super::row::gradient_quad(
+        &painter,
+        egui::Rect::from_min_max(
+            egui::Pos2::new(left_mid, rect.top()),
+            egui::Pos2::new(left_end, rect.bottom()),
+        ),
+        [dark_mid, clear, clear, dark_mid],
+    );
+    let bottom_top = rect.top() + rect.height() * 0.55;
+    super::row::gradient_quad(
+        &painter,
+        egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left(), bottom_top),
+            rect.right_bottom(),
+        ),
+        [
+            clear,
+            clear,
+            Color32::from_black_alpha(205),
+            Color32::from_black_alpha(205),
+        ],
     );
     painter.rect_stroke(
         rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, colors.divider),
+        radius,
+        Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.08)),
         egui::StrokeKind::Inside,
     );
 
-    let inner = rect.shrink2(Vec2::new(22.0, 18.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    child.vertical(|ui| {
-        ui.label(
-            RichText::new(result_title(result))
-                .color(Color32::WHITE)
-                .strong()
-                .size(22.0),
-        );
-        ui.add_space(4.0);
-        let mut meta = vec![kind.to_owned()];
-        if let Some(year) = discover_year(result) {
-            meta.push(year.to_owned());
-        }
-        if let Some(rating) = discover_rating_label(result) {
-            meta.push(rating);
-        }
-        meta.push(media_status_label(status).to_owned());
-        ui.label(
-            RichText::new(meta.join(" \u{00b7} "))
-                .color(Color32::from_rgb(210, 215, 224))
-                .size(12.5),
-        );
+    let inner = rect.shrink2(Vec2::new(26.0, 22.0));
+    let content_rect = egui::Rect::from_min_size(
+        inner.min,
+        Vec2::new(inner.width().min(HERO_TEXT_MAX_W), inner.height()),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+    child.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+        ui.horizontal(|ui| {
+            for action in services.discover_actions(result) {
+                if hero_primary_cta(ui, action.label()) {
+                    actions.push(action);
+                }
+            }
+        });
         if let Some(overview) = result.overview.as_deref() {
             let trimmed = overview.trim();
             if !trimmed.is_empty() {
-                ui.add_space(6.0);
-                let snippet: String = trimmed.chars().take(240).collect();
-                let suffix = if trimmed.chars().count() > 240 {
-                    "\u{2026}"
-                } else {
-                    ""
-                };
-                ui.label(
-                    RichText::new(format!("{snippet}{suffix}"))
-                        .color(Color32::from_rgb(195, 200, 210))
-                        .size(12.5),
+                ui.add_space(12.0);
+                let snippet = shorten_chars(trimmed, 220);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(snippet)
+                            .color(Color32::from_rgb(218, 223, 232))
+                            .size(13.5),
+                    )
+                    .wrap(),
                 );
             }
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            for action in services.discover_actions(result) {
-                if action_button(ui, &action) {
-                    actions.push(action);
-                }
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(shorten_chars(&result_title(result), 72))
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(28.0),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let glass = Color32::from_black_alpha(150);
+            for chip in [Some(kind), discover_year(result)].into_iter().flatten() {
+                egui::Frame::new()
+                    .fill(glass)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(chip)
+                                .color(Color32::from_rgb(232, 236, 244))
+                                .size(11.5),
+                        );
+                    });
+            }
+            if let Some(rating) = discover_rating_label(result) {
+                egui::Frame::new()
+                    .fill(glass)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(rating)
+                                .color(Color32::from_rgb(250, 204, 21))
+                                .strong()
+                                .size(11.5),
+                        );
+                    });
+            }
+            if status == SeerrMediaStatus::Unknown {
+                egui::Frame::new()
+                    .fill(Color32::from_white_alpha(28))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(media_status_label(status))
+                                .color(Color32::WHITE)
+                                .size(11.5),
+                        );
+                    });
+            } else {
+                // On dark hero scrim, brighten tone slightly if needed via solid fill.
+                pill_badge(
+                    ui,
+                    media_status_label(status),
+                    status_tone(status, colors),
+                    true,
+                );
             }
         });
     });
@@ -2120,6 +2492,11 @@ fn discover_poster_card(
         .as_ref()
         .map(|m| m.status)
         .unwrap_or_default();
+    let kind = match discover_kind(result) {
+        DiscoverKind::Movie => "Movie",
+        DiscoverKind::Series => "Series",
+        DiscoverKind::Unsupported => "Media",
+    };
 
     ui.vertical(|ui| {
         ui.set_width(CARD_POSTER_W);
@@ -2131,8 +2508,9 @@ fn discover_poster_card(
             clicked = true;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(8), colors.raised);
+        let radius = CornerRadius::same(10);
         if let Some(tex) = texture {
+            painter.rect_filled(rect, radius, colors.raised);
             painter.image(
                 tex.id,
                 rect,
@@ -2140,23 +2518,25 @@ fn discover_poster_card(
                 Color32::WHITE,
             );
         } else {
+            let (top, bottom) = super::row::seed_colors(&art_key);
+            super::row::gradient_quad(&painter, rect, [top, top, bottom, bottom]);
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                shorten_chars(&result_title(result), 26),
+                shorten_chars(&result_title(result), 24),
                 egui::FontId::proportional(13.0),
-                colors.muted,
+                Color32::WHITE.gamma_multiply(0.88),
             );
         }
         if let Some(rating) = discover_rating_label(result) {
             let badge = egui::Rect::from_min_size(
-                rect.left_top() + Vec2::new(6.0, 6.0),
+                rect.left_top() + Vec2::new(7.0, 7.0),
                 Vec2::new(50.0, 20.0),
             );
             painter.rect_filled(
                 badge,
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(12, 14, 18, 210),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(12, 14, 18, 212),
             );
             painter.text(
                 badge.center(),
@@ -2166,41 +2546,97 @@ fn discover_poster_card(
                 Color32::from_rgb(250, 204, 21),
             );
         }
+        if status != SeerrMediaStatus::Unknown {
+            let label = compact_status_label(status);
+            let tone = status_tone(status, colors);
+            let galley = painter.layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(10.5),
+                contrast_on(tone),
+            );
+            let bw = galley.size().x + 12.0;
+            let badge = egui::Rect::from_min_size(
+                egui::Pos2::new(rect.right() - 7.0 - bw, rect.top() + 7.0),
+                Vec2::new(bw, 20.0),
+            );
+            painter.rect_filled(badge, CornerRadius::same(6), tone);
+            painter.galley(
+                badge.center() - galley.size() * 0.5,
+                galley,
+                contrast_on(tone),
+            );
+        }
         let border_color = if selected {
             colors.accent
         } else if response.hovered() {
             colors.text
         } else {
-            colors.divider
+            colors.divider.gamma_multiply(0.6)
         };
         painter.rect_stroke(
             rect,
-            CornerRadius::same(8),
-            Stroke::new(if selected { 2.0 } else { 1.0 }, border_color),
+            radius,
+            Stroke::new(
+                if selected {
+                    2.0
+                } else if response.hovered() {
+                    1.5
+                } else {
+                    1.0
+                },
+                border_color,
+            ),
             egui::StrokeKind::Inside,
         );
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(shorten_chars(&result_title(result), 24))
-                .color(colors.text)
-                .strong()
-                .size(12.5),
+
+        ui.add_space(6.0);
+        // Fixed-height single-line footer so every card in a row sits on one rail.
+        ui.allocate_ui_with_layout(
+            Vec2::new(CARD_POSTER_W, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(result_title(result))
+                            .color(colors.text)
+                            .strong()
+                            .size(13.0),
+                    )
+                    .truncate(),
+                );
+            },
         );
         let subtitle = match discover_year(result) {
-            Some(year) => format!("{year} \u{00b7} {}", media_status_label(status)),
-            None => media_status_label(status).to_owned(),
+            Some(year) => format!("{year} \u{00b7} {kind}"),
+            None => kind.to_owned(),
         };
-        ui.label(RichText::new(subtitle).color(colors.muted).size(11.0));
-        for action in services.discover_actions(result) {
+        ui.allocate_ui_with_layout(
+            Vec2::new(CARD_POSTER_W, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(subtitle).color(colors.muted).size(11.5))
+                        .truncate(),
+                );
+            },
+        );
+        ui.add_space(4.0);
+        let card_actions = services.discover_actions(result);
+        if let Some(action) = card_actions.into_iter().next() {
             if ui
                 .add_sized(
-                    [CARD_POSTER_W, 24.0],
-                    egui::Button::new(RichText::new(action.label()).size(11.5)),
+                    [CARD_POSTER_W, 28.0],
+                    egui::Button::new(RichText::new(action.label()).color(colors.text).size(11.5))
+                        .fill(colors.raised)
+                        .stroke(Stroke::new(1.0, colors.divider))
+                        .corner_radius(CornerRadius::same(14)),
                 )
                 .clicked()
             {
                 actions.push(action);
             }
+        } else {
+            ui.allocate_exact_size(Vec2::new(CARD_POSTER_W, 28.0), egui::Sense::hover());
         }
     });
     clicked
@@ -2215,9 +2651,33 @@ fn shorten_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn requests_body(ui: &mut Ui, state: &MediaRequestsState, colors: Palette) -> Option<RequestsTab> {
+fn request_title(request: &SeerrRequestResponse) -> String {
+    match request
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(title) => match request
+            .year
+            .as_deref()
+            .map(str::trim)
+            .filter(|y| !y.is_empty())
+        {
+            Some(year) => format!("{} ({year})", shorten(title)),
+            None => shorten(title),
+        },
+        None => format!("Request #{}", request.id),
+    }
+}
+
+fn requests_body(
+    ui: &mut Ui,
+    state: &mut MediaRequestsState,
+    colors: Palette,
+) -> Option<RequestsTab> {
     let mut retry = None;
-    match state.requests() {
+    match &state.requests {
         LoadState::NotLoaded => empty_panel(ui, colors, "No requests loaded yet."),
         LoadState::Loading => loading(ui),
         LoadState::Failed => failed(
@@ -2230,40 +2690,95 @@ fn requests_body(ui: &mut Ui, state: &MediaRequestsState, colors: Palette) -> Op
         LoadState::Loaded(rows) if rows.is_empty() => {
             empty_panel(ui, colors, "No requests yet.");
         }
-        LoadState::Loaded(_) => {
-            for request in state.request_rows() {
+        LoadState::Loaded(rows) => {
+            for request in rows.iter().take(MAX_ROWS) {
                 let status = request
                     .media
                     .as_ref()
                     .map(|media| media.status)
                     .unwrap_or_default();
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("Request #{}", request.id))
-                            .color(colors.text)
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(
-                        RichText::new(media_status_label(status))
-                            .color(colors.muted)
-                            .size(12.0),
-                    );
-                    if !request.seasons.is_empty() {
-                        let seasons = request
-                            .seasons
-                            .iter()
-                            .map(|season| season.season_number.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        ui.label(
-                            RichText::new(format!("Seasons: {seasons}"))
-                                .color(colors.muted)
-                                .size(12.0),
+                let title = request_title(request);
+                let poster_url = request.poster_url();
+                let poster_key = format!("seerr:req:{}", request.id);
+                card_frame(colors, 12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_mini_poster(
+                            ui,
+                            &mut state.artwork,
+                            &poster_key,
+                            poster_url.as_deref(),
+                            Vec2::new(52.0, 78.0),
+                            &title,
+                            colors,
                         );
-                    }
+                        ui.add_space(theme::SPACE_SM);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pill_badge(
+                                ui,
+                                media_status_label(status),
+                                status_tone(status, colors),
+                                false,
+                            );
+                            ui.add_space(theme::SPACE_SM);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.label(
+                                    RichText::new(&title).color(colors.text).strong().size(15.5),
+                                );
+                                let mut meta = Vec::new();
+                                if let Some(kind) = request.media_kind() {
+                                    meta.push(match kind {
+                                        "movie" => "Movie".to_owned(),
+                                        "tv" => "Series".to_owned(),
+                                        other => other.to_owned(),
+                                    });
+                                }
+                                if !request.seasons.is_empty() {
+                                    let seasons = request
+                                        .seasons
+                                        .iter()
+                                        .map(|season| season.season_number.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    meta.push(format!("Seasons {seasons}"));
+                                }
+                                if let Some(user) =
+                                    request.requested_by.as_ref().and_then(|u| u.label())
+                                {
+                                    meta.push(format!("Requested by {user}"));
+                                }
+                                if let Some(date) =
+                                    request.created_at.as_deref().and_then(|d| d.get(..10))
+                                {
+                                    meta.push(date.to_owned());
+                                }
+                                if !meta.is_empty() {
+                                    ui.label(
+                                        RichText::new(meta.join(" \u{00b7} "))
+                                            .color(colors.muted)
+                                            .size(12.0),
+                                    );
+                                }
+                                if let Some(overview) = request
+                                    .overview
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shorten_chars(overview, 140))
+                                                .color(colors.muted)
+                                                .size(11.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
+                        });
+                    });
                 });
-                ui.separator();
+                ui.add_space(8.0);
             }
         }
     }
@@ -2275,24 +2790,42 @@ fn draw_mini_poster(
     artwork: &mut ArtworkCache,
     key: &str,
     url: Option<&str>,
+    size: Vec2,
+    title_hint: &str,
     colors: Palette,
 ) {
     let tex = artwork.texture_or_request(key, url);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 72.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(6), colors.raised);
+    let radius = CornerRadius::same(7);
     if let Some(tex) = tex {
+        painter.rect_filled(rect, radius, colors.panel);
         painter.image(
             tex.id,
             rect,
             super::row::cover_uv(tex.size, rect.size()),
             Color32::WHITE,
         );
+    } else {
+        let (top, bottom) = super::row::seed_colors(key);
+        super::row::gradient_quad(&painter, rect, [top, top, bottom, bottom]);
+        let initial: String = title_hint
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "?".to_owned());
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial,
+            egui::FontId::proportional((size.x * 0.36).clamp(14.0, 22.0)),
+            Color32::WHITE.gamma_multiply(0.75),
+        );
     }
     painter.rect_stroke(
         rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, colors.divider),
+        radius,
+        Stroke::new(1.0, colors.divider.gamma_multiply(0.6)),
         egui::StrokeKind::Inside,
     );
 }
@@ -2318,56 +2851,87 @@ fn movies_body(
                 let Some(movie) = all.get(idx) else {
                     continue;
                 };
-                ui.horizontal(|ui| {
-                    let poster_key = format!("radarr:poster:{}", movie.id);
-                    draw_mini_poster(
-                        ui,
-                        &mut state.artwork,
-                        &poster_key,
-                        movie.poster_url(),
-                        colors,
-                    );
-                    ui.add_space(theme::SPACE_SM);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
-                                .color(colors.text)
-                                .strong()
-                                .size(15.0),
+                let title = title_with_year(&movie.title, i64::from(movie.year));
+                let movie_actions_list = state.services.movie_actions(movie);
+                card_frame(colors, 12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let poster_key = format!("radarr:poster:{}", movie.id);
+                        draw_mini_poster(
+                            ui,
+                            &mut state.artwork,
+                            &poster_key,
+                            movie.poster_url(),
+                            Vec2::new(56.0, 84.0),
+                            &movie.title,
+                            colors,
                         );
-                        let mut details = format!(
-                            "{} \u{00b7} {}",
-                            if movie.monitored {
-                                "Monitored"
-                            } else {
-                                "Unmonitored"
-                            },
-                            if movie.has_file { "On disk" } else { "Missing" }
-                        );
-                        let status = movie.status.trim();
-                        if !status.is_empty() {
-                            details.push_str(" \u{00b7} ");
-                            details.push_str(&shorten(status));
-                        }
-                        ui.label(RichText::new(details).color(colors.muted).size(12.0));
-                        let overview = movie.overview.trim();
-                        if !overview.is_empty() {
-                            ui.label(
-                                RichText::new(shorten_chars(overview, 140))
-                                    .color(colors.muted)
-                                    .size(11.5),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            for action in state.services.movie_actions(movie) {
-                                if action_button(ui, &action) {
+                        ui.add_space(theme::SPACE_SM);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for action in movie_actions_list.into_iter().rev() {
+                                let primary = matches!(
+                                    action,
+                                    MediaRequestsAction::FindMovieTorrents { .. }
+                                        | MediaRequestsAction::LoadStreams { .. }
+                                );
+                                if action_pill(ui, action.label(), primary, colors) {
                                     actions.push(action);
                                 }
                             }
+                            ui.add_space(theme::SPACE_SM);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.label(
+                                    RichText::new(&title).color(colors.text).strong().size(15.5),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    pill_badge(
+                                        ui,
+                                        if movie.has_file { "On disk" } else { "Missing" },
+                                        if movie.has_file {
+                                            colors.success
+                                        } else {
+                                            colors.warning
+                                        },
+                                        false,
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        if movie.monitored {
+                                            "Monitored"
+                                        } else {
+                                            "Unmonitored"
+                                        },
+                                        if movie.monitored {
+                                            colors.accent
+                                        } else {
+                                            colors.muted
+                                        },
+                                        false,
+                                    );
+                                    let status = movie.status.trim();
+                                    if !status.is_empty() {
+                                        pill_badge(ui, &shorten(status), colors.muted, false);
+                                    }
+                                });
+                                let overview = movie.overview.trim();
+                                if !overview.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shorten_chars(overview, 140))
+                                                .color(colors.muted)
+                                                .size(11.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
                         });
                     });
                 });
-                ui.separator();
+                ui.add_space(8.0);
             }
         }
     }
@@ -2381,127 +2945,234 @@ fn series_body(
     actions: &mut Vec<MediaRequestsAction>,
 ) -> Option<RequestsTab> {
     let mut retry = None;
+    let mut seen_series = HashSet::new();
     match &state.series {
         LoadState::NotLoaded => empty_panel(ui, colors, "Sonarr series are not loaded yet."),
         LoadState::Loading => loading(ui),
         LoadState::Failed => failed(ui, colors, "Sonarr series", &mut retry, RequestsTab::Series),
         LoadState::Loaded(all) => {
-            let visible = &state.series_visible;
-            if visible.is_empty() {
+            let visible_series: Vec<usize> = state
+                .series_visible
+                .iter()
+                .filter_map(|&(idx, season)| {
+                    if season.is_none() && seen_series.insert(idx) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if visible_series.is_empty() {
                 empty_panel(ui, colors, "No series match the search.");
                 return None;
             }
-            for &(series_idx, season_opt) in visible {
-                let Some(series) = all.get(series_idx) else {
+            for idx in visible_series {
+                let Some(series) = all.get(idx) else {
                     continue;
                 };
-                match season_opt {
-                    None => {
+                let title = title_with_year(&series.title, series.year);
+                let pct = percent(series.statistics.completion_fraction());
+                let fraction = clamp_progress(series.statistics.completion_fraction());
+                let bar_tint = if pct >= 100 {
+                    colors.success
+                } else {
+                    colors.accent
+                };
+                let expanded = state.expanded_series.contains(&series.id);
+                let series_actions_list = state.services.series_actions(series);
+                let season_count = series.seasons.len();
+
+                card_frame(colors, 12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let poster_key = format!("sonarr:poster:{}", series.id);
+                        draw_mini_poster(
+                            ui,
+                            &mut state.artwork,
+                            &poster_key,
+                            series.poster_url(),
+                            Vec2::new(56.0, 84.0),
+                            &series.title,
+                            colors,
+                        );
                         ui.add_space(theme::SPACE_SM);
-                        ui.horizontal(|ui| {
-                            let poster_key = format!("sonarr:poster:{}", series.id);
-                            draw_mini_poster(
-                                ui,
-                                &mut state.artwork,
-                                &poster_key,
-                                series.poster_url(),
-                                colors,
-                            );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if season_count > 0 {
+                                let arrow = if expanded { "\u{25b4}" } else { "\u{25be}" };
+                                let toggle_label = format!("Seasons ({season_count}) {arrow}");
+                                if action_pill(ui, &toggle_label, false, colors) {
+                                    if expanded {
+                                        state.expanded_series.remove(&series.id);
+                                    } else {
+                                        state.expanded_series.insert(series.id);
+                                    }
+                                }
+                            }
+                            for action in series_actions_list.into_iter().rev() {
+                                let primary =
+                                    matches!(action, MediaRequestsAction::LoadStreams { .. });
+                                if action_pill(ui, action.label(), primary, colors) {
+                                    actions.push(action);
+                                }
+                            }
                             ui.add_space(theme::SPACE_SM);
-                            ui.vertical(|ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                 ui.label(
-                                    RichText::new(title_with_year(&series.title, series.year))
-                                        .color(colors.text)
-                                        .strong()
-                                        .size(16.0),
+                                    RichText::new(&title).color(colors.text).strong().size(15.5),
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} \u{00b7} {}% complete",
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    pill_badge(
+                                        ui,
                                         if series.monitored {
                                             "Monitored"
                                         } else {
                                             "Unmonitored"
                                         },
-                                        percent(series.statistics.completion_fraction())
-                                    ))
-                                    .color(colors.muted)
-                                    .size(12.0),
-                                );
+                                        if series.monitored {
+                                            colors.accent
+                                        } else {
+                                            colors.muted
+                                        },
+                                        false,
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{pct}% \u{00b7} {}",
+                                            episode_counts(series.statistics)
+                                        ))
+                                        .color(colors.muted)
+                                        .size(11.5),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                paint_progress_bar(ui, 180.0, fraction, bar_tint, colors);
                                 let overview = series.overview.trim();
                                 if !overview.is_empty() {
-                                    ui.label(
-                                        RichText::new(shorten_chars(overview, 140))
-                                            .color(colors.muted)
-                                            .size(11.5),
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shorten_chars(overview, 140))
+                                                .color(colors.muted)
+                                                .size(11.5),
+                                        )
+                                        .truncate(),
                                     );
                                 }
-                                ui.horizontal(|ui| {
-                                    for action in state.services.series_actions(series) {
-                                        if action_button(ui, &action) {
-                                            actions.push(action);
-                                        }
-                                    }
+                            });
+                        });
+                    });
+
+                    if expanded && !series.seasons.is_empty() {
+                        ui.add_space(10.0);
+                        for season in &series.seasons {
+                            let s_pct = percent(season.statistics.completion_fraction());
+                            let s_frac = clamp_progress(season.statistics.completion_fraction());
+                            let s_tint = if s_pct >= 100 {
+                                colors.success
+                            } else {
+                                colors.accent
+                            };
+                            let season_name = if season.season_number == 0 {
+                                "Specials".to_owned()
+                            } else {
+                                format!("Season {}", season.season_number)
+                            };
+                            let season_actions_list = state.services.season_actions(series, season);
+                            egui::Frame::new()
+                                .fill(colors.panel)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                for action in season_actions_list.into_iter().rev()
+                                                {
+                                                    if action_pill(
+                                                        ui,
+                                                        action.label(),
+                                                        false,
+                                                        colors,
+                                                    ) {
+                                                        actions.push(action);
+                                                    }
+                                                }
+                                                ui.add_space(theme::SPACE_SM);
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_sized(
+                                                            [84.0, 20.0],
+                                                            egui::Label::new(
+                                                                RichText::new(season_name)
+                                                                    .color(colors.text)
+                                                                    .strong()
+                                                                    .size(13.0),
+                                                            ),
+                                                        );
+                                                        paint_progress_bar(
+                                                            ui, 110.0, s_frac, s_tint, colors,
+                                                        );
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{s_pct}% \u{00b7} {}",
+                                                                episode_counts(season.statistics)
+                                                            ))
+                                                            .color(colors.muted)
+                                                            .size(11.5),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
                                 });
-                            });
-                        });
+                            ui.add_space(5.0);
+                        }
                     }
-                    Some(season_idx) => {
-                        let Some(season) = series.seasons.get(season_idx) else {
-                            continue;
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(theme::SPACE_LG + 48.0);
-                            ui.vertical(|ui| {
-                                let name = if season.season_number == 0 {
-                                    "Specials".to_owned()
-                                } else {
-                                    format!("Season {}", season.season_number)
-                                };
-                                ui.label(RichText::new(name).color(colors.text).size(14.0));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} \u{00b7} {}% complete",
-                                        episode_counts(season.statistics),
-                                        percent(season.statistics.completion_fraction())
-                                    ))
-                                    .color(colors.muted)
-                                    .size(12.0),
-                                );
-                            });
-                            for action in state.services.season_actions(series, season) {
-                                if action_button(ui, &action) {
-                                    actions.push(action);
-                                }
-                            }
-                        });
-                    }
-                }
+                });
+                ui.add_space(8.0);
             }
         }
     }
     retry
 }
 
-fn movie_actions(
+fn section_heading_with_count(ui: &mut Ui, title: &str, count: usize, colors: Palette) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).color(colors.text).strong().size(16.0));
+        pill_badge(ui, &count.to_string(), colors.muted, false);
+    });
+    ui.add_space(6.0);
+}
+
+fn movie_action_pills_rtl(
     ui: &mut Ui,
     services: ServiceConfig,
     movie: &RadarrMovie,
+    colors: Palette,
     actions: &mut Vec<MediaRequestsAction>,
 ) {
     if services.configured(Service::Radarr) && movie.id > 0 {
-        let action = MediaRequestsAction::SearchMovie { movie_id: movie.id };
-        if action_button(ui, &action) {
-            actions.push(action);
-        }
         if !movie.has_file {
             let torrent = MediaRequestsAction::FindMovieTorrents {
                 movie_id: movie.id,
                 title: movie.title.clone(),
             };
-            if action_button(ui, &torrent) {
+            if action_pill(ui, torrent.label(), true, colors) {
                 actions.push(torrent);
             }
+        }
+        let search = MediaRequestsAction::SearchMovie { movie_id: movie.id };
+        if action_pill(ui, search.label(), false, colors) {
+            actions.push(search);
         }
     }
 }
@@ -2523,62 +3194,84 @@ fn calendar_body(
                 return None;
             }
             if !cal.movies.is_empty() {
-                ui.label(
-                    RichText::new("Upcoming Movies (Radarr)")
-                        .color(colors.text)
-                        .strong()
-                        .size(15.0),
-                );
-                ui.add_space(theme::SPACE_XS);
+                section_heading_with_count(ui, "Upcoming Movies", cal.movies.len(), colors);
                 for movie in cal.movies.iter().take(MAX_ROWS) {
-                    ui.horizontal(|ui| {
-                        let key = format!("radarr:cal:{}", movie.id);
-                        draw_mini_poster(ui, &mut state.artwork, &key, movie.poster_url(), colors);
-                        ui.add_space(theme::SPACE_SM);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
-                                    .color(colors.text)
-                                    .strong()
-                                    .size(14.0),
+                    let date = if !movie.digital_release.is_empty() {
+                        movie
+                            .digital_release
+                            .get(..10)
+                            .unwrap_or(&movie.digital_release)
+                    } else if !movie.in_cinemas.is_empty() {
+                        movie.in_cinemas.get(..10).unwrap_or(&movie.in_cinemas)
+                    } else {
+                        "TBA"
+                    };
+                    let title = title_with_year(&movie.title, i64::from(movie.year));
+                    card_frame(colors, 10).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let key = format!("radarr:cal:{}", movie.id);
+                            draw_mini_poster(
+                                ui,
+                                &mut state.artwork,
+                                &key,
+                                movie.poster_url(),
+                                Vec2::new(50.0, 75.0),
+                                &movie.title,
+                                colors,
                             );
-                            let date = if !movie.digital_release.is_empty() {
-                                movie
-                                    .digital_release
-                                    .get(..10)
-                                    .unwrap_or(&movie.digital_release)
-                            } else if !movie.in_cinemas.is_empty() {
-                                movie.in_cinemas.get(..10).unwrap_or(&movie.in_cinemas)
-                            } else {
-                                "TBA"
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "Release: {date} \u{00b7} {}",
-                                    if movie.has_file {
-                                        "On disk"
-                                    } else {
-                                        "Upcoming"
-                                    }
-                                ))
-                                .color(colors.muted)
-                                .size(12.0),
+                            ui.add_space(theme::SPACE_SM);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    movie_action_pills_rtl(
+                                        ui,
+                                        state.services,
+                                        movie,
+                                        colors,
+                                        actions,
+                                    );
+                                    ui.add_space(theme::SPACE_SM);
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(&title)
+                                                    .color(colors.text)
+                                                    .strong()
+                                                    .size(14.5),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                pill_badge(ui, date, colors.accent, false);
+                                                pill_badge(
+                                                    ui,
+                                                    if movie.has_file {
+                                                        "On disk"
+                                                    } else {
+                                                        "Upcoming"
+                                                    },
+                                                    if movie.has_file {
+                                                        colors.success
+                                                    } else {
+                                                        colors.muted
+                                                    },
+                                                    false,
+                                                );
+                                            });
+                                        },
+                                    );
+                                },
                             );
                         });
-                        movie_actions(ui, state.services, movie, actions);
                     });
-                    ui.separator();
+                    ui.add_space(8.0);
                 }
             }
             if !cal.episodes.is_empty() {
                 ui.add_space(theme::SPACE_SM);
-                ui.label(
-                    RichText::new("Upcoming Episodes (Sonarr)")
-                        .color(colors.text)
-                        .strong()
-                        .size(15.0),
-                );
-                ui.add_space(theme::SPACE_XS);
+                section_heading_with_count(ui, "Upcoming Episodes", cal.episodes.len(), colors);
                 for ep in cal.episodes.iter().take(MAX_ROWS) {
                     let series_title = ep
                         .series
@@ -2586,34 +3279,51 @@ fn calendar_body(
                         .map(|s| s.title.as_str())
                         .unwrap_or("Series");
                     let poster = ep.series.as_ref().and_then(|s| s.poster_url());
-                    ui.horizontal(|ui| {
-                        let key = format!("sonarr:cal:{}", ep.series_id);
-                        draw_mini_poster(ui, &mut state.artwork, &key, poster, colors);
-                        ui.add_space(theme::SPACE_SM);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
-                                    ep.season_number,
-                                    ep.episode_number,
-                                    shorten(&ep.title)
-                                ))
-                                .color(colors.text)
-                                .strong()
-                                .size(14.0),
+                    let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
+                    card_frame(colors, 10).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let key = format!("sonarr:cal:{}", ep.series_id);
+                            draw_mini_poster(
+                                ui,
+                                &mut state.artwork,
+                                &key,
+                                poster,
+                                Vec2::new(50.0, 75.0),
+                                series_title,
+                                colors,
                             );
-                            let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
-                            ui.label(
-                                RichText::new(format!(
-                                    "Airs: {air} \u{00b7} {}",
-                                    if ep.has_file { "On disk" } else { "Missing" }
-                                ))
-                                .color(colors.muted)
-                                .size(12.0),
-                            );
+                            ui.add_space(theme::SPACE_SM);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
+                                        ep.season_number,
+                                        ep.episode_number,
+                                        shorten(&ep.title)
+                                    ))
+                                    .color(colors.text)
+                                    .strong()
+                                    .size(14.5),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    pill_badge(ui, air, colors.accent, false);
+                                    pill_badge(
+                                        ui,
+                                        if ep.has_file { "On disk" } else { "Missing" },
+                                        if ep.has_file {
+                                            colors.success
+                                        } else {
+                                            colors.warning
+                                        },
+                                        false,
+                                    );
+                                });
+                            });
                         });
                     });
-                    ui.separator();
+                    ui.add_space(8.0);
                 }
             }
         }
@@ -2638,41 +3348,57 @@ fn wanted_body(
                 return None;
             }
             if !wanted.movies.is_empty() {
-                ui.label(
-                    RichText::new("Missing Movies (Radarr)")
-                        .color(colors.text)
-                        .strong()
-                        .size(15.0),
-                );
-                ui.add_space(theme::SPACE_XS);
+                section_heading_with_count(ui, "Missing Movies", wanted.movies.len(), colors);
                 for movie in wanted.movies.iter().take(MAX_ROWS) {
-                    ui.horizontal(|ui| {
-                        let key = format!("radarr:want:{}", movie.id);
-                        draw_mini_poster(ui, &mut state.artwork, &key, movie.poster_url(), colors);
-                        ui.add_space(theme::SPACE_SM);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(title_with_year(&movie.title, i64::from(movie.year)))
-                                    .color(colors.text)
-                                    .strong()
-                                    .size(14.0),
+                    let title = title_with_year(&movie.title, i64::from(movie.year));
+                    card_frame(colors, 10).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let key = format!("radarr:want:{}", movie.id);
+                            draw_mini_poster(
+                                ui,
+                                &mut state.artwork,
+                                &key,
+                                movie.poster_url(),
+                                Vec2::new(50.0, 75.0),
+                                &movie.title,
+                                colors,
                             );
-                            ui.label(RichText::new("Missing file").color(colors.muted).size(12.0));
+                            ui.add_space(theme::SPACE_SM);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    movie_action_pills_rtl(
+                                        ui,
+                                        state.services,
+                                        movie,
+                                        colors,
+                                        actions,
+                                    );
+                                    ui.add_space(theme::SPACE_SM);
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(&title)
+                                                    .color(colors.text)
+                                                    .strong()
+                                                    .size(14.5),
+                                            );
+                                            ui.add_space(3.0);
+                                            pill_badge(ui, "Missing file", colors.warning, false);
+                                        },
+                                    );
+                                },
+                            );
                         });
-                        movie_actions(ui, state.services, movie, actions);
                     });
-                    ui.separator();
+                    ui.add_space(8.0);
                 }
             }
             if !wanted.episodes.is_empty() {
                 ui.add_space(theme::SPACE_SM);
-                ui.label(
-                    RichText::new("Missing Episodes (Sonarr)")
-                        .color(colors.text)
-                        .strong()
-                        .size(15.0),
-                );
-                ui.add_space(theme::SPACE_XS);
+                section_heading_with_count(ui, "Missing Episodes", wanted.episodes.len(), colors);
                 for ep in wanted.episodes.iter().take(MAX_ROWS) {
                     let series_title = ep
                         .series
@@ -2680,55 +3406,82 @@ fn wanted_body(
                         .map(|s| s.title.as_str())
                         .unwrap_or("Series");
                     let poster = ep.series.as_ref().and_then(|s| s.poster_url());
-                    ui.horizontal(|ui| {
-                        let key = format!("sonarr:want:{}", ep.series_id);
-                        draw_mini_poster(ui, &mut state.artwork, &key, poster, colors);
-                        ui.add_space(theme::SPACE_SM);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
-                                    ep.season_number,
-                                    ep.episode_number,
-                                    shorten(&ep.title)
-                                ))
-                                .color(colors.text)
-                                .strong()
-                                .size(14.0),
+                    let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
+                    card_frame(colors, 10).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let key = format!("sonarr:want:{}", ep.series_id);
+                            draw_mini_poster(
+                                ui,
+                                &mut state.artwork,
+                                &key,
+                                poster,
+                                Vec2::new(50.0, 75.0),
+                                series_title,
+                                colors,
                             );
-                            let air = ep.air_date_utc.get(..10).unwrap_or("TBA");
-                            ui.label(
-                                RichText::new(format!("Aired: {air} \u{00b7} Missing"))
-                                    .color(colors.muted)
-                                    .size(12.0),
+                            ui.add_space(theme::SPACE_SM);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if state.services.configured(Service::Sonarr)
+                                        && ep.series_id > 0
+                                        && ep.season_number >= 0
+                                    {
+                                        if ep.id > 0 {
+                                            let torrent =
+                                                MediaRequestsAction::FindEpisodeTorrents {
+                                                    episode_id: ep.id,
+                                                    title: format!(
+                                                        "{series_title} S{:02}E{:02}",
+                                                        ep.season_number, ep.episode_number
+                                                    ),
+                                                };
+                                            if action_pill(ui, torrent.label(), true, colors) {
+                                                actions.push(torrent);
+                                            }
+                                        }
+                                        let search = MediaRequestsAction::SearchSeason {
+                                            series_id: ep.series_id,
+                                            season_number: ep.season_number,
+                                        };
+                                        if action_pill(ui, search.label(), false, colors) {
+                                            actions.push(search);
+                                        }
+                                    }
+                                    ui.add_space(theme::SPACE_SM);
+                                    ui.with_layout(
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{series_title} \u{00b7} S{:02}E{:02} \u{00b7} {}",
+                                                    ep.season_number,
+                                                    ep.episode_number,
+                                                    shorten(&ep.title)
+                                                ))
+                                                .color(colors.text)
+                                                .strong()
+                                                .size(14.5),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                pill_badge(
+                                                    ui,
+                                                    &format!("Aired {air}"),
+                                                    colors.muted,
+                                                    false,
+                                                );
+                                                pill_badge(ui, "Missing", colors.warning, false);
+                                            });
+                                        },
+                                    );
+                                },
                             );
                         });
-                        if state.services.configured(Service::Sonarr)
-                            && ep.series_id > 0
-                            && ep.season_number >= 0
-                        {
-                            let action = MediaRequestsAction::SearchSeason {
-                                series_id: ep.series_id,
-                                season_number: ep.season_number,
-                            };
-                            if action_button(ui, &action) {
-                                actions.push(action);
-                            }
-                            if ep.id > 0 {
-                                let torrent = MediaRequestsAction::FindEpisodeTorrents {
-                                    episode_id: ep.id,
-                                    title: format!(
-                                        "{series_title} S{:02}E{:02}",
-                                        ep.season_number, ep.episode_number
-                                    ),
-                                };
-                                if action_button(ui, &torrent) {
-                                    actions.push(torrent);
-                                }
-                            }
-                        }
                     });
-                    ui.separator();
+                    ui.add_space(8.0);
                 }
             }
         }
@@ -2743,10 +3496,25 @@ fn queue_body(
     actions: &mut Vec<MediaRequestsAction>,
 ) -> Option<RequestsTab> {
     let mut retry = None;
-    if let Some(action) = state.queue_refresh_action() {
-        let clicked = action_button(ui, &action);
-        actions.extend(clicked.then_some(action));
-    }
+    ui.horizontal(|ui| {
+        let count = state.queue_rows().len();
+        ui.label(
+            RichText::new("Active Downloads")
+                .color(colors.text)
+                .strong()
+                .size(16.0),
+        );
+        if state.queue().loaded().is_some() {
+            pill_badge(ui, &count.to_string(), colors.muted, false);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(action) = state.queue_refresh_action()
+                && action_pill(ui, action.label(), false, colors)
+            {
+                actions.push(action);
+            }
+        });
+    });
     ui.add_space(theme::SPACE_SM);
     match state.queue() {
         LoadState::NotLoaded => empty_panel(ui, colors, "The download queue is not loaded yet."),
@@ -2764,9 +3532,12 @@ fn queue_body(
             }
             if snapshot.every_attempt_failed() {
                 empty_panel(ui, colors, "Could not load the download queue.");
-                if ui.button("Try again").clicked() {
-                    retry = Some(RequestsTab::Queue);
-                }
+                ui.add_space(theme::SPACE_SM);
+                ui.vertical_centered(|ui| {
+                    if action_pill(ui, "Try again", false, colors) {
+                        retry = Some(RequestsTab::Queue);
+                    }
+                });
                 return retry;
             }
             let rows = state.queue_rows();
@@ -2783,32 +3554,58 @@ fn queue_body(
                 return retry;
             }
             for row in rows {
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "[{}] {}",
-                                row.source.label(),
-                                shorten(&row.title)
-                            ))
-                            .color(colors.text)
-                            .strong()
-                            .size(15.0),
-                        );
-                        let mut details = format!("{}%", row.percent());
-                        if !row.time_left.trim().is_empty() {
-                            details.push_str(" \u{00b7} ");
-                            details.push_str(&shorten(row.time_left.trim()));
-                        }
-                        if !row.status.trim().is_empty() {
-                            details.push_str(" \u{00b7} ");
-                            details.push_str(&shorten(row.status.trim()));
-                        }
-                        ui.label(RichText::new(details).color(colors.muted).size(12.0));
+                let source_tone = match row.source {
+                    QueueSource::Radarr => colors.warning,
+                    QueueSource::Sonarr => colors.accent,
+                };
+                card_frame(colors, 12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_sized(
+                                [40.0, 20.0],
+                                egui::Label::new(
+                                    RichText::new(format!("{}%", row.percent()))
+                                        .color(colors.text)
+                                        .strong()
+                                        .size(12.5),
+                                ),
+                            );
+                            paint_progress_bar(ui, 180.0, row.progress, source_tone, colors);
+                            ui.add_space(theme::SPACE_MD);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    pill_badge(ui, row.source.label(), source_tone, false);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shorten(&row.title))
+                                                .color(colors.text)
+                                                .strong()
+                                                .size(14.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                let mut details = Vec::new();
+                                if !row.status.trim().is_empty() {
+                                    details.push(shorten(row.status.trim()));
+                                }
+                                if !row.time_left.trim().is_empty() {
+                                    details.push(format!("{} left", shorten(row.time_left.trim())));
+                                }
+                                if !details.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(details.join(" \u{00b7} "))
+                                            .color(colors.muted)
+                                            .size(12.0),
+                                    );
+                                }
+                            });
+                        });
                     });
-                    ui.add(egui::ProgressBar::new(row.progress).desired_width(180.0));
                 });
-                ui.separator();
+                ui.add_space(8.0);
             }
         }
     }
@@ -3426,5 +4223,156 @@ mod tests {
             ..QueueSnapshot::default()
         };
         assert!(snapshot.every_attempt_failed());
+    }
+
+    #[test]
+    fn redesigned_tabs_render_cleanly_across_themes() {
+        use jellyfin_api::seerr::SeerrRequestedBy;
+        use kattri_settings::ThemePreset;
+
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            let colors = crate::theme::palette_for(preset);
+            let mut state = MediaRequestsState::with_services(ServiceConfig::new(true, true, true));
+            state.set_discover(vec![
+                SeerrSearchResult {
+                    id: 1,
+                    media_type: Some("movie".to_owned()),
+                    title: Some("Dune: Part Three".to_owned()),
+                    overview: Some("Return to Arrakis.".to_owned()),
+                    release_date: Some("2026-12-18".to_owned()),
+                    vote_average: Some(8.2),
+                    poster_path: Some("/d3.jpg".to_owned()),
+                    backdrop_path: Some("/d3-bg.jpg".to_owned()),
+                    media_info: Some(SeerrMediaInfo {
+                        id: 10,
+                        status: SeerrMediaStatus::Unknown,
+                        ..SeerrMediaInfo::default()
+                    }),
+                    ..SeerrSearchResult::default()
+                },
+                seerr_hit(2, "tv", SeerrMediaStatus::Processing),
+            ]);
+            state.set_requests(vec![SeerrRequestResponse {
+                id: 332,
+                request_type: Some("movie".to_owned()),
+                title: Some("Arrival".to_owned()),
+                year: Some("2016".to_owned()),
+                poster_path: Some("/arr.jpg".to_owned()),
+                overview: Some("First contact.".to_owned()),
+                requested_by: Some(SeerrRequestedBy {
+                    display_name: Some("krishi".to_owned()),
+                    ..SeerrRequestedBy::default()
+                }),
+                created_at: Some("2026-12-26T12:00:00Z".to_owned()),
+                media: Some(SeerrMediaInfo {
+                    id: 5,
+                    status: SeerrMediaStatus::Available,
+                    ..SeerrMediaInfo::default()
+                }),
+                ..SeerrRequestResponse::default()
+            }]);
+            state.set_movies(vec![RadarrMovie {
+                id: 101,
+                title: "Avatar: Fire and Ash".to_owned(),
+                year: 2025,
+                overview: "Pandora awaits.".to_owned(),
+                monitored: true,
+                has_file: false,
+                status: "inCinemas".to_owned(),
+                ..RadarrMovie::default()
+            }]);
+            state.set_series(vec![SonarrSeries {
+                id: 202,
+                title: "Cyberpunk: Edgerunners".to_owned(),
+                year: 2022,
+                overview: "Night City.".to_owned(),
+                monitored: true,
+                seasons: vec![SonarrSeason {
+                    season_number: 1,
+                    monitored: true,
+                    statistics: SonarrSeasonStats {
+                        episode_file_count: 8,
+                        episode_count: 10,
+                        ..SonarrSeasonStats::default()
+                    },
+                }],
+                statistics: SonarrSeasonStats {
+                    episode_file_count: 8,
+                    episode_count: 10,
+                    ..SonarrSeasonStats::default()
+                },
+                ..SonarrSeries::default()
+            }]);
+            state.expanded_series.insert(202);
+            state.set_calendar(ReleaseSnapshot {
+                movies: vec![RadarrMovie {
+                    id: 303,
+                    title: "Digger".to_owned(),
+                    year: 2026,
+                    in_cinemas: "2026-12-29T00:00:00Z".to_owned(),
+                    ..RadarrMovie::default()
+                }],
+                episodes: vec![SonarrCalendarEpisode {
+                    id: 404,
+                    series_id: 202,
+                    season_number: 1,
+                    episode_number: 9,
+                    title: "Humanity".to_owned(),
+                    air_date_utc: "2026-12-30T00:00:00Z".to_owned(),
+                    ..SonarrCalendarEpisode::default()
+                }],
+                radarr_status: QueueStatus::Loaded,
+                sonarr_status: QueueStatus::Loaded,
+            });
+            state.set_wanted(ReleaseSnapshot {
+                movies: vec![RadarrMovie {
+                    id: 505,
+                    title: "Werwulf".to_owned(),
+                    year: 2026,
+                    ..RadarrMovie::default()
+                }],
+                episodes: vec![SonarrCalendarEpisode {
+                    id: 606,
+                    series_id: 202,
+                    season_number: 1,
+                    episode_number: 10,
+                    title: "My Moon".to_owned(),
+                    air_date_utc: "2026-12-20T00:00:00Z".to_owned(),
+                    ..SonarrCalendarEpisode::default()
+                }],
+                radarr_status: QueueStatus::Loaded,
+                sonarr_status: QueueStatus::Loaded,
+            });
+            state.set_queue(QueueSnapshot {
+                radarr: vec![radarr_queue(1, "Dune.Part.Three", 100.0, 25.0)],
+                sonarr: vec![sonarr_queue(2, "Edgerunners.S01E09", 100, 50)],
+                radarr_status: QueueStatus::Loaded,
+                sonarr_status: QueueStatus::Loaded,
+            });
+
+            for tab in RequestsTab::ALL {
+                state.select_tab(tab);
+                let context = egui::Context::default();
+                let mut output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1280.0, 800.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let (_actions, chrome) =
+                            show(ui, &mut state, colors, Some("Already requested in Seerr"));
+                        assert!(!chrome.open_service_connections);
+                    },
+                );
+                output.textures_delta.clear();
+            }
+        }
     }
 }

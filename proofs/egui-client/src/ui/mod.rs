@@ -2843,22 +2843,20 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
 
 /// Requests & Manage: draw the pure view, then hand its intents to the worker.
 fn requests_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
-    if let Some(notice) = app.requests_notice.clone() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(notice).color(colors.muted).size(12.5));
-            if ui.button("Dismiss").clicked() {
-                app.requests_notice = None;
-            }
-        });
-        ui.add_space(theme::SPACE_XS);
+    let (actions, chrome) = media_requests::show(
+        ui,
+        &mut app.requests,
+        colors,
+        app.requests_notice.as_deref(),
+    );
+    if chrome.dismiss_notice {
+        app.requests_notice = None;
     }
-    if ui.button("Service Connections").clicked() {
+    if chrome.open_service_connections {
         settings::request_open_service_connections(ui.ctx());
         app.navigation.page = Page::Settings;
         return;
     }
-    ui.add_space(theme::SPACE_XS);
-    let actions = media_requests::show(ui, &mut app.requests, colors);
     // Forward any clicked direct HTTP/HTTPS external stream to the isolated relay.
     if let Some(launch) = app.requests.take_external_stream_launch() {
         app.start_external_stream(launch);

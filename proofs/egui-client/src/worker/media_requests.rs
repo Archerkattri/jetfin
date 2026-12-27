@@ -15,8 +15,9 @@ use jellyfin_api::radarr::{
     RadarrQueueItem, RadarrRelease, ToggleMonitoredRequest,
 };
 use jellyfin_api::seerr::{
-    MAX_SEERR_RESPONSE_BYTES, SeerrConfig, SeerrDiscoverFeed, SeerrError, SeerrRequestPayload,
-    SeerrRequestResponse, SeerrSearchResponse, SeerrSearchResult, decode as decode_seerr,
+    MAX_SEERR_RESPONSE_BYTES, SeerrConfig, SeerrDiscoverFeed, SeerrError, SeerrMediaDetail,
+    SeerrRequestPayload, SeerrRequestResponse, SeerrSearchResponse, SeerrSearchResult,
+    decode as decode_seerr,
 };
 use jellyfin_api::sonarr::{
     SonarrClient, SonarrCommand, SonarrConfig, SonarrError, SonarrQueueItem,
@@ -1379,7 +1380,26 @@ impl SeerrClient {
         payload: &SeerrRequestPayload,
     ) -> Result<SeerrRequestResponse, SeerrClientError> {
         let url = self.endpoint(&["api", "v1", "request"])?;
-        self.send(self.http.post(url).json(payload)).await
+        let response = self
+            .http
+            .post(url)
+            .json(payload)
+            .header(SEERR_API_KEY_HEADER, self.config.api_key())
+            .send()
+            .await
+            .map_err(seerr_send_error)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(SeerrClientError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(SeerrClientError::HttpStatus(status.as_u16()));
+        }
+        let body = read_seerr_body(response).await?;
+        if body.iter().all(|byte| byte.is_ascii_whitespace()) {
+            return Ok(SeerrRequestResponse::default());
+        }
+        decode_seerr(body.as_slice()).map_err(SeerrClientError::from)
     }
 
     async fn requests(&self) -> Result<Vec<SeerrRequestResponse>, SeerrClientError> {
@@ -1400,6 +1420,7 @@ impl SeerrClient {
             let got_any = !page.results.is_empty();
             for item in page.results {
                 if all.len() >= MAX_REQUESTS {
+                    self.enrich_requests(&mut all).await;
                     return Ok(all);
                 }
                 all.push(item);
@@ -1409,7 +1430,112 @@ impl SeerrClient {
             }
             page_number = page_number.saturating_add(1);
         }
+        self.enrich_requests(&mut all).await;
         Ok(all)
+    }
+
+    async fn enrich_requests(&self, requests: &mut [SeerrRequestResponse]) {
+        use std::collections::{HashMap, HashSet};
+
+        const MAX_ENRICHED_REQUESTS: usize = 30;
+        const ENRICH_BATCH_SIZE: usize = 6;
+
+        let mut seen = HashSet::new();
+        let mut lookups = Vec::new();
+        for request in requests.iter().take(MAX_ENRICHED_REQUESTS) {
+            if request
+                .title
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(kind) = request.media_kind() else {
+                continue;
+            };
+            let normalized_kind = match kind {
+                "movie" => "movie",
+                "tv" => "tv",
+                _ => continue,
+            };
+            let Some(tmdb_id) = request.media.as_ref().and_then(|m| m.tmdb_id) else {
+                continue;
+            };
+            if tmdb_id <= 0 {
+                continue;
+            }
+            let key = (normalized_kind, tmdb_id);
+            if seen.insert(key) {
+                lookups.push(key);
+            }
+        }
+        if lookups.is_empty() {
+            return;
+        }
+
+        let mut details: HashMap<(&'static str, i64), SeerrMediaDetail> = HashMap::new();
+        for chunk in lookups.chunks(ENRICH_BATCH_SIZE) {
+            let mut set = tokio::task::JoinSet::new();
+            for &(kind, tmdb_id) in chunk {
+                let http = self.http.clone();
+                let api_key = Zeroizing::new(self.config.api_key().to_owned());
+                let url = match self.endpoint(&["api", "v1", kind, &tmdb_id.to_string()]) {
+                    Ok(url) => url,
+                    Err(_) => continue,
+                };
+                set.spawn(async move {
+                    let response = http
+                        .get(url)
+                        .header(SEERR_API_KEY_HEADER, api_key.as_str())
+                        .send()
+                        .await
+                        .ok()?;
+                    if !response.status().is_success() {
+                        return None;
+                    }
+                    let body = read_seerr_body(response).await.ok()?;
+                    let detail: SeerrMediaDetail = decode_seerr(body.as_slice()).ok()?;
+                    Some((kind, tmdb_id, detail))
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok(Some((kind, tmdb_id, detail))) = joined {
+                    details.insert((kind, tmdb_id), detail);
+                }
+            }
+        }
+
+        for request in requests.iter_mut().take(MAX_ENRICHED_REQUESTS) {
+            let Some(kind) = request.media_kind() else {
+                continue;
+            };
+            let normalized_kind = match kind {
+                "movie" => "movie",
+                "tv" => "tv",
+                _ => continue,
+            };
+            let Some(tmdb_id) = request.media.as_ref().and_then(|m| m.tmdb_id) else {
+                continue;
+            };
+            let Some(detail) = details.get(&(normalized_kind, tmdb_id)) else {
+                continue;
+            };
+            if request.title.is_none() {
+                request.title = detail.display_title().map(str::to_owned);
+            }
+            if request.year.is_none() {
+                request.year = detail.year().map(str::to_owned);
+            }
+            if request.poster_path.is_none() {
+                request.poster_path = detail.poster_path.clone();
+            }
+            if request.backdrop_path.is_none() {
+                request.backdrop_path = detail.backdrop_path.clone();
+            }
+            if request.overview.is_none() {
+                request.overview = detail.overview.clone();
+            }
+        }
     }
 
     async fn send<T: DeserializeOwned>(
@@ -1447,9 +1573,9 @@ struct SeerrPageInfo {
     pages: u32,
 }
 
-async fn decode_seerr_response<T: DeserializeOwned>(
+async fn read_seerr_body(
     mut response: reqwest::Response,
-) -> Result<T, SeerrClientError> {
+) -> Result<Zeroizing<Vec<u8>>, SeerrClientError> {
     if response
         .content_length()
         .is_some_and(|size| size > MAX_SEERR_RESPONSE_BYTES as u64)
@@ -1463,6 +1589,13 @@ async fn decode_seerr_response<T: DeserializeOwned>(
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+async fn decode_seerr_response<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, SeerrClientError> {
+    let body = read_seerr_body(response).await?;
     decode_seerr(body.as_slice()).map_err(SeerrClientError::from)
 }
 
@@ -1504,6 +1637,10 @@ impl fmt::Display for SeerrClientError {
             Self::Unreachable => formatter.write_str("could not connect to Seerr"),
             Self::Timeout => formatter.write_str("Seerr request timed out"),
             Self::Unauthorized => formatter.write_str("Seerr rejected the API key (HTTP 401)"),
+            Self::HttpStatus(403) => {
+                formatter.write_str("Seerr denied the request (check permissions)")
+            }
+            Self::HttpStatus(409) => formatter.write_str("Already requested in Seerr"),
             Self::HttpStatus(status) => write!(formatter, "Seerr returned HTTP {status}"),
             Self::InvalidResponse => formatter.write_str("Seerr returned an invalid response"),
             Self::ResponseTooLarge => {
@@ -1524,8 +1661,35 @@ impl From<SeerrError> for SeerrClientError {
     }
 }
 
-/// Maximum bytes accepted for a single external poster/backdrop image (2 MiB).
-pub(crate) const MAX_EXTERNAL_ARTWORK_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum bytes accepted for a single external poster/backdrop image (6 MiB).
+pub(crate) const MAX_EXTERNAL_ARTWORK_BYTES: usize = 6 * 1024 * 1024;
+/// Maximum redirect hops followed when fetching external artwork.
+const MAX_EXTERNAL_ARTWORK_REDIRECTS: usize = 3;
+
+/// Rewrite oversized TMDB `original` URLs to right-sized thumbnails before fetch.
+pub(crate) fn optimize_external_artwork_url(raw_url: &str, is_backdrop: bool) -> String {
+    let trimmed = raw_url.trim();
+    const TMDB_ORIGINAL_PREFIX: &str = "https://image.tmdb.org/t/p/original/";
+    if let Some(rest) = trimmed.strip_prefix(TMDB_ORIGINAL_PREFIX) {
+        let size = if is_backdrop { "w1280" } else { "w500" };
+        return format!("https://image.tmdb.org/t/p/{size}/{rest}");
+    }
+    trimmed.to_owned()
+}
+
+fn is_allowed_artwork_redirect(
+    previous_https: bool,
+    next_url: &reqwest::Url,
+    hop_count: usize,
+) -> bool {
+    if hop_count > MAX_EXTERNAL_ARTWORK_REDIRECTS {
+        return false;
+    }
+    if previous_https && next_url.scheme() != "https" {
+        return false;
+    }
+    validate_external_artwork_url(next_url.as_str()).is_ok()
+}
 
 /// Validate an external artwork URL before fetching it: absolute `https://`
 /// (or loopback/local `http://` for local Radarr/Sonarr media covers and tests),
@@ -1560,12 +1724,29 @@ fn is_local_artwork_host(host: &str) -> bool {
 }
 
 /// Download a bounded external artwork image (TMDB poster/backdrop or local
-/// Radarr/Sonarr MediaCover). Sends no API keys, refuses redirects, and caps
-/// the response body at [`MAX_EXTERNAL_ARTWORK_BYTES`].
-pub(crate) async fn fetch_external_artwork(raw_url: &str) -> Result<Vec<u8>, ()> {
-    let url = validate_external_artwork_url(raw_url)?;
+/// Radarr/Sonarr MediaCover). Sends no API keys, follows at most 3 validated
+/// redirects without HTTPS-to-HTTP downgrade, and caps the body at
+/// [`MAX_EXTERNAL_ARTWORK_BYTES`]. Rewrites TMDB `/original/` URLs
+/// to `w1280` for backdrops or `w500` for posters.
+pub(crate) async fn fetch_external_artwork_sized(
+    raw_url: &str,
+    is_backdrop: bool,
+) -> Result<Vec<u8>, ()> {
+    let optimized = optimize_external_artwork_url(raw_url, is_backdrop);
+    let url = validate_external_artwork_url(&optimized)?;
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        let previous_https = attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme() == "https");
+        if is_allowed_artwork_redirect(previous_https, attempt.url(), attempt.previous().len()) {
+            attempt.follow()
+        } else {
+            attempt.error("unsafe external artwork redirect refused")
+        }
+    });
     let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(redirect)
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(20))
@@ -2157,5 +2338,110 @@ mod tests {
         for forbidden in [SEERR_URL, SECRET, "api_key", "://", "Authorization"] {
             assert!(!text.contains(forbidden), "{forbidden} leaked: {text}");
         }
+    }
+
+    #[test]
+    fn optimize_external_artwork_url_rewrites_tmdb_original_only() {
+        assert_eq!(
+            optimize_external_artwork_url("https://image.tmdb.org/t/p/original/abc.jpg", false),
+            "https://image.tmdb.org/t/p/w500/abc.jpg"
+        );
+        assert_eq!(
+            optimize_external_artwork_url("https://image.tmdb.org/t/p/original/bg.jpg", true),
+            "https://image.tmdb.org/t/p/w1280/bg.jpg"
+        );
+        assert_eq!(
+            optimize_external_artwork_url("https://artworks.thetvdb.com/banners/v4/1.jpg", false),
+            "https://artworks.thetvdb.com/banners/v4/1.jpg"
+        );
+    }
+
+    #[test]
+    fn artwork_redirect_policy_bounds_hops_and_blocks_downgrades() {
+        let https_next = reqwest::Url::parse("https://cdn.example.org/p.jpg").expect("url");
+        let http_local = reqwest::Url::parse("http://127.0.0.1:7878/p.jpg").expect("url");
+        let http_public = reqwest::Url::parse("http://example.org/p.jpg").expect("url");
+        let userinfo = reqwest::Url::parse("https://user:pw@cdn.example.org/p.jpg").expect("url");
+
+        assert!(is_allowed_artwork_redirect(true, &https_next, 1));
+        assert!(is_allowed_artwork_redirect(true, &https_next, 3));
+        assert!(!is_allowed_artwork_redirect(true, &https_next, 4));
+        assert!(!is_allowed_artwork_redirect(true, &http_local, 1));
+        assert!(is_allowed_artwork_redirect(false, &http_local, 1));
+        assert!(!is_allowed_artwork_redirect(false, &http_public, 1));
+        assert!(!is_allowed_artwork_redirect(true, &userinfo, 1));
+    }
+
+    #[test]
+    fn seerr_http_errors_use_actionable_messages() {
+        assert_eq!(
+            SeerrClientError::HttpStatus(409).to_string(),
+            "Already requested in Seerr"
+        );
+        assert_eq!(
+            SeerrClientError::HttpStatus(403).to_string(),
+            "Seerr denied the request (check permissions)"
+        );
+        assert_eq!(
+            SeerrClientError::HttpStatus(502).to_string(),
+            "Seerr returned HTTP 502"
+        );
+    }
+
+    #[tokio::test]
+    async fn seerr_requests_enrich_titles_and_tolerate_missing_details() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/v1/request") {
+                    (
+                        "200 OK",
+                        r#"{"pageInfo":{"pages":1},"results":[
+                            {"id":10,"status":2,"type":"movie","requestedBy":{"displayName":"krishi"},"media":{"id":1,"tmdbId":101,"status":3}},
+                            {"id":11,"status":3,"type":"tv","requestedBy":{"username":"alex"},"media":{"id":2,"tmdbId":202,"status":3}}
+                        ]}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/movie/101") {
+                    (
+                        "200 OK",
+                        r#"{"title":"Arrival","releaseDate":"2016-11-11","posterPath":"/arrival.jpg","overview":"First contact."}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = SeerrConfig::new(&format!("http://{addr}"), SECRET).expect("config");
+        let client = SeerrClient::new(cfg).expect("client");
+        let rows = client.requests().await.expect("requests");
+        server.abort();
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title.as_deref(), Some("Arrival"));
+        assert_eq!(rows[0].year.as_deref(), Some("2016"));
+        assert_eq!(
+            rows[0].poster_url().as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/arrival.jpg")
+        );
+        assert_eq!(rows[0].overview.as_deref(), Some("First contact."));
+        assert_eq!(rows[1].id, 11);
+        assert_eq!(rows[1].title, None);
     }
 }

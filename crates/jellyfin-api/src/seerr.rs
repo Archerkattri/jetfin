@@ -206,6 +206,7 @@ pub struct SeerrMediaInfo {
     pub id: i64,
     pub tmdb_id: Option<i64>,
     pub tvdb_id: Option<i64>,
+    pub media_type: Option<String>,
     pub status: SeerrMediaStatus,
 }
 
@@ -483,6 +484,65 @@ pub struct SeerrRequestSeason {
     pub status: i64,
 }
 
+/// User metadata returned with a Seerr request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeerrRequestedBy {
+    pub display_name: Option<String>,
+    pub jellyfin_username: Option<String>,
+    pub username: Option<String>,
+}
+
+impl SeerrRequestedBy {
+    /// Return the first non-empty trimmed display name or username.
+    pub fn label(&self) -> Option<&str> {
+        [
+            self.display_name.as_deref(),
+            self.jellyfin_username.as_deref(),
+            self.username.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+    }
+}
+
+/// Movie or series metadata fetched from `/api/v1/movie/{id}` or `/api/v1/tv/{id}`
+/// to enrich Seerr request list rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SeerrMediaDetail {
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub release_date: Option<String>,
+    pub first_air_date: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub overview: Option<String>,
+}
+
+impl SeerrMediaDetail {
+    /// Display title across movies (`title`) and TV (`name`).
+    pub fn display_title(&self) -> Option<&str> {
+        [self.title.as_deref(), self.name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|title| !title.is_empty())
+    }
+
+    /// Four-digit release/first-air year when available.
+    pub fn year(&self) -> Option<&str> {
+        [self.release_date.as_deref(), self.first_air_date.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|date| date.len() >= 4 && date.as_bytes()[..4].iter().all(u8::is_ascii_digit))
+            .map(|date| &date[..4])
+    }
+}
+
 /// The part of a created request (`POST /api/v1/request` response) this
 /// client uses. Unknown fields are ignored.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -491,10 +551,47 @@ pub struct SeerrRequestResponse {
     pub id: i64,
     /// Raw Seerr `RequestStatus` code.
     pub status: i64,
+    #[serde(rename = "type")]
+    pub request_type: Option<String>,
+    pub requested_by: Option<SeerrRequestedBy>,
     pub media: Option<SeerrMediaInfo>,
     pub seasons: Vec<SeerrRequestSeason>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Enriched client-side from `/api/v1/movie/{id}` or `/api/v1/tv/{id}`.
+    pub title: Option<String>,
+    pub year: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub overview: Option<String>,
+}
+
+impl SeerrRequestResponse {
+    /// Resolve `"movie"` or `"tv"` from either the request or its media record.
+    pub fn media_kind(&self) -> Option<&str> {
+        [
+            self.request_type.as_deref(),
+            self.media.as_ref().and_then(|m| m.media_type.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|kind| !kind.is_empty())
+    }
+
+    /// Validated `w500` TMDB poster URL when enriched with `poster_path`.
+    pub fn poster_url(&self) -> Option<String> {
+        self.poster_path
+            .as_deref()
+            .and_then(|p| tmdb_image_url(p, TMDB_POSTER_SIZE))
+    }
+
+    /// Validated `w780` TMDB backdrop URL when enriched with `backdrop_path`.
+    pub fn backdrop_url(&self) -> Option<String> {
+        self.backdrop_path
+            .as_deref()
+            .and_then(|p| tmdb_image_url(p, TMDB_BACKDROP_SIZE))
+    }
 }
 
 #[cfg(test)]
@@ -875,5 +972,49 @@ mod tests {
         for bad in ["", "abc.jpg", "/../etc/passwd", "/a//b.jpg", "/a?x=1"] {
             assert!(tmdb_image_url(bad, "w500").is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn request_response_and_media_detail_decode_enrichment_fields() {
+        let raw_request = br#"{
+            "id": 332,
+            "status": 2,
+            "type": "movie",
+            "requestedBy": {
+                "displayName": "   ",
+                "jellyfinUsername": "krishi",
+                "username": "fallback"
+            },
+            "media": {
+                "id": 99,
+                "tmdbId": 693134,
+                "mediaType": "movie",
+                "status": 3
+            },
+            "createdAt": "2026-12-26T12:00:00.000Z"
+        }"#;
+        let req: SeerrRequestResponse = decode(raw_request).expect("valid request json");
+        assert_eq!(req.id, 332);
+        assert_eq!(req.media_kind(), Some("movie"));
+        assert_eq!(
+            req.requested_by.as_ref().and_then(|u| u.label()),
+            Some("krishi")
+        );
+        assert_eq!(req.media.as_ref().and_then(|m| m.tmdb_id), Some(693134));
+        assert!(req.poster_url().is_none());
+
+        let raw_detail = br#"{
+            "name": "Dune: Part Three",
+            "firstAirDate": "2026-12-18",
+            "posterPath": "/dune3.jpg",
+            "backdropPath": "/dune3-bg.jpg",
+            "overview": "Return to Arrakis."
+        }"#;
+        let detail: super::SeerrMediaDetail = decode(raw_detail).expect("valid detail json");
+        assert_eq!(detail.display_title(), Some("Dune: Part Three"));
+        assert_eq!(detail.year(), Some("2026"));
+        assert_eq!(detail.poster_path.as_deref(), Some("/dune3.jpg"));
+        assert_eq!(detail.backdrop_path.as_deref(), Some("/dune3-bg.jpg"));
+        assert_eq!(detail.overview.as_deref(), Some("Return to Arrakis."));
     }
 }

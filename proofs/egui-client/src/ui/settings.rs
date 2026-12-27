@@ -1713,6 +1713,54 @@ fn service_settings_link(base_url: &str, settings_path: &str) -> Option<String> 
     Some(format!("{trimmed}{settings_path}"))
 }
 
+/// Fill an empty focused service URL field with its greyed-out placeholder when Tab is pressed.
+/// Returns `true` when the key was consumed and `value` was populated.
+fn accept_hint_on_tab(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    value: &mut String,
+    hint: &str,
+) -> bool {
+    let hint = hint.trim();
+    if hint.is_empty() || !value.trim().is_empty() {
+        return false;
+    }
+    if !ctx.memory(|m| m.has_focus(editor_id)) {
+        return false;
+    }
+    let tab_pressed = ctx.input_mut(|i| {
+        let mut count = 0usize;
+        i.events.retain(|event| {
+            let matched = matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *modifiers == egui::Modifiers::NONE
+            );
+            if matched {
+                count += 1;
+            }
+            !matched
+        });
+        count > 0
+    });
+    if !tab_pressed {
+        return false;
+    }
+    *value = hint.to_owned();
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id) {
+        let cursor = egui::text::CCursor::new(value.chars().count());
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.store(ctx, editor_id);
+    }
+    true
+}
+
 fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     use super::media_requests::Service;
 
@@ -1730,10 +1778,11 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ui,
             colors,
             "Base URLs are stored in settings.toml. API keys are stored exclusively in the \
-             operating system credential store and are never written to settings or logs.",
+             operating system credential store and are never written to settings or logs. \
+             Press Tab in an empty Base URL field to accept the suggested address.",
             12.5,
         );
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         if let Some(notice) = app.requests_notice.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(notice).color(colors.muted).size(12.5));
@@ -1769,27 +1818,14 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         ];
         for (service, label, default_port, settings_path, key_hint) in services {
             let hint = service_url_hint(&app.server_url, default_port);
-            ui.separator();
-            ui.add_space(6.0);
             let configured = app.requests.services().configured(service);
             let busy = app.service_connection_busy(service);
             let status_text = app.service_connection_status(service);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).strong().color(colors.text).size(15.0));
-                ui.label(
-                    RichText::new(status_text)
-                        .color(if configured && !busy {
-                            colors.accent
-                        } else {
-                            colors.muted
-                        })
-                        .size(12.0),
-                );
-            });
 
             let url_id = egui::Id::unique(("svc_conn_url", label));
             let key_id = egui::Id::unique(("svc_conn_key", label));
             let err_id = egui::Id::unique(("svc_conn_err", label));
+            let editor_id = url_id.with("editor");
             let mut url = ui
                 .data(|data| data.get_temp::<String>(url_id))
                 .unwrap_or_else(|| app.service_connection_url(service).to_owned());
@@ -1797,25 +1833,9 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 .data(|data| data.get_temp::<zeroize::Zeroizing<String>>(key_id))
                 .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()));
 
-            ui.horizontal(|ui| {
-                ui.label("Base URL");
-                ui.add(
-                    egui::TextEdit::singleline(&mut url)
-                        .id(url_id.with("editor"))
-                        .hint_text(&hint)
-                        .desired_width(300.0),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("API key ");
-                ui.add(
-                    egui::TextEdit::singleline(&mut *api_key)
-                        .id(key_id.with("editor"))
-                        .password(true)
-                        .hint_text("Stored in OS keyring")
-                        .desired_width(300.0),
-                );
-            });
+            accept_hint_on_tab(ui.ctx(), editor_id, &mut url, &hint);
+            let shift_held = ui.ctx().input(|i| i.modifiers.shift);
+            let lock_tab_for_hint = url.trim().is_empty() && !shift_held;
             let settings_link = service_settings_link(
                 if url.trim().is_empty() {
                     &hint
@@ -1824,65 +1844,142 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 },
                 settings_path,
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(key_hint).color(colors.muted).size(11.5));
-                if let Some(link) = settings_link
-                    && ui
-                        .link(RichText::new("Open settings \u{2197}").size(11.5))
-                        .on_hover_text(&link)
-                        .clicked()
-                {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(link));
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new("Save & Connect"))
-                    .clicked()
-                {
-                    let secret = std::mem::take(&mut api_key);
-                    match app.save_service_connection(service, &url, secret) {
-                        Ok(()) => {
-                            ui.data_mut(|data| {
-                                data.remove::<zeroize::Zeroizing<String>>(key_id);
-                                data.remove::<String>(err_id);
+
+            egui::Frame::new()
+                .fill(colors.raised)
+                .stroke(egui::Stroke::new(1.0, colors.divider))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let dot_color = if configured && !busy {
+                            colors.success
+                        } else {
+                            colors.muted
+                        };
+                        ui.label(RichText::new("\u{25cf}").color(dot_color).size(11.0));
+                        ui.label(RichText::new(label).strong().color(colors.text).size(15.5));
+                        let badge_bg = dot_color.gamma_multiply(0.16);
+                        egui::Frame::new()
+                            .fill(badge_bg)
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(status_text).color(dot_color).size(11.5));
                             });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(link) = &settings_link
+                                && ui
+                                    .link(
+                                        RichText::new("Open settings \u{2197}")
+                                            .size(12.0)
+                                            .color(colors.accent),
+                                    )
+                                    .on_hover_text(link)
+                                    .clicked()
+                            {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(link.clone()));
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [72.0, 22.0],
+                            egui::Label::new(RichText::new("Base URL").color(colors.text)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut url)
+                                .id(editor_id)
+                                .lock_focus(lock_tab_for_hint)
+                                .hint_text(&hint)
+                                .desired_width(320.0),
+                        )
+                        .on_hover_text("Press Tab to accept the suggested address");
+                        if url.trim().is_empty() {
+                            let use_btn = egui::Button::new(
+                                RichText::new("Use suggested").size(11.5).color(colors.text),
+                            )
+                            .fill(colors.panel)
+                            .stroke(egui::Stroke::new(1.0, colors.divider))
+                            .corner_radius(egui::CornerRadius::same(10));
+                            if ui
+                                .add(use_btn)
+                                .on_hover_text("Press Tab in Base URL to fill this address")
+                                .clicked()
+                            {
+                                url = hint.clone();
+                            }
                         }
-                        Err(message) => {
-                            ui.data_mut(|data| {
-                                data.remove::<zeroize::Zeroizing<String>>(key_id);
-                                data.insert_temp(err_id, message);
-                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [72.0, 22.0],
+                            egui::Label::new(RichText::new("API key").color(colors.text)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *api_key)
+                                .id(key_id.with("editor"))
+                                .password(true)
+                                .hint_text("Stored in OS keyring")
+                                .desired_width(320.0),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(key_hint).color(colors.muted).size(11.5));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Save & Connect"))
+                            .clicked()
+                        {
+                            let secret = std::mem::take(&mut api_key);
+                            match app.save_service_connection(service, &url, secret) {
+                                Ok(()) => {
+                                    ui.data_mut(|data| {
+                                        data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                        data.remove::<String>(err_id);
+                                    });
+                                }
+                                Err(message) => {
+                                    ui.data_mut(|data| {
+                                        data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                        data.insert_temp(err_id, message);
+                                    });
+                                }
+                            }
                         }
+                        if ui.button("Disconnect").clicked() {
+                            api_key.clear();
+                            match app.disconnect_service_connection(service) {
+                                Ok(()) => {
+                                    url.clear();
+                                    ui.data_mut(|data| {
+                                        data.remove::<String>(url_id);
+                                        data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                        data.remove::<String>(err_id);
+                                    });
+                                }
+                                Err(message) => {
+                                    ui.data_mut(|data| {
+                                        data.remove::<zeroize::Zeroizing<String>>(key_id);
+                                        data.insert_temp(err_id, message);
+                                    });
+                                }
+                            }
+                        }
+                    });
+                    let error = app
+                        .service_connection_error(service)
+                        .map(str::to_owned)
+                        .or_else(|| ui.data(|data| data.get_temp::<String>(err_id)));
+                    if let Some(error) = error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).color(colors.danger).size(12.0));
                     }
-                }
-                if ui.button("Disconnect").clicked() {
-                    api_key.clear();
-                    match app.disconnect_service_connection(service) {
-                        Ok(()) => {
-                            url.clear();
-                            ui.data_mut(|data| {
-                                data.remove::<String>(url_id);
-                                data.remove::<zeroize::Zeroizing<String>>(key_id);
-                                data.remove::<String>(err_id);
-                            });
-                        }
-                        Err(message) => {
-                            ui.data_mut(|data| {
-                                data.remove::<zeroize::Zeroizing<String>>(key_id);
-                                data.insert_temp(err_id, message);
-                            });
-                        }
-                    }
-                }
-            });
-            let error = app
-                .service_connection_error(service)
-                .map(str::to_owned)
-                .or_else(|| ui.data(|data| data.get_temp::<String>(err_id)));
-            if let Some(error) = error {
-                ui.label(RichText::new(error).color(colors.danger).size(12.0));
-            }
+                });
             ui.data_mut(|data| {
                 data.insert_temp(url_id, url);
                 if api_key.is_empty() {
@@ -1891,7 +1988,7 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     data.insert_temp(key_id, api_key);
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(10.0);
         }
 
         ui.separator();
@@ -2923,6 +3020,165 @@ mod tests {
             super::service_settings_link("http://user:pw@host:5055", "/settings/main").is_none()
         );
         assert!(super::service_settings_link("http://host:5055?a=1", "/settings/main").is_none());
+    }
+
+    #[test]
+    fn tab_accepts_suggested_service_url_when_empty() {
+        let context = egui::Context::default();
+        let editor_id = egui::Id::unique(("svc_conn_url", "Seerr")).with("editor");
+        let hint = "http://192.0.2.10:5055";
+        let mut url = String::new();
+
+        // Prime and focus the TextEdit first.
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut url)
+                        .id(editor_id)
+                        .lock_focus(true)
+                        .hint_text(hint),
+                )
+                .request_focus();
+            },
+        );
+        out.textures_delta.clear();
+        assert!(context.memory(|m| m.has_focus(editor_id)));
+
+        let mut accepted = false;
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                accepted = super::accept_hint_on_tab(ui.ctx(), editor_id, &mut url, hint);
+                let lock_focus = url.trim().is_empty();
+                ui.add(
+                    egui::TextEdit::singleline(&mut url)
+                        .id(editor_id)
+                        .lock_focus(lock_focus)
+                        .hint_text(hint),
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(accepted);
+        assert_eq!(url, hint);
+    }
+
+    #[test]
+    fn tab_does_not_overwrite_typed_service_url() {
+        let context = egui::Context::default();
+        let editor_id = egui::Id::unique(("svc_conn_url", "Radarr")).with("editor");
+        let mut url = "http://10.0.0.5:7878".to_owned();
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add(egui::TextEdit::singleline(&mut url).id(editor_id))
+                    .request_focus();
+            },
+        );
+        out.textures_delta.clear();
+        let mut accepted = false;
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                accepted = super::accept_hint_on_tab(
+                    ui.ctx(),
+                    editor_id,
+                    &mut url,
+                    "http://192.0.2.10:7878",
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!accepted);
+        assert_eq!(url, "http://10.0.0.5:7878");
+    }
+
+    #[test]
+    fn shift_tab_does_not_fill_hint() {
+        let context = egui::Context::default();
+        let editor_id = egui::Id::unique(("svc_conn_url", "Sonarr")).with("editor");
+        let mut url = String::new();
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add(egui::TextEdit::singleline(&mut url).id(editor_id))
+                    .request_focus();
+            },
+        );
+        out.textures_delta.clear();
+        let mut accepted = false;
+        let mut out = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: Some(egui::Key::Tab),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                accepted = super::accept_hint_on_tab(
+                    ui.ctx(),
+                    editor_id,
+                    &mut url,
+                    "http://192.0.2.10:8989",
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!accepted);
+        assert!(url.is_empty());
     }
 
     #[test]
