@@ -16,7 +16,6 @@ Requires Pillow (9.3 or newer, for ICNS writing).
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 

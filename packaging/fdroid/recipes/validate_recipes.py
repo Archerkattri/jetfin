@@ -14,11 +14,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tomllib
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PACKAGING = ROOT / "packaging"
@@ -28,7 +27,9 @@ ANDROID_TV = PACKAGING / "android-tv"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 URL = re.compile(r"^https://.+")
 SCRIPT_REF = re.compile(r"packaging/fdroid/recipes/[\w./-]+\.(?:sh|py)")
-COMMIT_PLACEHOLDER = "REPLACE_WITH_FULL_40_CHAR_SHA_OF_COMMIT_ADDING_RECIPES"
+# Keep the reviewed source identity available without Git history in shallow CI.
+DRAFT_VERSION = "1.0.14"
+DRAFT_COMMIT = "8443090bc5d5e78243e1f275c750c1a9b281077b"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -128,7 +129,9 @@ def check_repo_cross_references(root: Path = ROOT) -> list[str]:
     try:
         cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
         workspace_version = cargo["workspace"]["package"]["version"]
-        if workspace_version != release["version"]:
+        if workspace_version != release["version"] and (
+            release["version"] != DRAFT_VERSION or check_metadata_yaml(root)[0]
+        ):
             errors.append(
                 f"workspace version {workspace_version} does not match release.version {release['version']}"
             )
@@ -213,8 +216,7 @@ def check_metadata_yaml(root: Path = ROOT) -> tuple[list[str], list[str]]:
     try:
         import yaml  # type: ignore[import-not-found]
     except ModuleNotFoundError:
-        notes.append("PyYAML not installed: F-Droid metadata not parsed")
-        return errors, notes
+        return ["PyYAML required to verify F-Droid metadata"], notes
     try:
         sources = load_sources(root)
     except Exception as error:  # noqa: BLE001
@@ -237,26 +239,30 @@ def check_metadata_yaml(root: Path = ROOT) -> tuple[list[str], list[str]]:
             errors.append(f"{relative} top level is not a mapping")
             continue
         parsed_docs.append((relative, doc))
-        if not str(doc.get("Disabled", "")).strip():
+        if not isinstance(doc.get("Disabled"), str) or not doc["Disabled"].strip():
             errors.append(f"{relative} must be disabled at top level")
+        if doc.get("CurrentVersion") != version:
+            errors.append(f"{relative} CurrentVersion should be {version}")
+        if type(doc.get("CurrentVersionCode")) is not int or doc["CurrentVersionCode"] != expected_code:
+            errors.append(f"{relative} CurrentVersionCode should be {expected_code}")
         builds = doc.get("Builds")
-        if not isinstance(builds, list) or not builds or not isinstance(builds[0], dict):
-            errors.append(f"{relative} has no Builds entries")
+        if not isinstance(builds, list) or len(builds) != 1 or not isinstance(builds[0], dict):
+            errors.append(f"{relative} must contain exactly one build")
             continue
         build = builds[0]
         if build.get("versionName") != version:
             errors.append(f"{relative} versionName differs from release.version {version}")
-        if build.get("versionCode") != expected_code:
+        if type(build.get("versionCode")) is not int or build["versionCode"] != expected_code:
             errors.append(f"{relative} versionCode should be {expected_code}")
-        if not str(build.get("disable", "")).strip():
+        if not isinstance(build.get("disable"), str) or not build["disable"].strip():
             errors.append(f"{relative} build entry lacks disable reason")
         if build.get("subdir"):
             errors.append(f"{relative} should run from the repo root (remove subdir)")
-        commit = str(build.get("commit", ""))
-        if commit == COMMIT_PLACEHOLDER:
-            notes.append(f"{relative} commit placeholder still needs the post-recipe commit SHA")
-        elif not re.fullmatch(r"[0-9a-f]{40}", commit):
-            errors.append(f"{relative} commit must be a full 40-hex SHA or the explicit placeholder")
+        commit = build.get("commit")
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            errors.append(f"{relative} commit must be a full 40-hex SHA")
+        elif (version == DRAFT_VERSION) != (commit == DRAFT_COMMIT):
+            errors.append(f"{relative} {DRAFT_VERSION} must pair with commit {DRAFT_COMMIT}")
         expected_output = f"target/android-tv/Jetfin-TV-{version}-arm64-v8a-unsigned.apk"
         if build.get("output") != expected_output:
             errors.append(f"{relative} output should be {expected_output}")

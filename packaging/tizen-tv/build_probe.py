@@ -16,10 +16,10 @@ import re
 import struct
 import sys
 import tomllib
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
-import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent

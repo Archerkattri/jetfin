@@ -15,7 +15,6 @@ import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-
 HASH = re.compile(r"^[0-9a-fA-F]{64}$")
 COMMIT = re.compile(r"^[0-9a-fA-F]{40}$")
 TOML_STRING = re.compile(r'^([a-z0-9_]+)\s*=\s*"([^"]*)"$')

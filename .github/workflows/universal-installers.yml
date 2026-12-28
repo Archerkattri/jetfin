@@ -128,6 +128,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
           ./packaging/windows/build-universal-msi.ps1 -Version $version -X64PayloadDir payloads/x64 -Arm64PayloadDir payloads/arm64 -OutputDir dist
+      - name: Validate compiled universal MSI and final checksum
+        shell: powershell
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches[0].Groups[1].Value
+          ./scripts/tests/windows_msi.ps1 -Dist dist -Version $version -Platform universal
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: universal-windows-msi

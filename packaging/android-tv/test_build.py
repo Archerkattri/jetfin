@@ -2,15 +2,16 @@
 
 import hashlib
 import importlib.util
-from pathlib import Path
+import io
 import tempfile
 import tomllib
 import unittest
-from unittest import mock
 import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from unittest import mock
 
 from PIL import Image
-
 
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parents[1]
@@ -19,6 +20,40 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"
+
+
+class EmulatorPlaybackTests(unittest.TestCase):
+    def test_opt_in_only_for_debug_signed_x64(self):
+        self.assertIsNone(build.media_kit_inputs("x86_64", "debug", False))
+        self.assertIsNone(build.media_kit_inputs("arm64-v8a", "release", False))
+        for abi in build.RELEASE_ABIS:
+            with self.assertRaisesRegex(ValueError, "--emulator-playback"):
+                build.media_kit_inputs(abi, "debug", True)
+        for mode in ("unsigned", "release"):
+            with self.assertRaisesRegex(ValueError, "--emulator-playback"):
+                build.media_kit_inputs("x86_64", mode, True)
+
+    def test_archive_selection_and_license_paths(self):
+        for abi, target, tag in (("x86_64", "x86_64", "x86_64"),
+                                 ("armeabi-v7a", "armeabi-v7a", "armv7"),
+                                 ("universal", "armeabi-v7a", "armv7")):
+            inputs = build.media_kit_inputs(abi, "debug", abi == "x86_64")
+            self.assertEqual(inputs[1], f"default-{target}.jar")
+            self.assertRegex(inputs[2], r"^[a-f0-9]{64}$")
+            jar = io.BytesIO()
+            with zipfile.ZipFile(jar, "w") as archive:
+                archive.writestr(f"lib/{target}/helper.so", b"other")
+            with zipfile.ZipFile(io.BytesIO(), "w") as apk:
+                with self.assertRaisesRegex(ValueError, "libmpv.so"):
+                    build.add_media_kit(apk, jar, inputs)
+                entry = f"lib/{target}/libmpv.so"
+                with zipfile.ZipFile(jar, "a") as archive:
+                    archive.writestr(entry, b"player")
+                build.add_media_kit(apk, jar, inputs)
+                notice = f"assets/licenses/libmpv-{tag}/source.txt"
+                self.assertEqual(apk.namelist(), [entry, notice])
+                self.assertEqual(apk.read(entry), b"player")
+                self.assertIn(b"v1.1.11", apk.read(notice))
 
 
 class VersionCodeTests(unittest.TestCase):
@@ -148,6 +183,19 @@ class SigningInputTests(unittest.TestCase):
         }
         values.update(overrides)
         return build.resolve_signing(**values)
+
+    def test_only_owner_signing_receives_passwords(self):
+        credentials = {
+            build.KEYSTORE_ENV: "fixture.p12",
+            build.KEY_ALIAS_ENV: "fixture",
+            build.KEYSTORE_PASSWORD_ENV: "fixture-store",
+            build.KEY_PASSWORD_ENV: "fixture-key",
+        }
+        env = {**credentials, "PATH": "tools", "JETFIN_ANDROID_KEYSTORE_BASE64": "fixture"}
+        self.assertEqual(build.tool_environment(env), {"PATH": "tools"})
+        self.assertEqual(build.tool_environment(env, owner_signing=True),
+                         {**credentials, "PATH": "tools"})
+        self.assertIn("JETFIN_ANDROID_KEYSTORE_BASE64", env)
 
     def test_debug_is_default_compatible_and_does_not_need_release_inputs(self):
         self.assertEqual(build.resolve_signing("debug", "dev", "x86_64", env={}, root=self.root),
@@ -424,7 +472,10 @@ class StoreMetadataTests(unittest.TestCase):
 
     def test_fdroid_draft_metadata_is_pinned_unsigned_and_disabled(self):
         metadata = (ROOT / "packaging/fdroid/org.jetfin.tv.yml").read_text("utf-8")
-        version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+        # The disabled recipe builds a fixed source revision independently of HEAD.
+        version = "1.0.14"
+        self.assertIn("    commit: 8443090bc5d5e78243e1f275c750c1a9b281077b\n", metadata)
+        self.assertIn(f"  - versionName: '{version}'\n", metadata)
         code = build.version_code(version)
         self.assertIn(f"CurrentVersion: {version}\n", metadata)
         self.assertIn(f"CurrentVersionCode: {code}\n", metadata)

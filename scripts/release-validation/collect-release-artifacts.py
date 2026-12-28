@@ -18,7 +18,6 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-
 API_ROOT = "https://api.github.com"
 WORKFLOWS = ("release-windows.yml", "release-macos.yml", "release-linux.yml", "universal-installers.yml")
 MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024

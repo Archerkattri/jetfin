@@ -256,6 +256,10 @@ jobs:
             --output release-native-components.json `
             --libmpv-manifest packaging/libmpv/manifest.toml
 
+      - name: Validate compiled MSI and final checksum
+        shell: powershell
+        run: ./scripts/tests/windows_msi.ps1 -Dist dist -Version $env:KATTRI_VERSION -Platform ${{ matrix.platform }}
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

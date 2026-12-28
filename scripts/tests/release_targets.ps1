@@ -591,6 +591,12 @@ try {
         throw 'Linux URI registration must deliver one URL argument through the packaged kattri executable.'
     }
 
+    foreach ($source in 'kattri.wxs', 'kattri-universal.wxs') {
+        [xml]$wixSource = Get-Content "packaging/windows/wix/$source" -Raw
+        if ($wixSource.Wix.Package.MajorUpgrade.Schedule -cne 'afterInstallInitialize') {
+            throw "$source must remove the previous install inside the rollback transaction."
+        }
+    }
     $wixProtocol = Get-Content 'packaging/windows/wix/kattri.wxs' -Raw
     $msiBuilder = Get-Content 'packaging/windows/build-msi.ps1' -Raw
     $expectedUriCommand = 'Value="&quot;[INSTALLFOLDER]$(var.ExeName)&quot; &quot;%1&quot;"'

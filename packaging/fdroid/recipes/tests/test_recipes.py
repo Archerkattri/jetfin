@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
 RECIPES = ROOT / "packaging" / "fdroid" / "recipes"
@@ -298,7 +299,7 @@ class MetadataAndValidatorTests(unittest.TestCase):
         self.assertEqual(org, proposed)
         self.assertIn("disabled", org["Disabled"].lower())
         build = org["Builds"][0]
-        self.assertIn("disabled", org["Disabled"].lower())
+        self.assertEqual(build["commit"], "8443090bc5d5e78243e1f275c750c1a9b281077b")
         self.assertIn("disable", build)
         self.assertEqual(
             build["output"], "target/android-tv/Jetfin-TV-1.0.14-arm64-v8a-unsigned.apk"
@@ -314,6 +315,40 @@ class MetadataAndValidatorTests(unittest.TestCase):
     def test_metadata_validates(self):
         errors, _ = validate.check_metadata_yaml()
         self.assertEqual(errors, [])
+
+    def test_only_exact_disabled_pin_can_differ_from_workspace_without_git(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fdroid = root / "packaging/fdroid"
+            shutil.copytree(RECIPES.parent, fdroid, ignore=shutil.ignore_patterns("__pycache__"))
+            android = root / "packaging/android-tv"
+            android.mkdir()
+            for filename in ("build.py", "AndroidManifest.xml"):
+                shutil.copyfile(ROOT / "packaging/android-tv" / filename, android / filename)
+            shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.15"\n', "utf-8")
+            self.assertEqual(validate.check_repo_cross_references(root), [])
+
+            paths = [fdroid / "org.jetfin.tv.yml", fdroid / "recipes/proposed-build-metadata.yml"]
+            original = paths[0].read_text("utf-8")
+            for field, value in (
+                ("Disabled", False), ("disable", None), ("commit", "a" * 40),
+                ("CurrentVersion", "1.0.15"), ("CurrentVersionCode", 1000015),
+                ("versionName", "1.0.15"), ("versionCode", 1000015),
+                ("output", "wrong.apk"), ("Builds", [{}, {}]),
+            ):
+                with self.subTest(field=field):
+                    doc = yaml.safe_load(original)
+                    target = doc if field in doc else doc["Builds"][0]
+                    target[field] = value
+                    for path in paths:
+                        path.write_text(yaml.safe_dump(doc), "utf-8")
+                    errors, _ = validate.check_metadata_yaml(root)
+                    self.assertTrue(errors)
+                    self.assertTrue(any("workspace version" in error
+                                        for error in validate.check_repo_cross_references(root)))
 
     def test_validator_does_not_depend_on_snap_or_nix(self):
         self.assertFalse(hasattr(validate, "check_nix"))

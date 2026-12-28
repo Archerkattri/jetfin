@@ -57,10 +57,11 @@
 
     <!-- Same-version rebuilds get a new product code, so without
          AllowSameVersionUpgrades the old product is not detected and both copies
-         stay installed. Older versions still block the install. -->
+         stay installed. Remove the prior version inside the rollback transaction. -->
     <MajorUpgrade
+      Schedule="afterInstallInitialize"
       AllowSameVersionUpgrades="yes"
-      DowngradeErrorMessage="A newer version of Jellyfin Kattri is already installed." />
+      DowngradeErrorMessage="A newer version of Jetfin is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- One icon serves the Add/Remove Programs entry and the Start menu shortcut. -->
@@ -199,11 +200,13 @@
       </Component>
     </ComponentGroup>
 
+    <!-- Automatic GUIDs use the installed path, which is identical for both architectures.
+         Keep the x64 identifiers stable and give the ARM64 payload its own fixed identities. -->
     <ComponentGroup Id="Arm64PayloadComponents" Directory="INSTALLFOLDER">
-      <Component Id="Arm64ExecutableComponent" Guid="*" Directory="INSTALLFOLDER" Condition="KATTRI_ARM64=&quot;ARM64&quot;">
-        <File Id="Arm64MainExecutable" Source="$(var.Arm64ExePath)" Name="$(var.ExeName)" KeyPath="yes" />
+      <Component Id="Arm64ExecutableComponent" Guid="FE0CD21E-13C2-4733-BE7D-54C1281F8AC3" Directory="INSTALLFOLDER" Condition="KATTRI_ARM64=&quot;ARM64&quot;">
+        <File Id="Arm64MainExecutable" ShortName="JETARM64.EXE" Source="$(var.Arm64ExePath)" Name="$(var.ExeName)" KeyPath="yes" />
       </Component>
-      <Component Id="Arm64LibmpvComponent" Guid="*" Directory="INSTALLFOLDER" Condition="KATTRI_ARM64=&quot;ARM64&quot;">
+      <Component Id="Arm64LibmpvComponent" Guid="30806811-CEF0-47E6-9936-D8CAA0AD8E78" Directory="INSTALLFOLDER" Condition="KATTRI_ARM64=&quot;ARM64&quot;">
         <File Id="Arm64LibmpvDll" Source="$(var.Arm64LibmpvPath)" Name="libmpv-2.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>

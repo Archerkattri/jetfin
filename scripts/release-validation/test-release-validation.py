@@ -3,23 +3,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
-import contextlib
 import io
 import json
-import os
 import stat
 import struct
 import tempfile
+import unittest
 import urllib.error
 import urllib.request
-import unittest
 import zipfile
-from unittest import mock
 from pathlib import Path
 from typing import Any
-
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]

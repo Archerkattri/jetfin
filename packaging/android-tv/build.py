@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
@@ -15,9 +14,9 @@ import tomllib
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
-
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = Path(__file__).resolve().parent
@@ -38,6 +37,8 @@ MPV_RELEASE = "https://github.com/jason-yau/mpv-prebuilt/releases/tag/2026090616
 MPV_ARMV7 = "default-armeabi-v7a.jar"
 MPV_ARMV7_RELEASE = "https://github.com/media-kit/libmpv-android-video-build/releases/tag/v1.1.11"
 MPV_ARMV7_SHA256 = "a9926cb4f8f42032769d411390b812f08a10a8048c67518e1e325803468da047"
+MPV_X64 = "default-x86_64.jar"
+MPV_X64_SHA256 = "afe9aed06498a04b9b9655b0ad812dd29f864dcb6f735ab7df3900082bcb713d"
 
 RELEASE_ABIS = ("arm64-v8a", "armeabi-v7a", "universal")
 ABI_SPECS = {
@@ -93,6 +94,16 @@ def sha256_file(path):
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def tool_environment(env, *, owner_signing=False):
+    """Keep signing credentials out of Cargo build scripts and other SDK tools."""
+    child = env.copy()
+    child.pop("JETFIN_ANDROID_KEYSTORE_BASE64", None)
+    if not owner_signing:
+        for name in (KEYSTORE_ENV, KEY_ALIAS_ENV, KEYSTORE_PASSWORD_ENV, KEY_PASSWORD_ENV):
+            child.pop(name, None)
+    return child
 
 
 def resolve_artifact_dir(value=None, env=None):
@@ -392,7 +403,33 @@ def verify_notice_freshness(root=ROOT):
         )
 
 
-def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=False, ndk_root=None):
+def media_kit_inputs(abi, signing_mode, emulator_playback):
+    if emulator_playback:
+        if abi != "x86_64" or signing_mode != "debug":
+            raise ValueError("--emulator-playback requires --abi x86_64 --signing debug")
+        return ("x86_64", MPV_X64, MPV_X64_SHA256, "x86_64")
+    if "armeabi-v7a" in target_abis(abi):
+        return ("armeabi-v7a", MPV_ARMV7, MPV_ARMV7_SHA256, "armv7")
+    return None
+
+
+def add_media_kit(apk, jar, inputs):
+    abi, _, _, license_dir = inputs
+    entry = f"lib/{abi}/libmpv.so"
+    with zipfile.ZipFile(jar) as archive:
+        if entry not in archive.namelist():
+            raise ValueError(f"The pinned {abi} archive does not contain {entry}")
+        apk.writestr(entry, archive.read(entry))
+    apk.writestr(
+        f"assets/licenses/libmpv-{license_dir}/source.txt",
+        MPV_ARMV7_RELEASE + "\n"
+        "Flavor: default (MIT + LGPL; media-kit/libmpv-android-video-build)\n",
+    )
+
+
+def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=False, ndk_root=None,
+            emulator_playback=False):
+    media_kit = media_kit_inputs(abi, signing["mode"], emulator_playback)
     check_manifest()
     verify_notice_freshness(ROOT)
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -413,16 +450,16 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
                    **fetch_options)
     abis = target_abis(abi)
     mpv_arm64 = None
-    mpv_armv7 = None
     if "arm64-v8a" in abis:
         mpv_arm64 = fetch(MPV, MPV_RELEASE.replace("/tag/", "/download/") + "/" + MPV,
                           "6a3bbe267fce5893babaf39a03346cabd4e3bc2a57c5c1a402f879bf774b6993",
                           **fetch_options)
-    if "armeabi-v7a" in abis:
-        mpv_armv7 = fetch(
-            MPV_ARMV7,
-            MPV_ARMV7_RELEASE.replace("/tag/", "/download/") + "/" + MPV_ARMV7,
-            MPV_ARMV7_SHA256,
+    if media_kit:
+        _, filename, digest, _ = media_kit
+        mpv_jar = fetch(
+            filename,
+            MPV_ARMV7_RELEASE.replace("/tag/", "/download/") + "/" + filename,
+            digest,
             **fetch_options,
         )
 
@@ -438,11 +475,11 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
     env["JAVA_HOME"] = str(java)
     env["PATH"] = str(java / "bin") + os.pathsep + env.get("PATH", "")
 
-    def run(*args, capture=False):
+    def run(*args, capture=False, owner_signing=False):
         completed = subprocess.run(
             [str(x) for x in args],
             cwd=ROOT,
-            env=env,
+            env=tool_environment(env, owner_signing=owner_signing),
             check=True,
             capture_output=capture,
             text=capture,
@@ -538,17 +575,8 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
                     if not libmpv_found:
                         raise ValueError("The pinned ARM64 archive does not contain libmpv.so")
                 apk.writestr("assets/licenses/libmpv/source.txt", MPV_RELEASE + "\n")
-            if mpv_armv7 is not None:
-                with zipfile.ZipFile(mpv_armv7) as archive:
-                    entry = "lib/armeabi-v7a/libmpv.so"
-                    if entry not in archive.namelist():
-                        raise ValueError("The pinned ARMv7 archive does not contain lib/armeabi-v7a/libmpv.so")
-                    apk.writestr(entry, archive.read(entry))
-                apk.writestr(
-                    "assets/licenses/libmpv-armv7/source.txt",
-                    MPV_ARMV7_RELEASE + "\n"
-                    "Flavor: default (MIT + LGPL; media-kit/libmpv-android-video-build)\n",
-                )
+            if media_kit:
+                add_media_kit(apk, mpv_jar, media_kit)
         aligned = work / "aligned.apk"
         run(sdk_tool("zipalign"), "-f", "4", unsigned, aligned)
         if signing["mode"] == "unsigned":
@@ -571,7 +599,7 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
                     "--ks", signing["keystore"], "--ks-key-alias", signing["alias"],
                     "--ks-pass", f"env:{KEYSTORE_PASSWORD_ENV}",
                     "--key-pass", f"env:{signing['key_password_env']}",
-                    "--out", signed, aligned)
+                    "--out", signed, aligned, owner_signing=True)
             verified = run(sdk_tool("apksigner", jvm=True), "verify", "--verbose", "--print-certs",
                            signed, capture=True)
             print(verified.stdout, end="")
@@ -602,6 +630,8 @@ def main():
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"), required=not os.environ.get("JAVA_HOME"))
     parser.add_argument("--abi", choices=("arm64-v8a", "armeabi-v7a", "universal", "x86_64"), default="arm64-v8a")
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
+    parser.add_argument("--emulator-playback", action="store_true",
+                        help="include native libmpv in a debug-signed x86_64 emulator APK")
     parser.add_argument("--signing", choices=("debug", "unsigned", "release"), default="debug",
                         help="debug keeps the local debug key; unsigned emits an aligned unsigned "
                              "APK for external signing (F-Droid); release requires an owner key")
@@ -635,7 +665,8 @@ def main():
     try:
         package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile, signing,
                 artifact_dir=artifact_dir, offline=offline,
-                ndk_root=args.ndk.resolve() if args.ndk else None)
+                ndk_root=args.ndk.resolve() if args.ndk else None,
+                emulator_playback=args.emulator_playback)
     except ValueError as error:
         parser.exit(1, f"error: {error}\n")
 

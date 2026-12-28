@@ -18,7 +18,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-
 PACKAGE_SUFFIXES = {".msi", ".zip", ".dmg", ".deb", ".rpm", ".appimage", ".flatpak", ".bundle"}
 UNIVERSAL_SUFFIXES = {".msi", ".pkg", ".run", ".appimage"}
 UNIVERSAL_WORKFLOW_PREFIX = "universal-installers__"
@@ -767,9 +766,8 @@ def _bind(args: argparse.Namespace) -> int:
         issues.append(str(exc))
 
     try:
-        audit_record = read_json(args.binary_audit)
+        read_json(args.binary_audit)
     except ValueError as exc:
-        audit_record = {}
         issues.append(str(exc))
 
     for label, path in (

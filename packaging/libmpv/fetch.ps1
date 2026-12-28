@@ -109,7 +109,12 @@ try {
             Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDir -Force
         }
         '\.7z$' {
-            $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+            $sevenZip = Get-Command 7z -CommandType Application -ErrorAction SilentlyContinue
+            if (-not $sevenZip -and $env:ProgramFiles) {
+                # The standard Windows installer need not add 7-Zip to PATH.
+                $installed = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+                $sevenZip = Get-Command $installed -CommandType Application -ErrorAction SilentlyContinue
+            }
             if (-not $sevenZip) {
                 throw '7z is required to extract a .7z archive; install 7-Zip and retry.'
             }

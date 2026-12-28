@@ -4,6 +4,7 @@ packaging/snap/launcher/jetfin text eol=lf
 packaging/snap/snap/gui/*.desktop text eol=lf
 *.bat text eol=crlf
 packaging/linux/deb/changelog text eol=lf
+packaging/linux/share/*.desktop text eol=lf
 
 # Pinned license payloads are hashed byte-for-byte by packaging scripts; never convert line endings.
 packaging/windows/libmpv-licenses/** -text

@@ -38,9 +38,9 @@ import argparse
 import hashlib
 import importlib.util
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ARTIFACTS = ROOT / "target" / "fdroid" / "artifacts"
