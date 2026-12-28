@@ -161,6 +161,7 @@ echo 'xwininfo: Window id: 0x1092 "Jellyfin Kattri"'
     Write-BashFile $app @'
 #!/bin/sh
 echo $$ > "$KATTRI_PS_PID"
+echo "fixture args: $*"
 echo "calling init: $KATTRI_PS_ACTUAL"
 echo "fixture application running"
 sleep 1
@@ -202,6 +203,7 @@ exit 0
     Assert-Pass ($result.Output -match 'application window closed and process exited normally') 'success path did not report a normal close'
     Assert-Pass ($result.Output -notmatch 'wmctrl needs a window manager') 'success path unexpectedly required a window manager'
     Assert-Pass ((Test-Path -LiteralPath $log) -and ((Get-Content -LiteralPath $log -Raw) -match 'fixture application running')) 'success path did not capture the application log'
+    Assert-Pass ((Get-Content -LiteralPath $log -Raw) -notmatch '--smoke-load-mpv') 'plain window smoke unexpectedly passed --smoke-load-mpv'
     Assert-FixtureGone 'success path'
 
     # 2. Missing window tool: the script refuses before launching anything.
@@ -215,9 +217,11 @@ exit 0
     Assert-Pass ($result.Output -match 'usage: KATTRI_SMOKE_LOG') 'usage path did not print the usage line'
 
     # 4. Bundled-library mismatch: the close succeeds, then verification rejects the wrong library.
-    $result = Invoke-Smoke -LogPath (Join-Path $scratch 'mismatch.log') -AppPath $app -PathPrefix $stubPath -ExtraEnv @{ KATTRI_SMOKE_EXPECT_LIBMPV_PATH = (Convert-ToPosixPath (Join-Path $scratch 'expected-libmpv.so.2')) }
+    $mismatchLog = Join-Path $scratch 'mismatch.log'
+    $result = Invoke-Smoke -LogPath $mismatchLog -AppPath $app -PathPrefix $stubPath -ExtraEnv @{ KATTRI_SMOKE_EXPECT_LIBMPV_PATH = (Convert-ToPosixPath (Join-Path $scratch 'expected-libmpv.so.2')) }
     Assert-Pass ($result.Code -eq 1) "library-mismatch path exited $($result.Code), expected 1"
     Assert-Pass ($result.Output -match 'did not initialize the expected bundled library') 'library-mismatch path did not report the verification failure'
+    Assert-Pass ((Get-Content -LiteralPath $mismatchLog -Raw) -match 'fixture args: --smoke-load-mpv') 'bundled-library smoke did not pass --smoke-load-mpv'
     Assert-FixtureGone 'library-mismatch path'
 
     # 5. Negative control: with no window ever reported the same harness must fail, so a green

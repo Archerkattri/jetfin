@@ -10,6 +10,7 @@ pub(super) struct HostArgs {
     pub(super) profile: Option<String>,
     pub(super) media: Vec<OsString>,
     pub(super) launch_intent: Option<DeepLinkIntent>,
+    pub(super) smoke_load_mpv: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,8 @@ where
                 return Err(HostArgsError::DeepLinkUsedAsProfile);
             }
             parsed.profile = Some(name.to_owned());
+        } else if arg == OsStr::new("--smoke-load-mpv") {
+            parsed.smoke_load_mpv = true;
         } else if is_jellyfin_scheme_candidate(&arg) {
             let text = arg.to_str().ok_or(HostArgsError::InvalidDeepLink)?;
             let intent = DeepLinkIntent::parse(text).map_err(|_| HostArgsError::InvalidDeepLink)?;
@@ -117,6 +120,7 @@ mod tests {
                 profile: Some("kids".to_owned()),
                 media: vec![OsString::from("clip.mkv")],
                 launch_intent: None,
+                smoke_load_mpv: false,
             })
         );
         assert_eq!(
@@ -186,5 +190,31 @@ mod tests {
             Err(HostArgsError::MissingProfileName)
         );
         assert_eq!(parse(&["--profle"]), Err(HostArgsError::UnknownOption));
+        assert_eq!(
+            parse(&["--smoke-load-mpv=yes"]),
+            Err(HostArgsError::UnknownOption)
+        );
+    }
+
+    #[test]
+    fn smoke_load_mpv_flag_is_accepted_alone_or_with_profile() {
+        assert_eq!(
+            parse(&["--smoke-load-mpv"]),
+            Ok(HostArgs {
+                profile: None,
+                media: Vec::new(),
+                launch_intent: None,
+                smoke_load_mpv: true,
+            })
+        );
+        assert_eq!(
+            parse(&["--profile", "acceptance-linux-ci", "--smoke-load-mpv"]),
+            Ok(HostArgs {
+                profile: Some("acceptance-linux-ci".to_owned()),
+                media: Vec::new(),
+                launch_intent: None,
+                smoke_load_mpv: true,
+            })
+        );
     }
 }

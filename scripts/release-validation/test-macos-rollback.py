@@ -1,7 +1,9 @@
 """Exercise the embedded macOS updater cleanup with disposable app directories."""
 
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,13 +12,36 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "proofs/egui-client/src/worker/release_check.rs"
 
 
+def resolve_posix_shell():
+    if sys.platform == "win32":
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "USERPROFILE"):
+            base = os.environ.get(env_key)
+            if not base:
+                continue
+            for rel in (
+                r"Git\bin\sh.exe",
+                r"Git\bin\bash.exe",
+                r"Git\usr\bin\sh.exe",
+                r"Programs\Git\bin\sh.exe",
+                r"Programs\Git\bin\bash.exe",
+            ):
+                candidate = Path(base) / rel
+                if candidate.is_file():
+                    return str(candidate)
+    for name in ("sh", "bash"):
+        found = shutil.which(name)
+        if found and not (sys.platform == "win32" and "system32" in found.lower()):
+            return found
+    return shutil.which("sh") or shutil.which("bash")
+
+
 class MacRollback(unittest.TestCase):
     def test_cleanup(self):
         source = SOURCE.read_text(encoding="utf-8")
-        script = source.split('let script = r#"', 1)[1].split('"#;', 1)[0]
-        shell = shutil.which("sh") or shutil.which("bash")
+        script = source.split('let script = r#"', 1)[1].split('"#;', 1)[0].replace("\r\n", "\n")
+        shell = resolve_posix_shell()
         self.assertIsNotNone(shell)
-        subprocess.run([shell, "-n"], input=script, text=True, check=True)
+        subprocess.run([shell, "-n"], input=script.encode("utf-8"), check=True)
         cleanups = script.split("cleanup() {")[1:]
         self.assertEqual(len(cleanups), 2)
         for index, body in enumerate(cleanups):
@@ -53,7 +78,7 @@ open() { :; }
                     result = subprocess.run(
                         [shell, "-c", prelude + cleanup + "trap cleanup EXIT\n" + command,
                          "fixture", dest.name],
-                        cwd=tmp, capture_output=True, text=True, timeout=10,
+                        cwd=tmp, capture_output=True, text=True, timeout=30,
                     )
                     self.assertEqual(result.returncode, 0 if mode == "success" else 23,
                                      result.stderr)

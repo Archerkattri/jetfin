@@ -5609,14 +5609,16 @@ fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
     qa_metrics::start(Instant::now());
     let _log_guard = init_logging();
     // A bad command line is reported through the same status line as a bad media path.
-    let (profile, local_media, launch_intent) = match parse_host_args(std::env::args_os().skip(1)) {
-        Ok(args) => (
-            args.profile,
-            local_media_path(args.media),
-            args.launch_intent,
-        ),
-        Err(error) => (None, Err(error.to_string()), None),
-    };
+    let (profile, local_media, launch_intent, smoke_load_mpv) =
+        match parse_host_args(std::env::args_os().skip(1)) {
+            Ok(args) => (
+                args.profile,
+                local_media_path(args.media),
+                args.launch_intent,
+                args.smoke_load_mpv,
+            ),
+            Err(error) => (None, Err(error.to_string()), None, false),
+        };
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let mac_link_gate = macos_links::MacLinkGate::new(launch_intent.is_some());
@@ -5639,10 +5641,13 @@ fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
         stream_only_validation(std::env::var_os("KATTRI_DEBUG_STREAM_ONLY").as_deref());
     #[cfg(not(debug_assertions))]
     let validation = false;
-    if cfg!(target_os = "android")
-        || validation
-        || !should_resume_saved_sign_in(&local_media, launch_intent.is_some())
-    {
+    if should_eagerly_load_mpv(
+        cfg!(target_os = "android"),
+        validation,
+        smoke_load_mpv,
+        &local_media,
+        launch_intent.is_some(),
+    ) {
         let _ = runtime.get_or_init(MpvRuntime::load);
     }
     #[cfg(target_os = "android")]
@@ -5703,6 +5708,19 @@ fn should_resume_saved_sign_in(
     !has_launch_intent && matches!(local_media, Ok(None))
 }
 
+fn should_eagerly_load_mpv(
+    android: bool,
+    validation: bool,
+    smoke_load_mpv: bool,
+    local_media: &Result<Option<String>, String>,
+    has_launch_intent: bool,
+) -> bool {
+    android
+        || validation
+        || smoke_load_mpv
+        || !should_resume_saved_sign_in(local_media, has_launch_intent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5712,10 +5730,10 @@ mod tests {
         frame_fingerprint, has_user_activity, host_shortcut_action, label_video_surface,
         native_window_theme, observed_volume_percent, pip_placement_from_setting,
         playback_shortcuts_enabled, player_surface_active, player_surface_active_with_quality,
-        remembered_pip_placement, should_resume_saved_sign_in, should_use_theater_view,
-        subtitle_toggle_toast, theater_escape_action, theater_skeleton_visible,
-        theater_skeleton_visible_with_quality, video_click_toggles, wheel_volume_notches,
-        window_theme_for_palette, with_video_render_gate,
+        remembered_pip_placement, should_eagerly_load_mpv, should_resume_saved_sign_in,
+        should_use_theater_view, subtitle_toggle_toast, theater_escape_action,
+        theater_skeleton_visible, theater_skeleton_visible_with_quality, video_click_toggles,
+        wheel_volume_notches, window_theme_for_palette, with_video_render_gate,
     };
     use egui::{Event, Key, Modifiers};
     use kattri_client_core::pip::PipPlacement;
@@ -6662,6 +6680,19 @@ mod tests {
         assert!(!should_resume_saved_sign_in(&invalid_file, false));
         assert!(!should_resume_saved_sign_in(&no_file, true));
         assert!(should_resume_saved_sign_in(&no_file, false));
+        assert!(!should_eagerly_load_mpv(
+            false, false, false, &no_file, false
+        ));
+        assert!(should_eagerly_load_mpv(false, false, true, &no_file, false));
+        assert!(should_eagerly_load_mpv(true, false, false, &no_file, false));
+        assert!(should_eagerly_load_mpv(false, true, false, &no_file, false));
+        assert!(should_eagerly_load_mpv(
+            false,
+            false,
+            false,
+            &local_file,
+            false
+        ));
     }
 
     fn guarded_render_entries(

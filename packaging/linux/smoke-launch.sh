@@ -64,8 +64,12 @@ if command -v wmctrl >/dev/null 2>&1; then
 fi
 
 export LIBGL_ALWAYS_SOFTWARE=1
-if [[ ( -n "$MPV_PATH" || -n "$JPEG_PATH" || "$APPIMAGE_MOUNT_CHECK" == "1" ) && "$TRACE_LOADER" == "1" ]]; then
-  LD_DEBUG=libs "$@" >"$KATTRI_SMOKE_LOG" 2>&1 &
+if [[ -n "$MPV_PATH" || -n "$JPEG_PATH" || -n "$SANDBOX_LIB_PATH" || "$APPIMAGE_MOUNT_CHECK" == "1" ]]; then
+  if [[ ( -n "$MPV_PATH" || -n "$JPEG_PATH" || "$APPIMAGE_MOUNT_CHECK" == "1" ) && "$TRACE_LOADER" == "1" ]]; then
+    LD_DEBUG=libs "$@" --smoke-load-mpv >"$KATTRI_SMOKE_LOG" 2>&1 &
+  else
+    "$@" --smoke-load-mpv >"$KATTRI_SMOKE_LOG" 2>&1 &
+  fi
 else
   "$@" >"$KATTRI_SMOKE_LOG" 2>&1 &
 fi
