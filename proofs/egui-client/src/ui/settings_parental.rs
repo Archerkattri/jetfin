@@ -84,6 +84,12 @@ struct ParentalSession {
     message: Option<String>,
 }
 
+/// An adult's temporary unlock and partially entered PIN must not follow another viewer.
+pub(crate) fn reset_viewer(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<ParentalSession>(Id::unique(STATE_ID)));
+    set_run_unlock(ctx, None, false);
+}
+
 pub(super) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let ctx = ui.ctx().clone();
     let id = Id::unique(STATE_ID);

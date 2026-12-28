@@ -77,16 +77,17 @@ fn bench(count: usize, batches: usize, frames_per_batch: usize) -> (Duration, Du
 
     let mut nav_total = Duration::ZERO;
     let mut render_total = Duration::ZERO;
-    for batch in 0..batches {
-        let start = Instant::now();
-        for i in 0..frames_per_batch {
-            frame(&ctx, &mut app, i % 2 == 0);
-        }
-        let elapsed = start.elapsed();
-        if batch % 2 == 0 {
-            nav_total += elapsed;
-        } else {
-            render_total += elapsed;
+    assert!(frames_per_batch.is_multiple_of(2));
+    for _ in 0..batches {
+        for _ in 0..frames_per_batch / 2 {
+            // Keep the input pattern identical, but charge each frame to its own
+            // category. Alternating whole batches mixes both costs in each total.
+            let start = Instant::now();
+            frame(&ctx, &mut app, true);
+            nav_total += start.elapsed();
+            let start = Instant::now();
+            frame(&ctx, &mut app, false);
+            render_total += start.elapsed();
         }
     }
     (nav_total, render_total)
@@ -106,7 +107,7 @@ fn synthetic_library_navigation_batch_timing() {
     let (nav, render) = bench(COUNT, BATCHES, FRAMES);
     let nav_ms = nav.as_secs_f64() * 1000.0;
     let render_ms = render.as_secs_f64() * 1000.0;
-    const NAV_FRAMES: usize = (BATCHES / 2) * FRAMES;
+    const NAV_FRAMES: usize = BATCHES * (FRAMES / 2);
     let nav_per_frame = nav_ms / NAV_FRAMES as f64;
     let render_per_frame = render_ms / NAV_FRAMES as f64;
     // Keep the test meaningful: the benchmark must actually drive navigation and render frames.

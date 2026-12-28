@@ -50,6 +50,11 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn Error>> {
 
     // SAFETY: NativeActivity supplies the live process JVM and global activity reference.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    #[cfg(any(target_arch = "arm", target_arch = "x86_64"))]
+    // SAFETY: NativeActivity's JavaVM lives for the entire app process.
+    unsafe {
+        super::MpvLibrary::set_android_vm(app.vm_as_ptr().cast());
+    }
     vm.attach_current_thread(|env| {
         let raw_activity = app.activity_as_ptr().cast();
         // SAFETY: NativeActivity keeps the global reference alive while this thread runs.

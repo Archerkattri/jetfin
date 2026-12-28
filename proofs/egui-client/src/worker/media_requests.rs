@@ -31,8 +31,9 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::ui::media_requests::{
-    MediaRequestsAction, MediaRequestsState, QueueSnapshot, QueueStatus, ReleaseSnapshot,
-    RequestsTab, SeerrSearchRequest, StreamMediaType, TorrentReleaseRow,
+    MAX_ROWS, MediaRequestsAction, MediaRequestsState, QueueSnapshot, QueueStatus, ReleaseSnapshot,
+    RequestArrInsight, RequestsTab, SeerrSearchRequest, StreamMediaType, TorrentReleaseRow,
+    resolve_request_arr_insight,
 };
 
 /// Header that carries the Seerr API key. The key is never a query parameter.
@@ -315,6 +316,7 @@ pub(crate) enum MediaRequestsEvent {
     RequestsLoaded {
         request_id: u64,
         requests: Vec<SeerrRequestResponse>,
+        insights: Vec<Option<RequestArrInsight>>,
     },
     MoviesLoaded {
         request_id: u64,
@@ -407,8 +409,10 @@ pub(crate) fn apply_event(
             state.set_discover(results);
             None
         }
-        MediaRequestsEvent::RequestsLoaded { requests, .. } => {
-            state.set_requests(requests);
+        MediaRequestsEvent::RequestsLoaded {
+            requests, insights, ..
+        } => {
+            state.set_requests(requests, insights);
             None
         }
         MediaRequestsEvent::MoviesLoaded { movies, .. } => {
@@ -758,6 +762,8 @@ pub(crate) struct MediaRequestsServices {
     seerr: Option<SeerrClient>,
     radarr: Option<RadarrClient>,
     sonarr: Option<SonarrClient>,
+    // Keep poster connections within this configuration, separate from authenticated APIs.
+    artwork: std::sync::OnceLock<reqwest::Client>,
 }
 
 impl MediaRequestsServices {
@@ -766,6 +772,7 @@ impl MediaRequestsServices {
     /// A bad address or key leaves that service unconfigured instead of
     /// reporting why: the reason could name the URL.
     pub(crate) fn configure(&mut self, config: MediaRequestsConfig) -> ConfiguredServices {
+        self.artwork = Default::default();
         self.seerr = config.seerr.and_then(|access| access.seerr_client().ok());
         self.radarr = config.radarr.and_then(|access| access.radarr_client().ok());
         self.sonarr = config.sonarr.and_then(|access| access.sonarr_client().ok());
@@ -848,9 +855,11 @@ async fn run(
         }
         MediaRequestsCommand::LoadRequests { request_id } => {
             let requests = services.seerr()?.requests().await?;
+            let insights = request_insights(services, &requests).await;
             MediaRequestsEvent::RequestsLoaded {
                 request_id,
                 requests,
+                insights,
             }
         }
         MediaRequestsCommand::LoadMovies { request_id } => {
@@ -1200,6 +1209,47 @@ fn normalize_torrent_releases(
     rows.sort_by_key(|a| std::cmp::Reverse(a.seeders));
     rows.truncate(30);
     rows
+}
+
+// A stalled queue should not discard another service's completed results.
+async fn optional_rows<T, E>(read: Option<impl Future<Output = Result<Vec<T>, E>>>) -> Vec<T> {
+    let Some(read) = read else {
+        return Vec::new();
+    };
+    tokio::time::timeout(Duration::from_secs(3), read)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+async fn request_insights(
+    services: &MediaRequestsServices,
+    requests: &[SeerrRequestResponse],
+) -> Vec<Option<RequestArrInsight>> {
+    let rows = &requests[..requests.len().min(MAX_ROWS)];
+    let movies = services
+        .radarr
+        .as_ref()
+        .filter(|_| rows.iter().any(|r| r.media_kind() == Some("movie")));
+    let series = services.sonarr.as_ref().filter(|_| {
+        rows.iter()
+            .any(|r| matches!(r.media_kind(), Some("tv" | "series")))
+    });
+    if movies.is_none() && series.is_none() {
+        return Vec::new();
+    }
+    let (movies, series, radarr_queue, sonarr_queue) = tokio::join!(
+        optional_rows(movies.map(list_movies)),
+        optional_rows(series.map(SonarrClient::series)),
+        optional_rows(movies.map(load_radarr_queue)),
+        optional_rows(series.map(SonarrClient::queue)),
+    );
+    rows.iter()
+        .map(|request| {
+            resolve_request_arr_insight(request, &movies, &radarr_queue, &series, &sonarr_queue)
+        })
+        .collect()
 }
 
 async fn load_queue(services: &MediaRequestsServices) -> Result<QueueSnapshot, MediaRequestsError> {
@@ -1723,17 +1773,7 @@ fn is_local_artwork_host(host: &str) -> bool {
     false
 }
 
-/// Download a bounded external artwork image (TMDB poster/backdrop or local
-/// Radarr/Sonarr MediaCover). Sends no API keys, follows at most 3 validated
-/// redirects without HTTPS-to-HTTP downgrade, and caps the body at
-/// [`MAX_EXTERNAL_ARTWORK_BYTES`]. Rewrites TMDB `/original/` URLs
-/// to `w1280` for backdrops or `w500` for posters.
-pub(crate) async fn fetch_external_artwork_sized(
-    raw_url: &str,
-    is_backdrop: bool,
-) -> Result<Vec<u8>, ()> {
-    let optimized = optimize_external_artwork_url(raw_url, is_backdrop);
-    let url = validate_external_artwork_url(&optimized)?;
+fn build_artwork_client() -> Result<reqwest::Client, ()> {
     let redirect = reqwest::redirect::Policy::custom(|attempt| {
         let previous_https = attempt
             .previous()
@@ -1745,34 +1785,55 @@ pub(crate) async fn fetch_external_artwork_sized(
             attempt.error("unsafe external artwork redirect refused")
         }
     });
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .redirect(redirect)
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| ())?;
-    let mut response = client.get(url).send().await.map_err(|_| ())?;
-    if !response.status().is_success() {
-        return Err(());
+        .map_err(|_| ())
+}
+
+impl MediaRequestsServices {
+    fn artwork_client(&self) -> Result<&reqwest::Client, ()> {
+        if let Some(client) = self.artwork.get() {
+            return Ok(client);
+        }
+        let client = build_artwork_client()?;
+        Ok(self.artwork.get_or_init(|| client))
     }
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_EXTERNAL_ARTWORK_BYTES as u64)
-    {
-        return Err(());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-        if chunk.len() > MAX_EXTERNAL_ARTWORK_BYTES.saturating_sub(bytes.len()) {
+
+    /// Download a bounded image without service credentials or HTTPS downgrades.
+    pub(crate) async fn fetch_external_artwork_sized(
+        &self,
+        raw_url: &str,
+        is_backdrop: bool,
+    ) -> Result<Vec<u8>, ()> {
+        let optimized = optimize_external_artwork_url(raw_url, is_backdrop);
+        let url = validate_external_artwork_url(&optimized)?;
+        let client = self.artwork_client()?;
+        let mut response = client.get(url).send().await.map_err(|_| ())?;
+        if !response.status().is_success() {
             return Err(());
         }
-        bytes.extend_from_slice(&chunk);
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_EXTERNAL_ARTWORK_BYTES as u64)
+        {
+            return Err(());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+            if chunk.len() > MAX_EXTERNAL_ARTWORK_BYTES.saturating_sub(bytes.len()) {
+                return Err(());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(());
+        }
+        Ok(bytes)
     }
-    if bytes.is_empty() {
-        return Err(());
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1975,6 +2036,16 @@ mod tests {
                 search,
             })
         );
+    }
+
+    #[test]
+    fn artwork_pool_is_reused_until_services_change() {
+        let mut services = MediaRequestsServices::default();
+        assert!(services.artwork.get().is_none());
+        let first = services.artwork_client().unwrap();
+        assert!(std::ptr::eq(first, services.artwork_client().unwrap()));
+        services.configure(MediaRequestsConfig::default());
+        assert!(services.artwork.get().is_none());
     }
 
     #[test]
@@ -2386,6 +2457,57 @@ mod tests {
             SeerrClientError::HttpStatus(502).to_string(),
             "Seerr returned HTTP 502"
         );
+    }
+
+    #[tokio::test]
+    async fn movie_badges_do_not_wait_for_or_query_sonarr() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let radarr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sonarr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = |listener: &TcpListener| ServiceAccess {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..access()
+        };
+        let services = MediaRequestsServices {
+            radarr: Some(service(&radarr).radarr_client().unwrap()),
+            sonarr: Some(service(&sonarr).sonarr_client().unwrap()),
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = radarr.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).await.unwrap();
+                let body = if request.starts_with("GET /api/v3/movie ") {
+                    r#"[{"id":7,"tmdbId":123,"title":"Fixture"}]"#
+                } else {
+                    assert!(request.starts_with("GET /api/v3/queue "));
+                    r#"{"records":[{"movieId":7,"status":"downloading","size":100,"sizeleft":25}]}"#
+                };
+                let mut header = String::new();
+                while reader.read_line(&mut header).await.unwrap() > 0 && header != "\r\n" {
+                    header.clear();
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let request = serde_json::from_str(
+            r#"{"id":1,"type":"movie","status":2,"media":{"id":4,"tmdbId":123,"status":3}}"#,
+        )
+        .unwrap();
+        let rows = tokio::select! {
+            _ = sonarr.accept() => panic!("movie-only refresh contacted Sonarr"),
+            rows = request_insights(&services, std::slice::from_ref(&request)) => rows,
+        };
+        assert_eq!(rows[0].as_ref().unwrap().badge_text(), "Downloading 75%");
+        server.await.unwrap();
     }
 
     #[tokio::test]

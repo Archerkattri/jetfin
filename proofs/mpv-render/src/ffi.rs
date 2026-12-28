@@ -9,7 +9,34 @@ use libloading::{Library, Symbol};
 use crate::MpvError;
 
 pub(crate) const REQUIRED_CLIENT_API_MAJOR: u32 = 2;
-pub(crate) const REQUIRED_CLIENT_API_MIN_MINOR: u32 = 5;
+// The pinned media-kit ARMv7 and emulator builds expose 2.2. We load every
+// symbol before checking the version, explicitly select libmpv and never set
+// the ICC profile render parameter that changed in 2.4.
+const MEDIA_KIT_ANDROID: bool = cfg!(all(
+    target_os = "android",
+    any(target_arch = "arm", target_arch = "x86_64")
+));
+
+#[cfg(all(
+    target_os = "android",
+    any(target_arch = "arm", target_arch = "x86_64")
+))]
+pub(crate) static ANDROID_VM: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn check_client_api(version: u64, media_kit: bool) -> Result<(), MpvError> {
+    let required_min_minor = if media_kit { 2 } else { 5 };
+    if version >> 16 != u64::from(REQUIRED_CLIENT_API_MAJOR)
+        || (version & 0xffff) < u64::from(required_min_minor)
+    {
+        return Err(MpvError::UnsupportedClientApi {
+            found: version,
+            required_major: REQUIRED_CLIENT_API_MAJOR,
+            required_min_minor,
+        });
+    }
+    Ok(())
+}
 pub(crate) const MPV_EVENT_NONE: c_int = 0;
 pub(crate) const MPV_EVENT_SHUTDOWN: c_int = 1;
 pub(crate) const MPV_EVENT_GET_PROPERTY_REPLY: c_int = 3;
@@ -304,14 +331,28 @@ impl Api {
         let client_api_version = unsafe { (functions.client_api_version)() };
         #[allow(clippy::useless_conversion)] // c_ulong is u32 on Windows, u64 on Linux and macOS.
         let version = u64::from(client_api_version);
-        let major = ((version >> 16) & 0xffff) as u32;
-        let minor = (version & 0xffff) as u32;
-        if major != REQUIRED_CLIENT_API_MAJOR || minor < REQUIRED_CLIENT_API_MIN_MINOR {
-            return Err(MpvError::UnsupportedClientApi {
-                found: version,
-                required_major: REQUIRED_CLIENT_API_MAJOR,
-                required_min_minor: REQUIRED_CLIENT_API_MIN_MINOR,
-            });
+        check_client_api(version, MEDIA_KIT_ANDROID)?;
+
+        #[cfg(all(
+            target_os = "android",
+            any(target_arch = "arm", target_arch = "x86_64")
+        ))]
+        {
+            // media-kit probes AImageReader during render context creation and
+            // asserts that FFmpeg can obtain a JNI environment, even before play.
+            let vm = ANDROID_VM.load(std::sync::atomic::Ordering::Acquire);
+            let register = symbol!(
+                "av_jni_set_java_vm",
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+            );
+            // SAFETY: the bootstrap supplies the process VM (not a thread-local
+            // JNIEnv). libavcodec/jni.h permits a null logging context.
+            if vm.is_null() || unsafe { register(vm, std::ptr::null_mut()) } < 0 {
+                return Err(MpvError::LibraryOpen {
+                    path: path.to_path_buf(),
+                    detail: "Android Java VM registration failed".into(),
+                });
+            }
         }
 
         Ok(Self {
@@ -319,5 +360,23 @@ impl Api {
             functions,
             client_api_version,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_kit_compatibility_keeps_the_other_clients_at_2_5() {
+        for media_kit in [false, true] {
+            for version in [0x1_ffff, 0x2_0001, 0x3_0005] {
+                assert!(check_client_api(version, media_kit).is_err());
+            }
+            for version in [0x2_0002, 0x2_0004] {
+                assert_eq!(check_client_api(version, media_kit).is_ok(), media_kit);
+            }
+            assert!(check_client_api(0x2_0005, media_kit).is_ok());
+        }
     }
 }

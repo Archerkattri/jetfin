@@ -246,7 +246,14 @@ pub(crate) fn attach_with_entries(
     item: &MediaItem,
     extra: &[ItemMenuAction],
 ) {
-    menu_popup(response).show(|ui| show(ui, item, extra));
+    // Keep an open menu alive when focus moves to a menu item. Otherwise only
+    // the focused or secondary-clicked card can open one this frame.
+    if response.secondary_clicked()
+        || response.has_focus()
+        || egui::Popup::is_any_open(&response.ctx)
+    {
+        menu_popup(response).show(|ui| show(ui, item, extra));
+    }
 }
 
 /// The card's context menu. Opened from the keyboard it sits under the card instead of at the
@@ -467,6 +474,9 @@ pub(crate) fn card_rect_actions(
     item: &MediaItem,
     extra: &[ItemMenuAction],
 ) -> bool {
+    if !ui.is_rect_visible(card_rect) {
+        return false;
+    }
     let more_rect = egui::Rect::from_min_size(
         card_rect.right_top() + egui::vec2(-33.0, 5.0),
         egui::vec2(28.0, 27.0),
@@ -478,7 +488,7 @@ pub(crate) fn card_rect_actions(
         || card_has_focus
         || egui::Popup::is_id_open(ui.ctx(), popup_id)
         || ui.memory(|memory| memory.has_focus(more_id) || memory.has_focus(played_id));
-    if !reveal || !ui.is_rect_visible(card_rect) {
+    if !reveal {
         return false;
     }
     let colors = crate::theme::active_palette();
@@ -488,7 +498,7 @@ pub(crate) fn card_rect_actions(
         let fill = if response.hovered() || response.has_focus() {
             colors.hover
         } else {
-            colors.panel.gamma_multiply(0.92)
+            colors.overlay_fill()
         };
         let radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
         ui.painter().rect_filled(response.rect, radius, fill);
@@ -645,9 +655,8 @@ mod tests {
                     if focus {
                         response.request_focus();
                     }
-                    opened = menu_popup(&response)
-                        .show(|ui| show(ui, &card, &[]))
-                        .is_some();
+                    attach(&response, &card);
+                    opened = menu_popup(&response).is_open();
                 },
             );
             output.textures_delta.clear();

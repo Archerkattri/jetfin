@@ -67,7 +67,7 @@ pub(crate) fn set_run_unlock(ctx: &egui::Context, profile: Option<&str>, unlocke
     });
 }
 
-fn run_unlocked(ctx: &egui::Context, profile: Option<&str>) -> bool {
+pub(crate) fn run_unlocked(ctx: &egui::Context, profile: Option<&str>) -> bool {
     let id = Id::unique(RUN_UNLOCK_ID);
     let unlocked_name = ctx.data(|data| data.get_temp::<String>(id));
     match (unlocked_name, profile) {

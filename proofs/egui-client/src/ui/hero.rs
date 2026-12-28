@@ -94,6 +94,7 @@ impl HeroLayout {
 
 /// The item shown by the banner. `id` drives the change detection and placeholder colours.
 pub struct HeroItem<'a> {
+    pub playable: bool,
     pub id: &'a str,
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
@@ -275,7 +276,7 @@ impl HeroBanner {
         paint_scrim(&painter, rect, alpha, palette.background, rtl);
 
         // Text block, laid out upward from the buttons.
-        let layout = HeroLayout::with_direction(rect, opts.show_more_info, rtl);
+        let layout = HeroLayout::with_direction(rect, item.playable && opts.show_more_info, rtl);
         let block_bottom = layout.button_top - 18.0;
         let overview = item.overview.map(str::trim).filter(|text| !text.is_empty());
 
@@ -383,10 +384,15 @@ impl HeroBanner {
         }
 
         let play_fg = theme::readable_on(palette.accent);
-        let play = ui.put(
+        let primary_label = if item.playable {
+            ids::PLAYBACK_BUTTON_PLAY
+        } else {
+            ids::HERO_BUTTON_MORE_INFO
+        };
+        let primary = ui.put(
             layout.play_rect,
             egui::Button::new(
-                RichText::new(ui_text(ids::PLAYBACK_BUTTON_PLAY))
+                RichText::new(ui_text(primary_label))
                     .size(18.0)
                     .strong()
                     .color(play_fg),
@@ -502,8 +508,8 @@ impl HeroBanner {
         }
 
         HeroResponse {
-            play: play.clicked(),
-            info,
+            play: item.playable && primary.clicked(),
+            info: info || (!item.playable && primary.clicked()),
             jump_to,
         }
     }
@@ -736,11 +742,59 @@ mod tests {
     }
 
     #[test]
+    fn primary_button_opens_details_for_non_playable_items() {
+        for playable in [false, true] {
+            let ctx = egui::Context::default();
+            let mut hero = HeroBanner::default();
+            let item = HeroItem {
+                id: "item",
+                playable,
+                title: "Fixture",
+                subtitle: None,
+                overview: None,
+                backdrop: None,
+                logo: None,
+            };
+            let opts = HeroOptions::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+            let mut response = HeroResponse::default();
+            let mut pos = Pos2::ZERO;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    let rect = Rect::from_min_size(
+                        ui.cursor().min,
+                        Vec2::new(ui.available_width(), opts.height),
+                    );
+                    pos = HeroLayout::new(rect, playable).play_rect.center();
+                    response = hero.show(ui, &item, &opts);
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(response.play, playable);
+            assert_eq!(response.info, !playable);
+        }
+    }
+
+    #[test]
     fn light_hero_with_carousel_dots_paints_without_panic() {
         let ctx = egui::Context::default();
         let mut hero = HeroBanner::default();
         let item = HeroItem {
             id: "hero-item",
+            playable: true,
             title: "Hero Title",
             subtitle: Some("A subtitle"),
             overview: Some("An overview that sits over the dark text scrim."),
@@ -781,6 +835,7 @@ mod tests {
         let mut hero = HeroBanner::default();
         let item = HeroItem {
             id: "hero-item",
+            playable: true,
             title: "Hero",
             subtitle: None,
             overview: None,

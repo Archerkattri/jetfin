@@ -146,7 +146,8 @@ fn muted(ui: &mut Ui, colors: Palette, text: &str, size: f32) {
 
 fn card(ui: &mut Ui, colors: Palette, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(colors.panel)
+        .fill(colors.surface())
+        .stroke(colors.rim())
         .corner_radius(theme::corner_radius(theme::RADIUS_CARD))
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {

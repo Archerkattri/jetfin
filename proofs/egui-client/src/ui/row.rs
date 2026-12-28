@@ -33,14 +33,18 @@ const FOCUS_ANIM_SECS: f32 = 0.16;
 /// Largest frame step used for smoothing, so stalls do not teleport the row.
 const MAX_DT: f32 = 0.05;
 
-/// One poster in a row. Artwork is optional; without it a gradient placeholder is drawn.
-pub struct RowCard {
+/// Only painted posters need a view. The row summary needs just the focused item's name,
+/// which may be off screen while the row is scrolling toward it.
+pub(super) trait RowItem {
+    fn poster(&self) -> PosterView<'_>;
+    fn accessible_name(&self) -> String;
+}
+
+pub(super) struct PosterView<'a> {
     /// Stable identifier, used for animation state and placeholder colours.
-    pub id: String,
-    pub title: String,
-    /// Localized title, media kind, and progress details when the caller has them.
-    pub accessible_name: Option<String>,
-    pub subtitle: Option<String>,
+    pub id: &'a str,
+    pub title: &'a str,
+    pub subtitle: Option<&'a str>,
     /// Watched fraction in `0..=1`; `None` hides the progress bar.
     pub progress: Option<f32>,
     /// Decoded poster texture and its pixel size (used for cover cropping).
@@ -101,11 +105,11 @@ pub struct PosterRow {
 impl PosterRow {
     /// Draws the row title and cards. Keyboard input is handled while the row has focus
     /// (Left/Right move, Enter/Space activate); the mouse wheel and drag pan the row.
-    pub fn show(
+    pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
         title: &str,
-        cards: &[RowCard],
+        cards: &[impl RowItem],
         opts: &RowOptions,
     ) -> RowResponse {
         let ctx = ui.ctx().clone();
@@ -224,14 +228,14 @@ impl PosterRow {
         let base_y = rect.top() + pad_y;
         let text_y = base_y + poster_h + pad_y + TEXT_GAP;
         for index in visible.clone() {
-            let card = &cards[index];
+            let card = cards[index].poster();
             let goal = if row_active && index == self.focus {
                 1.0
             } else {
                 0.0
             };
             let t = ctx.animate_value_with_time(
-                response.id.with(("poster_focus", card.id.as_str())),
+                response.id.with(("poster_focus", card.id)),
                 goal,
                 FOCUS_ANIM_SECS,
             );
@@ -243,7 +247,7 @@ impl PosterRow {
                 Pos2::new(x + card_w / 2.0, base_y + poster_h / 2.0),
                 Vec2::new(card_w, poster_h) * scale,
             );
-            paint_poster(&painter, poster, card, t, palette, rtl);
+            paint_poster(&painter, poster, &card, t, palette, rtl);
             visible_posters.push((index, poster));
 
             let halign = direction::text_align_for(dir);
@@ -251,7 +255,7 @@ impl PosterRow {
             let text_left = Pos2::new(text_anchor, text_y);
             let title_galley = layout_text_aligned(
                 &painter,
-                &card.title,
+                card.title,
                 FontId::proportional(15.0),
                 palette.text,
                 card_w,
@@ -260,7 +264,7 @@ impl PosterRow {
             );
             let subtitle_y = title_galley.size().y + 3.0;
             painter.galley(text_left, title_galley, palette.text);
-            if let Some(subtitle) = card.subtitle.as_deref() {
+            if let Some(subtitle) = card.subtitle {
                 let galley = layout_text_aligned(
                     &painter,
                     subtitle,
@@ -281,17 +285,13 @@ impl PosterRow {
         if animating {
             ctx.request_repaint();
         }
-        let focused_card = &cards[self.focus];
-        let focused_title = focused_card
-            .accessible_name
-            .as_deref()
-            .unwrap_or(&focused_card.title);
+        let focused_title = cards[self.focus].accessible_name();
         let label = ui_text_args(
             ids::ROW_LABEL_COUNT_FOCUSED,
             &[
                 ("title", title),
                 ("count", &count.to_string()),
-                ("focused_title", focused_title),
+                ("focused_title", &focused_title),
             ],
         );
         response.widget_info(move || WidgetInfo::labeled(Role::Label, true, label.clone()));
@@ -323,11 +323,10 @@ impl PosterRow {
     }
 }
 
-/// Index of the card under `x` (relative to the row's start edge), given the displayed
 fn paint_poster(
     painter: &Painter,
     rect: Rect,
-    card: &RowCard,
+    card: &PosterView<'_>,
     t: f32,
     palette: Palette,
     rtl: bool,
@@ -342,7 +341,7 @@ fn paint_poster(
             );
         }
         None => {
-            let (top, bottom) = seed_colors(&card.id);
+            let (top, bottom) = seed_colors(card.id);
             let lift = 0.25 * t.clamp(0.0, 1.0);
             // Rounded corners need a filled rectangle, so the placeholder uses the mid colour.
             let mid = Color32::from_rgb(
@@ -483,6 +482,88 @@ pub(super) fn cover_uv(image: Vec2, target: Vec2) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RowCard {
+        id: String,
+        title: String,
+        accessible_name: Option<String>,
+        subtitle: Option<String>,
+        progress: Option<f32>,
+        image: Option<SizedTexture>,
+    }
+
+    impl RowItem for RowCard {
+        fn poster(&self) -> PosterView<'_> {
+            PosterView {
+                id: &self.id,
+                title: &self.title,
+                subtitle: self.subtitle.as_deref(),
+                progress: self.progress,
+                image: self.image,
+            }
+        }
+
+        fn accessible_name(&self) -> String {
+            self.accessible_name.as_ref().unwrap_or(&self.title).clone()
+        }
+    }
+
+    #[test]
+    fn only_painted_posters_and_the_focused_name_are_requested() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Probe {
+            paints: Cell<usize>,
+            names: Cell<usize>,
+        }
+        impl RowItem for Probe {
+            fn poster(&self) -> PosterView<'_> {
+                self.paints.set(self.paints.get() + 1);
+                PosterView {
+                    id: "probe",
+                    title: "Episode",
+                    subtitle: None,
+                    progress: None,
+                    image: None,
+                }
+            }
+
+            fn accessible_name(&self) -> String {
+                self.names.set(self.names.get() + 1);
+                "Episode".into()
+            }
+        }
+
+        let cards: [Probe; 100] = std::array::from_fn(|_| Probe::default());
+        let mut row = PosterRow::default();
+        row.queue_focus(99);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                for card in &cards {
+                    card.paints.set(0);
+                    card.names.set(0);
+                }
+                let response = row.show(ui, "Movies", &cards, &RowOptions::default());
+                assert_eq!(response.focused, Some(99));
+                assert!(!response.visible.contains(&99));
+                assert_eq!(response.card_centers.len(), cards.len());
+                for (index, card) in cards.iter().enumerate() {
+                    assert_eq!(
+                        card.paints.get(),
+                        usize::from(response.visible.contains(&index))
+                    );
+                    assert_eq!(card.names.get(), usize::from(index == 99));
+                }
+            },
+        );
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn vertical_wheel_over_a_poster_row_does_not_pan_it() {

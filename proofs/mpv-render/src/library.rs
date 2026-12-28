@@ -15,6 +15,18 @@ pub struct MpvLibrary {
 }
 
 impl MpvLibrary {
+    /// Supply the process Java VM before loading the Android media-kit runtime.
+    ///
+    /// # Safety
+    /// The pointer must be the live process JavaVM for the lifetime of libmpv.
+    #[cfg(all(
+        target_os = "android",
+        any(target_arch = "arm", target_arch = "x86_64")
+    ))]
+    pub unsafe fn set_android_vm(vm: *mut std::ffi::c_void) {
+        crate::ffi::ANDROID_VM.store(vm, std::sync::atomic::Ordering::Release);
+    }
+
     /// Load libmpv: first a copy in the platform's private bundle/package location, then a
     /// copy beside the executable, and finally the standard platform library names.
     pub fn load() -> Result<Self, MpvError> {

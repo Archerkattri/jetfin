@@ -37,10 +37,7 @@ pub enum PlayerKind {
 impl PlayerKind {
     /// `Mpv` exposes a JSON IPC socket; the others are launched without it.
     pub const fn ipc_support(self) -> IpcSupport {
-        match self {
-            Self::Mpv => IpcSupport::MpvJson,
-            Self::Vlc | Self::Custom => IpcSupport::Unsupported,
-        }
+        ipc_support_with_options(self, false)
     }
 
     /// Resume flag understood by the player, when it is known.
@@ -58,6 +55,18 @@ impl PlayerKind {
 pub enum IpcSupport {
     MpvJson,
     Unsupported,
+}
+
+/// IPC support for a player, including a custom executable that opted into mpv options.
+///
+/// Only `Mpv` and a `Custom` player explicitly configured to accept mpv options get the JSON
+/// IPC channel. VLC never does, and a custom script without the opt-in keeps its plain argv.
+pub const fn ipc_support_with_options(kind: PlayerKind, takes_mpv_options: bool) -> IpcSupport {
+    match kind {
+        PlayerKind::Mpv => IpcSupport::MpvJson,
+        PlayerKind::Custom if takes_mpv_options => IpcSupport::MpvJson,
+        PlayerKind::Vlc | PlayerKind::Custom => IpcSupport::Unsupported,
+    }
 }
 
 /// Platform whose path and player conventions apply.
@@ -265,39 +274,96 @@ pub fn launch_arguments(
     resume_ticks: Option<i64>,
     ipc: Option<&Path>,
 ) -> Result<Vec<OsString>, ExternalPlayerError> {
+    launch_arguments_with_options(kind, platform, url, resume_ticks, ipc, false)
+}
+
+/// Build the argv entries with an explicit opt-in for mpv options.
+///
+/// A custom executable with `takes_mpv_options` set receives the same mpv-compatible options
+/// as `Mpv` itself, including `--force-window=yes`, the IPC server, the resume position and a
+/// `--` terminator before the relay URL. All other custom players keep the URL-only argv.
+pub fn launch_arguments_with_options(
+    kind: PlayerKind,
+    platform: HostPlatform,
+    url: &str,
+    resume_ticks: Option<i64>,
+    ipc: Option<&Path>,
+    takes_mpv_options: bool,
+) -> Result<Vec<OsString>, ExternalPlayerError> {
     validate_relay_url(url)?;
     let mut arguments: Vec<OsString> = Vec::new();
-    match kind {
-        PlayerKind::Mpv => {
-            arguments.push("--no-config".into());
-            arguments.push("--no-terminal".into());
-            if let Some(ipc) = ipc {
-                let mut argument = OsString::from("--input-ipc-server=");
-                argument.push(ipc.as_os_str());
-                arguments.push(argument);
-            }
+    let mpv_options = kind == PlayerKind::Mpv || (kind == PlayerKind::Custom && takes_mpv_options);
+    if mpv_options {
+        arguments.push("--no-config".into());
+        arguments.push("--no-terminal".into());
+        arguments.push("--force-window=yes".into());
+        if let Some(ipc) = ipc {
+            let mut argument = OsString::from("--input-ipc-server=");
+            argument.push(ipc.as_os_str());
+            arguments.push(argument);
         }
-        PlayerKind::Vlc => {
-            arguments.push("--ignore-config".into());
-            arguments.push("--no-one-instance".into());
-            arguments.push("--play-and-exit".into());
-            arguments.push("--no-media-library".into());
-            arguments.push("--no-metadata-network-access".into());
-            if matches!(platform, HostPlatform::Windows | HostPlatform::Linux) {
-                arguments.push("--intf=qt".into());
-                arguments.push("--no-qt-privacy-ask".into());
-            }
+    } else if kind == PlayerKind::Vlc {
+        arguments.push("--ignore-config".into());
+        arguments.push("--no-one-instance".into());
+        arguments.push("--play-and-exit".into());
+        arguments.push("--no-media-library".into());
+        arguments.push("--no-metadata-network-access".into());
+        if matches!(platform, HostPlatform::Windows | HostPlatform::Linux) {
+            arguments.push("--intf=qt".into());
+            arguments.push("--no-qt-privacy-ask".into());
         }
-        PlayerKind::Custom => {}
     }
-    if let (Some(flag), Some(seconds)) = (kind.resume_flag(), resume_seconds(resume_ticks)) {
+    if mpv_options {
+        if let Some(seconds) = resume_seconds(resume_ticks) {
+            arguments.push(format!("--start={seconds:.3}").into());
+        }
+    } else if let (Some(flag), Some(seconds)) = (kind.resume_flag(), resume_seconds(resume_ticks)) {
         arguments.push(format!("{flag}={seconds:.3}").into());
     }
-    if kind != PlayerKind::Custom {
+    if mpv_options || kind != PlayerKind::Custom {
         arguments.push("--".into());
     }
     arguments.push(url.into());
     Ok(arguments)
+}
+
+/// Format resume ticks as a clean decimal number of seconds.
+///
+/// Whole seconds have no decimal point and fractional seconds never keep trailing zeros.
+/// Only ASCII digits and at most one dot are produced.
+fn custom_player_start_seconds(ticks: u64) -> String {
+    const TICKS_PER_SECOND_U64: u64 = 10_000_000;
+    let whole = ticks / TICKS_PER_SECOND_U64;
+    let fraction = ticks % TICKS_PER_SECOND_U64;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let mut digits = format!("{fraction:07}");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{whole}.{digits}")
+}
+
+/// Environment hints for a custom player script.
+///
+/// The returned entries carry only the resume offset and the local IPC address. They never
+/// include a Jellyfin token, server URL or the relay capability URL.
+pub fn custom_player_env(
+    resume_ticks: Option<u64>,
+    ipc_address: Option<&OsStr>,
+) -> Vec<(&'static str, OsString)> {
+    let mut environment = Vec::new();
+    if let Some(ticks) = resume_ticks {
+        environment.push((
+            "JETFIN_START_SECONDS",
+            OsString::from(custom_player_start_seconds(ticks)),
+        ));
+    }
+    if let Some(address) = ipc_address {
+        environment.push(("JETFIN_IPC_SERVER", address.to_os_string()));
+    }
+    environment
 }
 
 /// Name the local progress channel for one external session.
@@ -1023,6 +1089,7 @@ mod tests {
         .unwrap();
         assert_eq!(arguments.last().unwrap(), "http://127.0.0.1:1/r/token");
         assert!(arguments.iter().any(|arg| arg == "--start=42.500"));
+        assert!(arguments.iter().any(|arg| arg == "--force-window=yes"));
         assert!(arguments.iter().any(|arg| arg == "--"));
         assert!(arguments.iter().any(|arg| arg == "--no-config"));
         let ipc_argument = arguments
@@ -1077,6 +1144,150 @@ mod tests {
         )
         .unwrap();
         assert_eq!(arguments, [OsString::from("http://127.0.0.1:1/r/t")]);
+    }
+
+    #[test]
+    fn ipc_support_with_options_extends_only_opted_in_custom_players() {
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Mpv, false),
+            IpcSupport::MpvJson
+        );
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Mpv, true),
+            IpcSupport::MpvJson
+        );
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Vlc, true),
+            IpcSupport::Unsupported
+        );
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Custom, false),
+            IpcSupport::Unsupported
+        );
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Custom, true),
+            IpcSupport::MpvJson
+        );
+    }
+
+    #[test]
+    fn custom_player_with_mpv_options_matches_the_mpv_argv() {
+        let ipc = Path::new(r"\\.\pipe\jetfin-mpv-1-2");
+        let arguments = launch_arguments_with_options(
+            PlayerKind::Custom,
+            HostPlatform::Windows,
+            "http://127.0.0.1:1/r/token",
+            Some(425_000_000),
+            Some(ipc),
+            true,
+        )
+        .unwrap();
+        assert_eq!(arguments.last().unwrap(), "http://127.0.0.1:1/r/token");
+        assert!(arguments.iter().any(|arg| arg == "--force-window=yes"));
+        assert!(arguments.iter().any(|arg| arg == "--no-config"));
+        assert!(arguments.iter().any(|arg| arg == "--no-terminal"));
+        assert!(arguments.iter().any(|arg| arg == "--start=42.500"));
+        assert!(arguments.iter().any(|arg| arg == "--"));
+        let ipc_argument = arguments
+            .iter()
+            .find(|arg| arg.to_string_lossy().starts_with("--input-ipc-server="))
+            .unwrap();
+        assert!(
+            ipc_argument
+                .to_string_lossy()
+                .ends_with(r"\\.\pipe\jetfin-mpv-1-2")
+        );
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|arg| *arg == "http://127.0.0.1:1/r/token")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn custom_player_with_mpv_options_carries_resume_and_terminator() {
+        let arguments = launch_arguments_with_options(
+            PlayerKind::Custom,
+            HostPlatform::Linux,
+            "http://127.0.0.1:1/r/t",
+            Some(42_500_000),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(arguments.iter().any(|arg| arg == "--force-window=yes"));
+        assert!(arguments.iter().any(|arg| arg == "--start=4.250"));
+        assert!(arguments.iter().any(|arg| arg == "--"));
+        assert_eq!(arguments.last().unwrap(), "http://127.0.0.1:1/r/t");
+    }
+
+    #[test]
+    fn custom_player_without_mpv_options_ignores_mpv_only_directories() {
+        // A custom script stored under a directory whose name mentions mpv is still plain Custom.
+        let path = if cfg!(windows) {
+            Path::new(r"C:\mpv\scripts\play.cmd")
+        } else {
+            Path::new("/opt/mpv/scripts/play.sh")
+        };
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            file_name,
+            if cfg!(windows) { "play.cmd" } else { "play.sh" }
+        );
+        let arguments = launch_arguments_with_options(
+            PlayerKind::Custom,
+            HostPlatform::Windows,
+            "http://127.0.0.1:1/r/t",
+            Some(10_000_000),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(arguments, [OsString::from("http://127.0.0.1:1/r/t")]);
+        assert_eq!(
+            ipc_support_with_options(PlayerKind::Custom, false),
+            IpcSupport::Unsupported
+        );
+    }
+
+    #[test]
+    fn custom_player_env_formats_resume_and_ipc_without_secrets() {
+        let ipc = OsStr::new(r"\\.\pipe\jetfin-mpv-7-abc");
+        let environment = custom_player_env(Some(42_500_000), Some(ipc));
+        assert_eq!(
+            environment,
+            [
+                ("JETFIN_START_SECONDS", OsString::from("4.25")),
+                (
+                    "JETFIN_IPC_SERVER",
+                    OsString::from(r"\\.\pipe\jetfin-mpv-7-abc")
+                ),
+            ]
+        );
+        for (key, value) in &environment {
+            let text = value.to_string_lossy();
+            assert!(!text.contains("http"), "{key} leaked a URL");
+            assert!(!text.contains("token"), "{key} leaked a token");
+        }
+    }
+
+    #[test]
+    fn custom_player_env_formats_whole_seconds_and_omits_missing_values() {
+        assert_eq!(
+            custom_player_env(Some(100_000_000), None),
+            [("JETFIN_START_SECONDS", OsString::from("10"))]
+        );
+        assert_eq!(
+            custom_player_env(Some(10_000_001), None),
+            [("JETFIN_START_SECONDS", OsString::from("1.0000001"))]
+        );
+        assert_eq!(
+            custom_player_env(None, Some(OsStr::new("ipc"))),
+            [("JETFIN_IPC_SERVER", OsString::from("ipc"))]
+        );
+        assert!(custom_player_env(None, None).is_empty());
     }
 
     #[test]

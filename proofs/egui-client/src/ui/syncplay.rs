@@ -270,7 +270,8 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
     ui.add_space(18.0);
 
     egui::Frame::new()
-        .fill(colors.panel)
+        .fill(colors.surface())
+        .stroke(colors.rim())
         .corner_radius(egui::CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(20, 14))
         .show(ui, |ui| {
@@ -430,7 +431,8 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                             group.group_name.as_str()
                         };
                         egui::Frame::new()
-                            .fill(colors.panel)
+                            .fill(colors.surface())
+                            .stroke(colors.rim())
                             .corner_radius(egui::CornerRadius::same(14))
                             .inner_margin(egui::Margin::symmetric(20, 16))
                             .show(ui, |ui| {

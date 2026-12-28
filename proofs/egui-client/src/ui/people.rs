@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use egui::{self, RichText, TextureHandle, Ui, Vec2};
 
 use crate::catalog::MediaItem;
-use jellyfin_api::BaseItemDto;
+use jellyfin_api::{BaseItemDto, BaseItemPerson};
 
 /// Cast data needed by the UI, kept separate from networking and API ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +17,127 @@ pub struct CastPerson {
     pub role: Option<String>,
     /// Jellyfin's `PrimaryImageTag`, for callers that resolve artwork.
     pub primary_image_tag: Option<String>,
+}
+
+/// A crew role shown in the compact credits line under the synopsis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrewRole {
+    Director,
+    Writer,
+    Cinematographer,
+    Producer,
+}
+
+impl CrewRole {
+    /// Display order for the credits line. Roles without entries are omitted.
+    pub const ALL: [Self; 4] = [
+        Self::Director,
+        Self::Writer,
+        Self::Cinematographer,
+        Self::Producer,
+    ];
+
+    /// The leading label of one credits row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Director => "Directed by",
+            Self::Writer => "Written by",
+            Self::Cinematographer => "Cinematography",
+            Self::Producer => "Produced by",
+        }
+    }
+
+    fn from_person_type(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("Director") {
+            Some(Self::Director)
+        } else if value.eq_ignore_ascii_case("Writer") {
+            Some(Self::Writer)
+        } else if value.eq_ignore_ascii_case("Cinematographer")
+            || value.eq_ignore_ascii_case("Director of Photography")
+            || value.eq_ignore_ascii_case("DirectorOfPhotography")
+        {
+            Some(Self::Cinematographer)
+        } else if value.eq_ignore_ascii_case("Producer") {
+            Some(Self::Producer)
+        } else {
+            None
+        }
+    }
+}
+
+/// One credited person. A missing `id` means the name renders without a link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewMember {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+/// One non-empty credits row for the detail header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewCredit {
+    pub role: CrewRole,
+    pub members: Vec<CrewMember>,
+}
+
+/// Bounded external-input limits for the credits line.
+const MAX_PEOPLE_SCAN: usize = 200;
+const MAX_CREDITS_PER_ROLE: usize = 4;
+const MAX_CREDIT_NAME_CHARS: usize = 80;
+const MAX_PERSON_ID_BYTES: usize = 128;
+
+/// Extracts the compact crew credit rows from an item's people list, in display order.
+/// People without a usable name and duplicate entries are skipped, and every row is bounded.
+pub fn crew_credits(people: Option<&[BaseItemPerson]>) -> Vec<CrewCredit> {
+    let Some(people) = people else {
+        return Vec::new();
+    };
+    let people = people
+        .get(..people.len().min(MAX_PEOPLE_SCAN))
+        .unwrap_or(people);
+    let mut rows = Vec::with_capacity(CrewRole::ALL.len());
+    for role in CrewRole::ALL {
+        let mut members: Vec<CrewMember> = Vec::new();
+        for person in people {
+            let Some(person_type) = person.person_type.as_deref() else {
+                continue;
+            };
+            if CrewRole::from_person_type(person_type) != Some(role) {
+                continue;
+            }
+            let Some(name) = person
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let name = truncate(name, MAX_CREDIT_NAME_CHARS);
+            let id = credit_id(person.id.as_deref());
+            if members.iter().any(|member| {
+                member.id.is_some() && member.id == id || member.name.eq_ignore_ascii_case(&name)
+            }) {
+                continue;
+            }
+            members.push(CrewMember { id, name });
+            if members.len() >= MAX_CREDITS_PER_ROLE {
+                break;
+            }
+        }
+        if !members.is_empty() {
+            rows.push(CrewCredit { role, members });
+        }
+    }
+    rows
+}
+
+fn credit_id(id: Option<&str>) -> Option<String> {
+    let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+    if id.len() > MAX_PERSON_ID_BYTES || id.chars().any(char::is_control) {
+        return None;
+    }
+    Some(id.to_owned())
 }
 
 /// The single activation produced by drawing these sections.
@@ -182,7 +303,7 @@ mod tests {
         without_current_item,
     };
     use egui::{Pos2, RawInput, Rect, Shape, Vec2};
-    use jellyfin_api::BaseItemDto;
+    use jellyfin_api::{BaseItemDto, BaseItemPerson};
 
     fn item(id: &str, name: &str, item_type: Option<&str>) -> BaseItemDto {
         serde_json::from_value(serde_json::json!({
@@ -287,5 +408,137 @@ mod tests {
         assert!(!contains_text(&output, "More like this"));
         assert!(contains_text(&output, "Ada Vale"));
         assert!(contains_text(&output, "Lead"));
+    }
+
+    fn crew_person(id: Option<&str>, name: &str, person_type: &str) -> BaseItemPerson {
+        BaseItemPerson {
+            id: id.map(str::to_owned),
+            name: Some(name.to_owned()),
+            role: None,
+            person_type: Some(person_type.to_owned()),
+            primary_image_tag: None,
+        }
+    }
+
+    #[test]
+    fn crew_credits_extract_roles_in_display_order_and_keep_ids() {
+        let people = [
+            crew_person(Some("p-producer"), "Mira Stone", "Producer"),
+            crew_person(None, "Una Credit", "Actor"),
+            crew_person(Some("p-dir"), "Ada Vale", "Director"),
+            crew_person(Some("p-writer"), "Noah Reed", "Writer"),
+            crew_person(Some("p-dop"), "Iris Chen", "Director of Photography"),
+            crew_person(Some("p-cine"), "Theo Park", "Cinematographer"),
+            crew_person(Some("p-prod2"), "Mira Stone", "Producer"),
+        ];
+
+        let rows = super::crew_credits(Some(&people));
+        assert_eq!(
+            rows.iter().map(|row| row.role).collect::<Vec<_>>(),
+            vec![
+                super::CrewRole::Director,
+                super::CrewRole::Writer,
+                super::CrewRole::Cinematographer,
+                super::CrewRole::Producer,
+            ]
+        );
+        assert_eq!(rows[0].role.label(), "Directed by");
+        assert_eq!(rows[1].role.label(), "Written by");
+        assert_eq!(rows[2].role.label(), "Cinematography");
+        assert_eq!(rows[3].role.label(), "Produced by");
+        assert_eq!(rows[0].members[0].name, "Ada Vale");
+        assert_eq!(rows[0].members[0].id.as_deref(), Some("p-dir"));
+        assert_eq!(
+            rows[2]
+                .members
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Iris Chen", "Theo Park"]
+        );
+        assert_eq!(rows[3].members.len(), 1, "duplicate producer is dropped");
+    }
+
+    #[test]
+    fn crew_credits_drop_blank_names_and_missing_ids_and_omit_empty_rows() {
+        let people = [
+            crew_person(Some(" "), "  ", "Director"),
+            crew_person(Some(""), "Grace Bell", "Writer"),
+            crew_person(None, "Grace Bell", "Writer"),
+            crew_person(Some(&"x".repeat(200)), "Long Id", "Producer"),
+            crew_person(Some("p-ok"), "  Nora Fields  ", "Director"),
+        ];
+        let rows = super::crew_credits(Some(&people));
+
+        assert_eq!(
+            rows.iter().map(|row| row.role).collect::<Vec<_>>(),
+            vec![
+                super::CrewRole::Director,
+                super::CrewRole::Writer,
+                super::CrewRole::Producer,
+            ]
+        );
+        assert_eq!(rows[0].members[0].name, "Nora Fields");
+        assert_eq!(rows[0].members[0].id.as_deref(), Some("p-ok"));
+        assert_eq!(rows[1].members.len(), 1);
+        assert_eq!(rows[1].members[0].id, None);
+        assert_eq!(rows[2].members[0].name, "Long Id");
+        assert_eq!(rows[2].members[0].id, None, "oversized id is not clickable");
+        assert!(super::crew_credits(None).is_empty());
+    }
+
+    #[test]
+    fn crew_credits_are_bounded_per_role() {
+        let people: Vec<_> = (0..20)
+            .map(|index| {
+                crew_person(
+                    Some(&format!("p-{index}")),
+                    &format!("Director {index}"),
+                    "Director",
+                )
+            })
+            .collect();
+        let rows = super::crew_credits(Some(&people));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].members.len(), 4);
+    }
+
+    #[test]
+    fn cast_and_credits_draw_headlessly_in_every_theme() {
+        use kattri_settings::ThemePreset;
+
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            let colors = crate::theme::palette_for(preset);
+            let context = egui::Context::default();
+            let mut output = context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw(
+                        ui,
+                        &[CastPerson {
+                            id: Some("person-1".into()),
+                            name: "Ada Vale".into(),
+                            role: Some("Lead".into()),
+                            primary_image_tag: None,
+                        }],
+                        &[],
+                        &[],
+                        "current-item",
+                        &std::collections::HashMap::new(),
+                        &mut Vec::new(),
+                    );
+                    ui.label(egui::RichText::new("Directed by").color(colors.muted));
+                },
+            );
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty(), "{preset:?}");
+        }
     }
 }

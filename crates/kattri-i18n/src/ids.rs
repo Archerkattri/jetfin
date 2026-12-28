@@ -60,6 +60,11 @@ pub const SHELL_BRAND_NAME: &str = "shell.brand.name";
 pub const SHELL_BUTTON_BACK_TO_PROFILES: &str = "shell.button.back_to_profiles";
 pub const SHELL_BUTTON_BACK_TO_ADMIN: &str = "shell.button.back_to_admin";
 pub const CONNECT_SAVED_SERVERS: &str = "connect.saved_servers";
+pub const CONNECT_SAVED_ACTION: &str = "connect.saved_action";
+pub const CONNECT_HEADING: &str = "connect.heading";
+pub const CONNECT_SUBTITLE: &str = "connect.subtitle";
+pub const CONNECT_HTTP_NOTE: &str = "connect.http_note";
+pub const CONNECT_SERVERS_TAB: &str = "connect.servers_tab";
 pub const CONNECT_HINT_SERVER_ADDRESS: &str = "connect.hint.server_address";
 pub const SHELL_SERVER_VERSION_UNKNOWN: &str = "shell.server.version_unknown";
 pub const SERVER_COMPAT_TESTED: &str = "server.compat.tested";
@@ -1118,6 +1123,11 @@ pub const ALL: &[&str] = &[
     SHELL_BUTTON_BACK_TO_PROFILES,
     SHELL_BUTTON_BACK_TO_ADMIN,
     CONNECT_SAVED_SERVERS,
+    CONNECT_SAVED_ACTION,
+    CONNECT_HEADING,
+    CONNECT_SUBTITLE,
+    CONNECT_HTTP_NOTE,
+    CONNECT_SERVERS_TAB,
     CONNECT_HINT_SERVER_ADDRESS,
     SHELL_SERVER_VERSION_UNKNOWN,
     SERVER_COMPAT_TESTED,

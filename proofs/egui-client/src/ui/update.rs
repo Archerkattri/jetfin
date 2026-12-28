@@ -95,7 +95,17 @@ pub(crate) fn status_line(status: &UpdateStatus) -> Option<String> {
 
 /// Draw the GitHub Releases check/install controls, last update result, and rollback button.
 pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
-    if ui.button(ui_text(ids::RELEASE_CHECK_BUTTON)).clicked() {
+    let installing = matches!(
+        app.update.release_install,
+        ReleaseInstallStatus::Installing { .. }
+    );
+    if ui
+        .add_enabled(
+            !installing,
+            egui::Button::new(ui_text(ids::RELEASE_CHECK_BUTTON)),
+        )
+        .clicked()
+    {
         app.check_releases();
     }
     ui.add_space(4.0);
@@ -141,10 +151,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ui.horizontal(|ui| {
                 if download_url.is_some()
                     && sha256_url.is_some()
-                    && !matches!(
-                        app.update.release_install,
-                        ReleaseInstallStatus::Installing { .. }
-                    )
+                    && !installing
                     && ui.button("Update now").clicked()
                 {
                     install_clicked = true;
@@ -374,10 +381,19 @@ mod tests {
     use kattri_settings::ThemePreset;
 
     fn render_update_panel(context: &egui::Context, app: &mut KattriApp) -> egui::FullOutput {
+        render_with_events(context, app, Vec::new())
+    }
+
+    fn render_with_events(
+        context: &egui::Context,
+        app: &mut KattriApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         context.enable_accesskit();
         let colors = palette_for(ThemePreset::JellyfinDark);
         let mut output = context.run_ui(
             egui::RawInput {
+                events,
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(800.0, 400.0),
@@ -400,6 +416,59 @@ mod tests {
                     node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
                 })
             })
+    }
+
+    #[test]
+    fn update_buttons_dispatch_and_preserve_an_active_install() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let click = |app: &mut KattriApp, label: &str| {
+            let output = render_update_panel(&ctx, app);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then(|| n.bounds()).flatten())
+                .expect("visible button");
+            let pos = egui::pos2(
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            );
+            for pressed in [true, false] {
+                render_with_events(
+                    &ctx,
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, "Check for updates");
+        assert_eq!(app.update.release_request_id, 1);
+        let version = "2.0.0".to_owned();
+        let url = "https://github.com/Archerkattri/jetfin/releases/download/v2.0.0/Jetfin.msi";
+        app.update.release_check = ReleaseCheckStatus::Newer {
+            version: version.clone(),
+            download_url: Some(url.to_owned()),
+            sha256_url: Some(format!("{url}.sha256")),
+        };
+        click(&mut app, "Update now");
+        assert_eq!(app.update.release_install_request_id, 1);
+        app.update.release_install = ReleaseInstallStatus::Installing { version };
+        click(&mut app, "Check for updates");
+        app.check_releases();
+        assert_eq!(app.update.release_request_id, 1);
+        assert!(matches!(
+            app.update.release_check,
+            ReleaseCheckStatus::Newer { .. }
+        ));
     }
 
     #[test]

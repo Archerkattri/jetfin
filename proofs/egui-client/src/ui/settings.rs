@@ -33,6 +33,7 @@ use crate::ui::settings_input;
 use crate::ui::settings_media;
 
 const STATE_ID: &str = "kattri_settings_page_state";
+const REVEAL_PARENTAL: &str = "settings_reveal_parental";
 const LIST_KEYS: [NavAction; 3] = [NavAction::Up, NavAction::Down, NavAction::Select];
 const ARROW_KEYS: [NavAction; 4] = [
     NavAction::Up,
@@ -55,6 +56,10 @@ pub(crate) enum SettingsSection {
     Input,
     About,
 }
+
+#[cfg(test)]
+#[path = "film.rs"]
+mod film;
 
 impl SettingsSection {
     /// Display and focus order. Keep this in the order M1-19 names the categories.
@@ -356,6 +361,17 @@ fn activate_gamepad_focus(ctx: &egui::Context, actions: &mut Vec<NavAction>) {
     }
 }
 
+pub(super) fn request_open_parental(ctx: &egui::Context) {
+    save_state(
+        ctx,
+        SettingsPageState {
+            open: Some(SettingsSection::General),
+            ..SettingsPageState::default()
+        },
+    );
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(REVEAL_PARENTAL), true));
+}
+
 fn load_state(ctx: &egui::Context) -> SettingsPageState {
     ctx.data(|data| data.get_temp::<SettingsPageState>(egui::Id::unique(STATE_ID)))
         .unwrap_or_default()
@@ -463,7 +479,8 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     let width = ui.available_width().min(560.0);
     // One grouped list: rows share a rounded card and are split by hairlines.
     egui::Frame::new()
-        .fill(colors.panel)
+        .fill(colors.surface())
+        .stroke(colors.rim())
         .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
         .show(ui, |ui| {
             ui.set_width(width);
@@ -687,7 +704,8 @@ pub(super) fn finish_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette, bef
 /// A filled, rounded card that groups a page's controls, like the settings list.
 pub(super) fn settings_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(crate::theme::palette().panel)
+        .fill(crate::theme::palette().surface())
+        .stroke(crate::theme::palette().rim())
         .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
         .inner_margin(egui::Margin::symmetric(20, 16))
         .show(ui, |ui| {
@@ -1318,7 +1336,14 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     ui.add_space(12.0);
     diagnostics_section(ui, app, colors);
     ui.add_space(12.0);
-    super::settings_parental::show(ui, app, colors);
+    let parental = ui.scope(|ui| super::settings_parental::show(ui, app, colors));
+    if ui
+        .ctx()
+        .data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(REVEAL_PARENTAL)))
+        .unwrap_or(false)
+    {
+        parental.response.scroll_to_me(Some(egui::Align::Min));
+    }
     finish_page(ui, app, colors, &before);
 }
 
@@ -1901,8 +1926,8 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                             let use_btn = egui::Button::new(
                                 RichText::new("Use suggested").size(11.5).color(colors.text),
                             )
-                            .fill(colors.panel)
-                            .stroke(egui::Stroke::new(1.0, colors.divider))
+                            .fill(colors.surface())
+                            .stroke(colors.rim())
                             .corner_radius(egui::CornerRadius::same(10));
                             if ui
                                 .add(use_btn)

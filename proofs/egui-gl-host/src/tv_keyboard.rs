@@ -55,6 +55,8 @@ pub struct TvKeyboard {
     shifted: bool,
     row: usize,
     column: usize,
+    key_rects: Vec<(egui::Rect, usize, usize)>,
+    pressed_key: Option<(usize, usize)>,
 }
 
 impl TvKeyboard {
@@ -120,8 +122,39 @@ impl TvKeyboard {
         vertical_form: bool,
     ) {
         self.open &= editing;
+        if !self.open {
+            self.pressed_key = None;
+            self.key_rects.clear();
+        }
         let mut output = Vec::with_capacity(input.events.len());
-        for event in std::mem::take(&mut input.events) {
+        for mut event in std::mem::take(&mut input.events) {
+            // Consume dock taps before egui moves focus away from the editor.
+            if self.open
+                && let egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    ..
+                } = &event
+            {
+                let hit = self
+                    .key_rects
+                    .iter()
+                    .find(|(rect, _, _)| rect.contains(*pos))
+                    .map(|&(_, row, column)| (row, column));
+                if *pressed {
+                    self.pressed_key = hit;
+                    if hit.is_some() {
+                        continue;
+                    }
+                } else if let Some(start) = self.pressed_key.take() {
+                    if hit != Some(start) {
+                        continue;
+                    }
+                    (self.row, self.column) = start;
+                    event = key_event(egui::Key::Enter);
+                }
+            }
             let egui::Event::Key {
                 key,
                 pressed: true,
@@ -173,7 +206,8 @@ impl TvKeyboard {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub fn show(&self, ctx: &egui::Context) -> egui::Rect {
+    pub fn show(&mut self, ctx: &egui::Context) -> egui::Rect {
+        self.key_rects.clear();
         if !self.open {
             return egui::Rect::NOTHING;
         }
@@ -197,7 +231,8 @@ impl TvKeyboard {
             )
             .show(ctx, |ui| {
                 let frame_response = egui::Frame::popup(ui.style())
-                    .fill(colors.panel)
+                    .fill(colors.overlay_fill())
+                    .stroke(colors.rim())
                     .inner_margin(egui::Margin::symmetric(FRAME_MARGIN_X, FRAME_MARGIN_Y))
                     .show(ui, |ui| {
                         // TV mode spacing raises interact_size.y to 36, which made every
@@ -246,11 +281,12 @@ impl TvKeyboard {
                         let selected_fg = contrast_text(colors.accent);
                         for i in 0..=KEYS.len() {
                             ui.horizontal(|ui| {
-                                for (j, label) in self.row(i).iter().enumerate() {
+                                for (j, label) in (*self.row(i)).into_iter().enumerate() {
                                     let (key_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(width, key_height),
                                         egui::Sense::hover(),
                                     );
+                                    self.key_rects.push((key_rect, i, j));
                                     let selected = (self.row, self.column) == (i, j);
                                     ui.painter().rect_filled(
                                         key_rect,
@@ -306,7 +342,7 @@ mod tests {
     #[test]
     fn open_keyboard_renders_with_reserved_space() {
         let ctx = egui::Context::default();
-        let keyboard = TvKeyboard {
+        let mut keyboard = TvKeyboard {
             open: true,
             row: 2,
             column: 3,
@@ -329,6 +365,18 @@ mod tests {
             },
         );
         output.textures_delta.clear();
+        let pos = keyboard.key_rects[0].0.center();
+        let mut input = RawInput::default();
+        for pressed in [true, false] {
+            input.events.push(Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        keyboard.input(&mut input, true, true);
+        assert_eq!(input.events, vec![Event::Text("1".into())]);
     }
 
     #[test]
@@ -352,7 +400,7 @@ mod tests {
             style.spacing.interact_size.y = 36.0;
             style.spacing.item_spacing = egui::vec2(12.0, 10.0);
         });
-        let keyboard = TvKeyboard {
+        let mut keyboard = TvKeyboard {
             open: true,
             ..Default::default()
         };
@@ -613,15 +661,17 @@ mod tests {
                           focus_downloads: bool| {
             let mut active = "";
             let mut output = ctx.run_ui(input, |root| {
-                egui::Panel::top("topbar").exact_size(64.0).show(root, |ui| {
-                    let dl = ui.button("Downloads");
-                    if focus_downloads {
-                        dl.request_focus();
-                    }
-                    if dl.has_focus() {
-                        active = "Downloads";
-                    }
-                });
+                egui::Panel::top("topbar")
+                    .exact_size(64.0)
+                    .show(root, |ui| {
+                        let dl = ui.button("Downloads");
+                        if focus_downloads {
+                            dl.request_focus();
+                        }
+                        if dl.has_focus() {
+                            active = "Downloads";
+                        }
+                    });
                 egui::CentralPanel::default().show(root, |ui| {
                     let saved = ui.button("Home Server");
                     if saved.has_focus() {
@@ -736,6 +786,9 @@ mod tests {
             ctx.egui_wants_keyboard_input(),
             true,
         );
-        assert!(keyboard.open, "Select on focused editor must open TV keyboard");
+        assert!(
+            keyboard.open,
+            "Select on focused editor must open TV keyboard"
+        );
     }
 }

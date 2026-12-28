@@ -43,6 +43,7 @@ pub mod system_time;
 mod theme_media;
 pub mod trickplay;
 pub mod websocket;
+pub mod xray;
 
 pub use admin::{
     ActivityLogEntry, ItemCounts, MAX_SCHEDULED_TASKS, ScheduledTask, ServerInfo, SessionInfo,
@@ -116,6 +117,9 @@ pub use syncplay::{
     SyncPlayStatusReportKind,
 };
 pub use theme_media::{MAX_THEME_MEDIA_ITEMS, ThemeMediaItems, ThemeMediaResult};
+pub use xray::{
+    MAX_XRAY_INFO_BYTES, MAX_XRAY_TIMELINE_BYTES, XRayInfo, XRayPerson, XRayScene, XRayTimeline,
+};
 
 use std::{
     collections::HashMap,

@@ -1259,6 +1259,15 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
                 file_idx: None,
             },
         ),
+        (XRAY_SUPPORT_KEY, WorkerCommand::CheckXRaySupport { epoch }),
+        (
+            XRAY_TIMELINE_KEY,
+            WorkerCommand::LoadXRayTimeline {
+                epoch,
+                request_id: 44,
+                item_id: "source".into(),
+            },
+        ),
         (
             MEDIA_REQUESTS_READ_KEY,
             WorkerCommand::MediaRequests {
@@ -1399,6 +1408,8 @@ fn command_name(command: &WorkerCommand) -> &'static str {
         WorkerCommand::LoadAdminUsers { .. } => "LoadAdminUsers",
         WorkerCommand::LoadMetadataManager { .. } => "LoadMetadataManager",
         WorkerCommand::MediaRequests { .. } => "MediaRequests",
+        WorkerCommand::CheckXRaySupport { .. } => "CheckXRaySupport",
+        WorkerCommand::LoadXRayTimeline { .. } => "LoadXRayTimeline",
         _ => "unclassified read-key command",
     }
 }

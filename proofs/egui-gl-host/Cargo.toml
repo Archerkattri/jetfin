@@ -37,6 +37,9 @@ tracing = "=0.1.44"
 directories = "6"
 jiff = "0.2"
 
+[dev-dependencies]
+jellyfin-egui-client = { path = "../egui-client", features = ["test-support"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "android-native-activity"] }
 jni = "0.22"

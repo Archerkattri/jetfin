@@ -492,7 +492,7 @@ fn show_server_section(
     }
 
     egui::Frame::group(ui.style())
-        .fill(colors.panel)
+        .fill(colors.surface())
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             egui::Grid::new("admin_server_identity")
@@ -537,7 +537,7 @@ fn show_libraries_section(ui: &mut Ui, libraries: &[&str], colors: Palette) {
     });
     if libraries.is_empty() {
         egui::Frame::group(ui.style())
-            .fill(colors.panel)
+            .fill(colors.surface())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("No libraries reported").color(colors.muted));
@@ -545,7 +545,7 @@ fn show_libraries_section(ui: &mut Ui, libraries: &[&str], colors: Palette) {
     } else {
         for name in libraries {
             egui::Frame::group(ui.style())
-                .fill(colors.panel)
+                .fill(colors.surface())
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(RichText::new(*name).color(colors.text));
@@ -896,7 +896,7 @@ pub(crate) fn show(
                         .color(colors.muted),
                 );
                 egui::Frame::group(ui.style())
-                    .fill(colors.panel)
+                    .fill(colors.surface())
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(RichText::new(task_summary).color(colors.text));
@@ -937,7 +937,7 @@ fn show_sessions_section(
     );
     if sessions.is_empty() {
         egui::Frame::group(ui.style())
-            .fill(colors.panel)
+            .fill(colors.surface())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("No active sessions reported").color(colors.muted));
@@ -966,7 +966,7 @@ fn show_sessions_section(
         let last_activity = nonempty(session.last_activity_date.as_deref());
 
         egui::Frame::group(ui.style())
-            .fill(colors.panel)
+            .fill(colors.surface())
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1087,7 +1087,7 @@ fn show_activity_section(ui: &mut Ui, activity: &[ActivityLogEntry], colors: Pal
         .collect();
 
     egui::Frame::group(ui.style())
-        .fill(colors.panel)
+        .fill(colors.surface())
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             if filtered.is_empty() {

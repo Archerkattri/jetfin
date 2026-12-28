@@ -15,7 +15,8 @@ use kattri_client_core::audio::gapless_audio_option;
 use kattri_client_core::cache::{BufferSettings, demuxer_options};
 use kattri_client_core::controls::{PlaybackSpeed, SeekRequest, seek_target};
 use kattri_client_core::language_memory::{
-    AudioChoice, SeriesLanguageMemory, SubtitleChoice, TrackLanguage,
+    AudioChoice, AudioTrackCandidate, SeriesLanguageMemory, SubtitleChoice, TrackLanguage,
+    choose_default_audio_fallback,
 };
 use kattri_client_core::media_info::{MediaInfo, MediaInput};
 use kattri_client_core::media_info_mpv::media_input_from_mpv;
@@ -286,6 +287,79 @@ fn local_file_layout_options(
         .into_iter()
         .chain(subtitle_layout_options(subtitles))
         .collect()
+}
+
+/// Only values used by audio_filter_options belong in the per-frame comparison.
+/// Invalid band counts are treated as flat by that builder.
+#[derive(PartialEq)]
+struct AudioFilterKey {
+    gains: Option<[f32; kattri_settings::EQUALIZER_BANDS]>,
+    normalize: bool,
+    target: i32,
+    compress: bool,
+    pitch: bool,
+}
+
+impl From<&AudioSettings> for AudioFilterKey {
+    fn from(audio: &AudioSettings) -> Self {
+        Self {
+            gains: audio.equalizer_gains_db.as_slice().try_into().ok(),
+            normalize: audio.loudness_normalization,
+            target: audio.loudness_target_lufs,
+            compress: audio.dynamic_range_compression,
+            pitch: audio.pitch_correction,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AudioFilterSync {
+    applied: Option<AudioFilterKey>,
+    ledger: OptionWriteLedger,
+    last_attempt: Option<Instant>,
+}
+
+impl AudioFilterSync {
+    fn sync(&mut self, queue: &impl CommandQueue, audio: &AudioSettings, now: Instant) -> bool {
+        let key = AudioFilterKey::from(audio);
+        if self.applied.as_ref() == Some(&key) {
+            return false;
+        }
+        if self
+            .last_attempt
+            .is_some_and(|at| now.duration_since(at) < AUDIO_FILTER_APPLY_GAP)
+        {
+            return true;
+        }
+        let options = match audio_filter_options(audio) {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::warn!(%error, "audio filter settings rejected by the mpv allowlist");
+                return false;
+            }
+        };
+        // A partial write invalidates the previous snapshot even if the user
+        // immediately reverts the change. Retry only the unqueued properties.
+        self.applied = None;
+        let mut retry = false;
+        for option in options {
+            let name = option.name;
+            if self.ledger.applied(name) == Some(option.value.as_str()) {
+                continue;
+            }
+            self.last_attempt = Some(now);
+            if queue.enqueue(&["set", name, &option.value]).is_ok() {
+                self.ledger.mark_applied(name, option.value);
+            } else {
+                tracing::warn!(setting = name, "audio filter write was not queued");
+                retry = true;
+            }
+        }
+        if !retry {
+            self.applied = Some(key);
+        }
+        retry
+    }
 }
 
 /// Detect a changed subtitle settings snapshot while media is open and queue the same validated
@@ -717,6 +791,11 @@ fn position_ticks_clamped(
     JellyfinTicks::from_duration(Duration::try_from_secs_f64(seconds.min(duration)).ok()?)
 }
 
+// mpv keeps pause across files. A queued stream replacement owns its own pause plan.
+fn reset_pause_after_end(paused: Option<bool>, load_pending: bool) -> bool {
+    paused != Some(false) && !load_pending
+}
+
 fn stop_reset_speed() -> f64 {
     PlaybackSpeed::Normal.multiplier()
 }
@@ -861,6 +940,7 @@ enum RememberedAudioState {
 impl RememberedAudioState {
     fn begin_apply(&mut self, has_series: bool) -> bool {
         match self {
+            Self::AppliedWithoutSeries if !has_series => false,
             Self::Pending | Self::AppliedWithoutSeries => {
                 *self = if has_series {
                     Self::Applied
@@ -1120,8 +1200,7 @@ pub(crate) struct MpvHost<'session> {
     audio_devices: Option<Vec<String>>,
     /// Last equalizer and filter values written to the player, so a settings change writes only
     /// what moved, and when (a slider drag is applied at most every [`AUDIO_FILTER_APPLY_GAP`]).
-    audio_filter_ledger: OptionWriteLedger,
-    audio_filter_applied_at: Option<Instant>,
+    audio_filters: AudioFilterSync,
     /// The subtitle settings snapshot already queued for the current file.
     subtitle_style: SubtitleStyleSync,
     capability_warning: Option<ProbeWarning>,
@@ -1239,91 +1318,96 @@ fn queue_stream_url_load<Q: StreamUrlQueue + ?Sized>(
 }
 
 impl<'session> MpvHost<'session> {
+    pub(crate) fn session(&self) -> Option<&'session MpvSession> {
+        self.session
+    }
+
+    pub(crate) fn inactive(runtime_error: Option<String>) -> Self {
+        let capability_warning = runtime_error
+            .as_ref()
+            .map(|_| ProbeWarning::RuntimeUnavailable);
+        Self {
+            session: None,
+            renderer: None,
+            media_load: MediaLoadState::default(),
+            status: runtime_error.unwrap_or_default(),
+            file_loaded: false,
+            file_loading: false,
+            first_frame_rendered: false,
+            playback_events: std::collections::VecDeque::new(),
+            active_generation: None,
+            stream_opening: StreamOpening::Idle,
+            playback_restart_seen: false,
+            subtitle_track_observation: None,
+            subtitle_delay_observation: None,
+            playback_position_observation: None,
+            playback_paused_observation: None,
+            playback_duration_observation: None,
+            playback_speed_observation: None,
+            playback_volume_observation: None,
+            playback_mute_observation: None,
+            playback_cache_observation: None,
+            subtitle_track_id: None,
+            subtitle_visibility: SubtitleVisibility::default(),
+            subtitle_delay_seconds: None,
+            controls: PlaybackControlsState::default(),
+            chapter_list_request: None,
+            screenshot_command: None,
+            screenshot_result: None,
+            controls_feedback: None,
+            sync_play_speed_locked: false,
+            track_inventory: None,
+            track_inventory_request: None,
+            track_inventory_attempts: 0,
+            track_feedback: None,
+            pending_track_selection: Vec::new(),
+            pending_subtitle_add: None,
+            reporting_enabled: true,
+            report_metadata: None,
+            report_session: None,
+            report_started_at: None,
+            report_nonzero_sent: false,
+            pending_resume_seconds: None,
+            resume_settle_deadline: None,
+            pending_post_load_paused: None,
+            pending_retry_track: None,
+            playback_seek_pending: false,
+            next_report_generation: 0,
+            report_scheduler: playback_report_scheduler(true),
+            report_actions: ReportHandoff::default(),
+            sync_controller: SubtitleSyncController::new(),
+            sync_feedback: SyncFeedback::guidance(
+                "Load media with a selectable subtitle track to sync it.",
+            ),
+            capability_snapshot_request: None,
+            media_info: MediaInfoState::default(),
+            display_match: None,
+            content_rate_request: None,
+            content_rate: None,
+            video_frame_request: None,
+            video_frame_size: None,
+            video_frame_result: None,
+            device_profile: None,
+            audio_devices: None,
+            audio_filters: AudioFilterSync::default(),
+            subtitle_style: SubtitleStyleSync::default(),
+            capability_warning,
+            gpu_identity: String::new(),
+            driver_identity: String::new(),
+            identity: None,
+            policy: PlaybackPolicyState::default(),
+            item: ItemPlaybackState::default(),
+            track_memory_events: Vec::new(),
+        }
+    }
+
     pub(crate) fn new(
-        session: Option<&'session MpvSession>,
-        runtime_error: Option<String>,
+        session: &'session MpvSession,
         provider: Arc<HostGlContextProvider>,
         repaint_proxy: EventLoopProxy<crate::HostEvent>,
         gpu_identity: String,
         driver_identity: String,
     ) -> Self {
-        let Some(session) = session else {
-            return Self {
-                session: None,
-                renderer: None,
-                media_load: MediaLoadState::default(),
-                status: runtime_error.unwrap_or_else(|| "libmpv is unavailable".into()),
-                file_loaded: false,
-                file_loading: false,
-                first_frame_rendered: false,
-                playback_events: std::collections::VecDeque::new(),
-                active_generation: None,
-                stream_opening: StreamOpening::Idle,
-                playback_restart_seen: false,
-                subtitle_track_observation: None,
-                subtitle_delay_observation: None,
-                playback_position_observation: None,
-                playback_paused_observation: None,
-                playback_duration_observation: None,
-                playback_speed_observation: None,
-                playback_volume_observation: None,
-                playback_mute_observation: None,
-                playback_cache_observation: None,
-                subtitle_track_id: None,
-                subtitle_visibility: SubtitleVisibility::default(),
-                subtitle_delay_seconds: None,
-                controls: PlaybackControlsState::default(),
-                chapter_list_request: None,
-                screenshot_command: None,
-                screenshot_result: None,
-                controls_feedback: None,
-                sync_play_speed_locked: false,
-                track_inventory: None,
-                track_inventory_request: None,
-                track_inventory_attempts: 0,
-                track_feedback: None,
-                pending_track_selection: Vec::new(),
-                pending_subtitle_add: None,
-                reporting_enabled: true,
-                report_metadata: None,
-                report_session: None,
-                report_started_at: None,
-                report_nonzero_sent: false,
-                pending_resume_seconds: None,
-                resume_settle_deadline: None,
-                pending_post_load_paused: None,
-                pending_retry_track: None,
-                playback_seek_pending: false,
-                next_report_generation: 0,
-                report_scheduler: playback_report_scheduler(true),
-                report_actions: ReportHandoff::default(),
-                sync_controller: SubtitleSyncController::new(),
-                sync_feedback: SyncFeedback::guidance(
-                    "Load media with a selectable subtitle track to sync it.",
-                ),
-                capability_snapshot_request: None,
-                media_info: MediaInfoState::default(),
-                display_match: None,
-                content_rate_request: None,
-                content_rate: None,
-                video_frame_request: None,
-                video_frame_size: None,
-                video_frame_result: None,
-                device_profile: None,
-                audio_devices: None,
-                audio_filter_ledger: OptionWriteLedger::new(),
-                audio_filter_applied_at: None,
-                subtitle_style: SubtitleStyleSync::default(),
-                capability_warning: Some(ProbeWarning::RuntimeUnavailable),
-                gpu_identity,
-                driver_identity,
-                identity: None,
-                policy: PlaybackPolicyState::default(),
-                item: ItemPlaybackState::default(),
-                track_memory_events: Vec::new(),
-            };
-        };
-
         let subtitle_track_observation = session
             .observe_property(PlaybackProperty::SubtitleTrackId)
             .ok();
@@ -1421,8 +1505,7 @@ impl<'session> MpvHost<'session> {
                     video_frame_result: None,
                     device_profile: None,
                     audio_devices: None,
-                    audio_filter_ledger: OptionWriteLedger::new(),
-                    audio_filter_applied_at: None,
+                    audio_filters: AudioFilterSync::default(),
                     subtitle_style: SubtitleStyleSync::default(),
                     capability_warning,
                     gpu_identity,
@@ -1498,8 +1581,7 @@ impl<'session> MpvHost<'session> {
             video_frame_result: None,
             device_profile: None,
             audio_devices: None,
-            audio_filter_ledger: OptionWriteLedger::new(),
-            audio_filter_applied_at: None,
+            audio_filters: AudioFilterSync::default(),
             subtitle_style: SubtitleStyleSync::default(),
             capability_warning,
             gpu_identity,
@@ -1994,10 +2076,17 @@ impl<'session> MpvHost<'session> {
                     self.pending_resume_seconds = None;
                     self.resume_settle_deadline = None;
                     self.playback_seek_pending = false;
+                    let reset_pause = reset_pause_after_end(
+                        self.controls.paused,
+                        self.media_load.pending.is_some(),
+                    );
                     self.controls.clear();
                     self.chapter_list_request = None;
                     self.controls_feedback = None;
                     self.reset_speed_after_end();
+                    if reset_pause {
+                        self.set_paused(false);
+                    }
                     self.track_inventory = None;
                     self.pending_retry_track = None;
                     self.track_inventory_request = None;
@@ -2389,36 +2478,7 @@ impl<'session> MpvHost<'session> {
         let Some(session) = self.session else {
             return false;
         };
-        let options = match audio_filter_options(audio) {
-            Ok(options) => options,
-            Err(error) => {
-                tracing::warn!(%error, "audio filter settings rejected by the mpv allowlist");
-                return false;
-            }
-        };
-        let pairs: Vec<_> = options
-            .iter()
-            .map(|option| (option.name, option.value.clone()))
-            .collect();
-        if pairs
-            .iter()
-            .all(|(name, value)| self.audio_filter_ledger.applied(name) == Some(value.as_str()))
-        {
-            return false;
-        }
-        if let Some(at) = self.audio_filter_applied_at
-            && now.duration_since(at) < AUDIO_FILTER_APPLY_GAP
-        {
-            return true;
-        }
-        for (name, value) in self.audio_filter_ledger.changed_writes(&pairs) {
-            match session.command(&["set", name, &value]) {
-                Ok(_) => self.audio_filter_ledger.mark_applied(name, value),
-                Err(_) => tracing::warn!(setting = name, "audio filter write was not queued"),
-            }
-        }
-        self.audio_filter_applied_at = Some(now);
-        false
+        self.audio_filters.sync(session, audio, now)
     }
 
     /// The output devices from the latest capability probe, once.
@@ -2790,34 +2850,23 @@ impl<'session> MpvHost<'session> {
         self.queue_track_inventory_request();
     }
 
-    /// Apply the series' remembered audio and subtitle tracks (M2-10). Audio is applied once
-    /// per item; subtitle memory is re-evaluated when the inventory changes (for example when
-    /// external subtitles arrive later) until the viewer explicitly chooses a subtitle track.
-    /// A movie has no series, so it applies nothing. A missing match leaves the server default
-    /// in place.
+    /// Apply embedded audio fallback once, allowing a late series ID to restore its remembered
+    /// choice. Recheck subtitle memory as external tracks arrive until the viewer chooses one.
     fn apply_remembered_tracks(&mut self, session: &MpvSession) {
         let Some(inventory) = self.track_inventory.as_ref() else {
             return;
         };
-        let apply_audio = self
-            .item
-            .remembered_audio
-            .begin_apply(self.item.series_id.is_some());
+        let apply_audio = inventory.audio_tracks().next().is_some()
+            && self
+                .item
+                .remembered_audio
+                .begin_apply(self.item.series_id.is_some());
         let audio_apply = if apply_audio {
-            let audio = track_candidates(inventory, TrackKind::Audio);
-            let audio_languages: Vec<_> =
-                audio.iter().map(|(_, language)| language.clone()).collect();
-            let remembered = self.item.series_id.as_deref().and_then(|series| {
-                match self
-                    .item
-                    .language_memory
-                    .choose_audio(series, &audio_languages)
-                {
-                    AudioChoice::Track(index) => audio.get(index),
-                    AudioChoice::KeepDefault => None,
-                }
-            });
-            match remembered.map(|(choice, _)| *choice) {
+            match initial_audio_selection(
+                inventory,
+                &self.item.language_memory,
+                self.item.series_id.as_deref(),
+            ) {
                 Some(selection @ TrackSelection::Track(id))
                     if inventory.audio_selection() != TrackSelectionState::Track(id) =>
                 {
@@ -4278,6 +4327,59 @@ fn selection_matches_state(state: TrackSelectionState, selection: TrackSelection
     }
 }
 
+fn initial_audio_selection(
+    inventory: &TrackInventory,
+    memory: &SeriesLanguageMemory,
+    series: Option<&str>,
+) -> Option<TrackSelection> {
+    // A selected sidecar takes precedence even when the series ID arrives late.
+    if inventory.audio_selection() == TrackSelectionState::Disabled
+        || inventory.audio_tracks().any(|t| {
+            t.external == Some(true)
+                && (t.selected == Some(true)
+                    || inventory.audio_selection() == TrackSelectionState::Track(t.id))
+        })
+    {
+        return None;
+    }
+    if let Some(series) = series.filter(|id| memory.entry_for(id).is_some()) {
+        let languages: Vec<_> = inventory
+            .audio_tracks()
+            .map(|track| TrackLanguage::from_raw(track.language.as_deref(), track.title.as_deref()))
+            .collect();
+        if let AudioChoice::Track(index) = memory.choose_audio(series, &languages) {
+            return inventory
+                .audio_tracks()
+                .nth(index)
+                .map(|t| TrackSelection::Track(t.id));
+        }
+    }
+    // Leave mpv's choice alone when the file gives us no signal.
+    inventory.audio_tracks().nth(1)?;
+    let embedded = || {
+        inventory
+            .audio_tracks()
+            .filter(|t| t.external != Some(true))
+    };
+    let candidates: Vec<_> = embedded()
+        .map(|t| {
+            AudioTrackCandidate::from_raw(
+                t.language.as_deref(),
+                t.title.as_deref(),
+                t.default == Some(true),
+            )
+        })
+        .collect();
+    if !candidates
+        .iter()
+        .any(|t| t.is_default || t.is_commentary || t.is_dub)
+    {
+        return None;
+    }
+    let index = choose_default_audio_fallback(&candidates, None, None)?;
+    embedded().nth(index).map(|t| TrackSelection::Track(t.id))
+}
+
 fn track_candidates(
     inventory: &TrackInventory,
     kind: TrackKind,
@@ -4402,7 +4504,11 @@ pub(crate) fn playback_key_action(key: Key, shift: bool) -> Option<PlaybackKeyAc
         Key::Period => Some(PlaybackKeyAction::FrameStep { backward: false }),
         Key::PageUp => Some(PlaybackKeyAction::Chapter(ChapterStep::Next)),
         Key::PageDown => Some(PlaybackKeyAction::Chapter(ChapterStep::Previous)),
-        Key::J => Some(PlaybackKeyAction::SeekSeconds(if shift { -30 } else { -10 })),
+        Key::J => Some(PlaybackKeyAction::SeekSeconds(if shift {
+            -30
+        } else {
+            -10
+        })),
         Key::L => Some(PlaybackKeyAction::SeekSeconds(if shift { 30 } else { 10 })),
         Key::Num0 if !shift => Some(PlaybackKeyAction::JumpToPercent(0)),
         Key::Num1 if !shift => Some(PlaybackKeyAction::JumpToPercent(10)),
@@ -4644,9 +4750,10 @@ mod tests {
         use super::RememberedAudioState;
 
         let mut state = RememberedAudioState::default();
-        // First inventory before the item record: apply nothing, but stay open for the series.
+        // The first inventory can apply a fallback. Subtitle refreshes must not repeat it.
         assert!(state.begin_apply(false));
         assert_eq!(state, RememberedAudioState::AppliedWithoutSeries);
+        assert!(!state.begin_apply(false));
         assert!(state.awaiting_series());
         // The late series ID retries remembered audio exactly once.
         assert!(state.begin_apply(true));
@@ -4760,6 +4867,52 @@ mod tests {
             .find(|(kind, id, _)| secondary_track_matches(kind, *id, 2))
             .map(|(_, _, label)| *label);
         assert_eq!(label, Some("subtitle"));
+    }
+
+    #[test]
+    fn audio_fallback_skips_commentary_and_obeys_explicit_series_memory() {
+        use mpv_render_proof::{MpvTrack, MpvTrackId, TrackKind};
+        let audio = |id, language: &str, title: &str, default| MpvTrack {
+            id: MpvTrackId::new(id),
+            kind: TrackKind::Audio,
+            title: Some(title.to_owned()),
+            language: Some(language.to_owned()),
+            default: Some(default),
+            codec: None,
+            decoder: None,
+            selected: None,
+            external: None,
+            forced: None,
+            visual_impaired: None,
+            hearing_impaired: None,
+            channels: None,
+            sample_rate_hz: None,
+        };
+        let inventory = TrackInventory::from_tracks(vec![
+            audio(7, "eng", "Commentary", true),
+            audio(9, "jpn", "Original", false),
+            audio(12, "nld", "Main", true),
+        ]);
+        let mut memory = super::SeriesLanguageMemory::default();
+        let series = Some("11111111111111111111111111111111");
+        assert_eq!(
+            super::initial_audio_selection(&inventory, &memory, series),
+            Some(TrackSelection::Track(MpvTrackId::new(12)))
+        );
+        memory.record_audio(series, &TrackLanguage::from_raw(Some("ja"), None));
+        assert_eq!(
+            super::initial_audio_selection(&inventory, &memory, series),
+            Some(TrackSelection::Track(MpvTrackId::new(9)))
+        );
+        let mut external = audio(15, "eng", "Separate audio", false);
+        external.external = Some(true);
+        external.selected = Some(true);
+        let inventory =
+            TrackInventory::from_tracks(vec![audio(9, "jpn", "Original", true), external]);
+        assert_eq!(
+            super::initial_audio_selection(&inventory, &memory, series),
+            None
+        );
     }
 
     #[test]
@@ -5188,6 +5341,16 @@ mod tests {
     }
 
     #[test]
+    fn ending_paused_playback_resets_pause_unless_another_load_is_pending() {
+        assert!(super::reset_pause_after_end(Some(true), false));
+        assert!(super::reset_pause_after_end(None, false));
+        assert!(!super::reset_pause_after_end(Some(false), false));
+        for paused in [Some(true), Some(false), None] {
+            assert!(!super::reset_pause_after_end(paused, true));
+        }
+    }
+
+    #[test]
     fn playback_end_reset_uses_normal_speed() {
         assert_eq!(stop_reset_speed(), 1.0);
     }
@@ -5428,6 +5591,29 @@ mod reselect_queue_tests {
                 Err(MpvError::CommandQueueFull)
             }
         }
+    }
+
+    #[test]
+    fn audio_filter_sync_retries_only_failed_options_and_handles_reverts() {
+        let mut sync = super::AudioFilterSync::default();
+        let queue = ScriptedQueue::with_script(&[true, false, true, true, false, true]);
+        let mut audio = super::AudioSettings::default();
+        let now = std::time::Instant::now();
+        let gap = super::AUDIO_FILTER_APPLY_GAP;
+        assert!(sync.sync(&queue, &audio, now));
+        assert!(sync.sync(&queue, &audio, now));
+        assert_eq!(queue.attempted().len(), 2);
+        assert!(!sync.sync(&queue, &audio, now + gap));
+        assert_eq!(queue.attempted()[2].0, queue.attempted()[1].0);
+        assert!(!sync.sync(&queue, &audio, now + gap * 2));
+        assert_eq!(queue.attempted().len(), 3);
+        audio.dynamic_range_compression = true;
+        audio.pitch_correction = !audio.pitch_correction;
+        assert!(sync.sync(&queue, &audio, now + gap * 2));
+        assert_eq!(queue.attempted().len(), 5);
+        assert!(!sync.sync(&queue, &super::AudioSettings::default(), now + gap * 3));
+        assert_eq!(queue.attempted().len(), 6);
+        assert_eq!(queue.attempted()[5].0, queue.attempted()[0].0);
     }
 
     fn observation(track: i64) -> ReselectObservation {
@@ -5833,6 +6019,23 @@ mod pre_load_tests {
             self.writes.borrow_mut().push(arguments.join(" "));
             Ok(())
         }
+    }
+
+    #[test]
+    fn audio_filter_sync_observes_equalizer_and_normalization_changes() {
+        let mut sync = super::AudioFilterSync::default();
+        let queue = RecordingQueue::default();
+        let mut audio = super::AudioSettings::default();
+        let now = std::time::Instant::now();
+        let gap = super::AUDIO_FILTER_APPLY_GAP;
+        assert!(!sync.sync(&queue, &audio, now));
+        audio.equalizer_gains_db = vec![1.0; kattri_settings::EQUALIZER_BANDS];
+        assert!(!sync.sync(&queue, &audio, now + gap));
+        audio.loudness_normalization = true;
+        assert!(!sync.sync(&queue, &audio, now + gap * 2));
+        audio.loudness_target_lufs = -18;
+        assert!(!sync.sync(&queue, &audio, now + gap * 3));
+        assert_eq!(queue.writes().len(), 5);
     }
 
     #[test]

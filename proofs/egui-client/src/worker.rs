@@ -40,6 +40,7 @@ use jellyfin_api::{
     LiveTvProgramPage, MediaSegmentType, PlayMethod, PlaybackInfoRequest, PlaybackInfoResponse,
     PlaybackRequestOverrides, PlaybackSourceRequestOptions, PlaylistEntry, PublicSystemInfo,
     QuickConnectRequest, QuickConnectStatus, Session, UserDto, UserItemDataDto, UserView,
+    XRayTimeline,
 };
 use jellyfin_playback_relay::{RelayHandle, RelayPlaybackUrl};
 use kattri_client_core::epoch::Epoch;
@@ -837,11 +838,11 @@ pub enum WorkerEvent {
         item_id: String,
         resolutions: Vec<jellyfin_api::trickplay::TrickplayInfo>,
     },
-    /// One decoded trickplay sheet as `(width, height, rgba)`, or `None` on failure.
+    /// One trickplay sheet ready for texture upload, or `None` on failure.
     TrickplayTileLoaded {
         request_id: u64,
         item_id: String,
-        image: Option<(u32, u32, Vec<u8>)>,
+        image: Option<egui::ColorImage>,
     },
     /// Remote subtitle search results for the subtitle search dialog.
     RemoteSubtitlesLoaded {
@@ -1166,6 +1167,20 @@ pub enum WorkerEvent {
         item_id: String,
         message: Option<String>,
     },
+    /// Whether the Jellyfin X-Ray plugin answered its info endpoint (`GET /XRay/Info`).
+    /// A 404 or any failure is reported as unavailable.
+    XRaySupport {
+        epoch: Epoch,
+        available: bool,
+    },
+    /// The X-Ray timeline fetched for one media source. `None` when the server answered 404
+    /// or the request failed; the player then shows no X-Ray controls.
+    XRayTimelineLoaded {
+        epoch: Epoch,
+        request_id: u64,
+        item_id: String,
+        timeline: Option<XRayTimeline>,
+    },
     /// Intro and outro segments for one item. Only sent when a skip setting is on (M2-08).
     MediaSegmentsLoaded {
         request_id: u64,
@@ -1477,6 +1492,8 @@ impl WorkerEvent {
             | Self::SimilarItemsFailed { epoch, .. }
             | Self::PlaylistItemsLoaded { epoch, .. }
             | Self::PlaylistItemsFailed { epoch, .. }
+            | Self::XRaySupport { epoch, .. }
+            | Self::XRayTimelineLoaded { epoch, .. }
             | Self::MediaSegmentsLoaded { epoch, .. }
             | Self::MediaSegmentsFailed { epoch, .. }
             | Self::AdjacentEpisodesLoaded { epoch, .. }
@@ -1876,6 +1893,16 @@ pub(crate) enum WorkerCommand {
     ListMediaSegments {
         request_id: u64,
         epoch: Epoch,
+        item_id: String,
+    },
+    /// Ask once per sign-in whether the X-Ray plugin is installed.
+    CheckXRaySupport {
+        epoch: Epoch,
+    },
+    /// Fetch the X-Ray timeline of the active media source.
+    LoadXRayTimeline {
+        epoch: Epoch,
+        request_id: u64,
         item_id: String,
     },
     RemoteSessionMessage {
@@ -2379,6 +2406,24 @@ impl ApiWorker {
     /// `SavedSignInAvailability`.
     pub(crate) fn probe_saved_sign_in(&self) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::ProbeSavedSignIn)
+    }
+
+    pub(crate) fn check_xray_support(&self, epoch: Epoch) -> Result<(), WorkerSubmitError> {
+        self.commands
+            .send(WorkerCommand::CheckXRaySupport { epoch })
+    }
+
+    pub(crate) fn load_xray_timeline(
+        &self,
+        epoch: Epoch,
+        request_id: u64,
+        item_id: String,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::LoadXRayTimeline {
+            epoch,
+            request_id,
+            item_id,
+        })
     }
 
     /// Sign in with the token saved earlier for this profile and server, if there is one.
@@ -5919,6 +5964,29 @@ async fn execute_command(
                     }
                 }
             }
+            WorkerCommand::CheckXRaySupport { epoch } => {
+                let available = match (client.as_ref(), session.as_ref()) {
+                    (Some(client), Some(session)) => {
+                        matches!(client.xray_info(session).await, Ok(Some(_)))
+                    }
+                    _ => false,
+                };
+                send_event(events, ctx, WorkerEvent::XRaySupport { epoch, available }).await;
+            }
+            WorkerCommand::LoadXRayTimeline { epoch, request_id, item_id } => {
+                let timeline = match (client.as_ref(), session.as_ref()) {
+                    (Some(client), Some(session)) => {
+                        client.xray_item(session, &item_id).await.ok().flatten()
+                    }
+                    _ => None,
+                };
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::XRayTimelineLoaded { epoch, request_id, item_id, timeline },
+                )
+                .await;
+            }
             WorkerCommand::ListEpisodes {
                 request_id,
                 epoch,
@@ -8741,7 +8809,7 @@ async fn execute_command(
             }
             WorkerCommand::LoadExternalArtwork { generation, key, url } => {
                 let is_backdrop = key.starts_with("seerr:hero:");
-                let event = match media_requests::fetch_external_artwork_sized(&url, is_backdrop)
+                let event = match media_requests.fetch_external_artwork_sized(&url, is_backdrop)
                     .await
                 {
                     Ok(bytes) => match decode_external_artwork(bytes, is_backdrop, events).await {
@@ -8888,10 +8956,11 @@ async fn run_metadata_op(
     })
 }
 
-async fn decode_metadata_thumbnail(
-    bytes: Vec<u8>,
+// Hold the permit in the blocking task even if its async caller is cancelled.
+async fn run_decoder<T: Send + 'static>(
     events: &WorkerSink,
-) -> Result<(u32, u32, Vec<u8>), ()> {
+    decode: impl FnOnce() -> Result<T, ()> + Send + 'static,
+) -> Result<T, ()> {
     let permit = events
         .decoders
         .clone()
@@ -8900,10 +8969,37 @@ async fn decode_metadata_thumbnail(
         .map_err(|_| ())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        decode_metadata_thumbnail_bytes(bytes)
+        decode()
     })
     .await
     .map_err(|_| ())?
+}
+
+fn decode_bounded_artwork(
+    bytes: Vec<u8>,
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+) -> Result<image::DynamicImage, ()> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ())?;
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
+        return Err(());
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(max_width);
+    limits.max_image_height = Some(max_height);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    reader.decode().map_err(|_| ())
+}
+
+async fn decode_metadata_thumbnail(
+    bytes: Vec<u8>,
+    events: &WorkerSink,
+) -> Result<(u32, u32, Vec<u8>), ()> {
+    run_decoder(events, move || decode_metadata_thumbnail_bytes(bytes)).await
 }
 
 /// Provider previews can be poster-sized; they are decoded with bounded limits, then shrunk
@@ -8912,24 +9008,18 @@ fn decode_metadata_thumbnail_bytes(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>)
     const MAX_SOURCE_DIMENSION: u32 = 4_000;
     const MAX_SOURCE_ALLOC: u64 = 64 * 1024 * 1024;
     const PREVIEW_DIMENSION: u32 = 240;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
-    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
-    limits.max_alloc = Some(MAX_SOURCE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(|_| ())?;
+    let decoded = decode_bounded_artwork(
+        bytes,
+        MAX_SOURCE_DIMENSION,
+        MAX_SOURCE_DIMENSION,
+        MAX_SOURCE_ALLOC,
+    )?;
     let image = if decoded.width() > PREVIEW_DIMENSION || decoded.height() > PREVIEW_DIMENSION {
         decoded.thumbnail(PREVIEW_DIMENSION, PREVIEW_DIMENSION)
     } else {
         decoded
     }
-    .to_rgba8();
+    .into_rgba8();
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return Err(());
@@ -9095,42 +9185,24 @@ fn write_subtitle_file_in(folder: &Path, name: &str, bytes: &[u8]) -> Option<Pat
 async fn decode_trickplay_sheet(
     bytes: Vec<u8>,
     events: &WorkerSink,
-) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        decode_trickplay_sheet_bytes(bytes)
-    })
-    .await
-    .map_err(|_| ())?
+) -> Result<egui::ColorImage, ()> {
+    run_decoder(events, move || decode_trickplay_sheet_bytes(bytes)).await
 }
 
-fn decode_trickplay_sheet_bytes(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
+fn decode_trickplay_sheet_bytes(bytes: Vec<u8>) -> Result<egui::ColorImage, ()> {
     const MAX_DIMENSION: u32 = 6_400;
     const MAX_ALLOC: u64 = 96 * 1024 * 1024;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DIMENSION);
-    limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.to_rgba8();
-    let (width, height) = (image.width(), image.height());
-    if width == 0 || height == 0 {
-        return Err(());
-    }
-    Ok((width, height, image.into_raw()))
+    let image = decode_bounded_artwork(bytes, MAX_DIMENSION, MAX_DIMENSION, MAX_ALLOC)?;
+    let size = [image.width() as usize, image.height() as usize];
+    crate::trickplay::sheet_bytes(size).ok_or(())?;
+    // JPEG sheets can go directly from RGB to the final texture pixels. Keep conversion
+    // under the decoder permit so the UI only has to enqueue the upload.
+    Ok(match image {
+        image::DynamicImage::ImageRgb8(rgb) => egui::ColorImage::from_rgb(size, &rgb),
+        other => crate::trickplay::sheet_image(size, &other.into_rgba8()),
+    })
 }
+
 fn decode_external_artwork_bytes(
     bytes: Vec<u8>,
     is_backdrop: bool,
@@ -9138,24 +9210,18 @@ fn decode_external_artwork_bytes(
     const MAX_INPUT_DIMENSION: u32 = 4096;
     const MAX_INPUT_ALLOC: u64 = 64 * 1024 * 1024;
     let (max_w, max_h) = if is_backdrop { (1280, 720) } else { (360, 540) };
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_INPUT_DIMENSION);
-    limits.max_image_height = Some(MAX_INPUT_DIMENSION);
-    limits.max_alloc = Some(MAX_INPUT_ALLOC);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?;
+    let image = decode_bounded_artwork(
+        bytes,
+        MAX_INPUT_DIMENSION,
+        MAX_INPUT_DIMENSION,
+        MAX_INPUT_ALLOC,
+    )?;
     let image = if image.width() > max_w || image.height() > max_h {
         image.thumbnail(max_w, max_h)
     } else {
         image
     };
-    let rgba = image.to_rgba8();
+    let rgba = image.into_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     if width == 0 || height == 0 {
         return Err(());
@@ -9168,41 +9234,14 @@ async fn decode_external_artwork(
     is_backdrop: bool,
     events: &WorkerSink,
 ) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    run_decoder(events, move || {
         decode_external_artwork_bytes(bytes, is_backdrop)
     })
     .await
-    .map_err(|_| ())?
 }
 
-async fn decode_artwork(
-    bytes: Vec<u8>,
-    person: bool,
-    events: &WorkerSink,
-) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        if person {
-            decode_person_artwork(bytes)
-        } else {
-            decode_primary_artwork(bytes)
-        }
-    })
-    .await
-    .map_err(|_| ())?
+async fn decode_artwork(bytes: Vec<u8>, events: &WorkerSink) -> Result<(u32, u32, Vec<u8>), ()> {
+    run_decoder(events, move || decode_primary_artwork(bytes)).await
 }
 
 /// Backdrops fill the hero and the detail header, so they get larger limits than card
@@ -9212,14 +9251,7 @@ async fn decode_backdrop(
     events: &WorkerSink,
     ambient: bool,
 ) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    run_decoder(events, move || {
         if ambient {
             decode_ambient_backdrop_artwork(bytes)
         } else {
@@ -9227,42 +9259,19 @@ async fn decode_backdrop(
         }
     })
     .await
-    .map_err(|_| ())?
 }
 
 async fn decode_live_tv_logo(
     bytes: Vec<u8>,
     events: &WorkerSink,
 ) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        decode_live_tv_logo_image(bytes)
-    })
-    .await
-    .map_err(|_| ())?
+    run_decoder(events, move || decode_live_tv_logo_image(bytes)).await
 }
 
 // Logos are requested at 640x240 and drawn inside roughly 340x96 pt, so they get
 // logo-sized bounds instead of the backdrop decoder's 3840x2160 cap.
 async fn decode_logo(bytes: Vec<u8>, events: &WorkerSink) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        decode_logo_artwork(bytes)
-    })
-    .await
-    .map_err(|_| ())?
+    run_decoder(events, move || decode_logo_artwork(bytes)).await
 }
 
 async fn decode_photo_image(
@@ -9272,16 +9281,9 @@ async fn decode_photo_image(
     visible: bool,
     events: &WorkerSink,
 ) -> Result<(u32, u32, Vec<u8>), ()> {
-    let permit = events
-        .decoders
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| ())?;
     #[cfg(feature = "photo-counters")]
     let counters = events.photo_decode_counters.clone();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    run_decoder(events, move || {
         #[cfg(feature = "photo-counters")]
         {
             decode_photo_image_bytes_counted(bytes, full_size, photo_index, visible, &counters)
@@ -9293,7 +9295,6 @@ async fn decode_photo_image(
         }
     })
     .await
-    .map_err(|_| ())?
 }
 
 #[cfg(feature = "photo-counters")]
@@ -9334,7 +9335,7 @@ fn decode_photo_image_bytes(bytes: Vec<u8>, full_size: bool) -> Result<(u32, u32
     let orientation = decoder.orientation().map_err(|_| ())?;
     let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| ())?;
     decoded.apply_orientation(orientation);
-    let image = decoded.to_rgba8();
+    let image = decoded.into_rgba8();
     let (width, height) = (image.width(), image.height());
     let rgba = image.into_raw();
     let expected_len = usize::try_from(width)
@@ -9360,18 +9361,7 @@ fn decode_photo_image_bytes(bytes: Vec<u8>, full_size: bool) -> Result<(u32, u32
 
 fn decode_live_tv_logo_image(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
     const MAX_DECODED_BYTES: usize = 1024 * 1024;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(128);
-    limits.max_image_height = Some(128);
-    limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.to_rgba8();
+    let image = decode_bounded_artwork(bytes, 128, 128, MAX_DECODED_BYTES as u64)?.into_rgba8();
     let (width, height) = (image.width(), image.height());
     let decoded_len = usize::try_from(width)
         .ok()
@@ -9394,18 +9384,12 @@ fn decode_logo_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
     const MAX_DECODE_ALLOC: u64 = 16 * 1024 * 1024;
     const TARGET_WIDTH: u32 = 640;
     const TARGET_HEIGHT: u32 = 240;
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
-    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(|_| ())?;
+    let decoded = decode_bounded_artwork(
+        bytes,
+        MAX_DECODE_DIMENSION,
+        MAX_DECODE_DIMENSION,
+        MAX_DECODE_ALLOC,
+    )?;
     // A server that ignored the requested size still yields a logo-sized texture.
     let image = if decoded.width() > TARGET_WIDTH || decoded.height() > TARGET_HEIGHT {
         decoded.resize(
@@ -9416,7 +9400,7 @@ fn decode_logo_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
     } else {
         decoded
     }
-    .to_rgba8();
+    .into_rgba8();
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return Err(());
@@ -9425,18 +9409,7 @@ fn decode_logo_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
 }
 
 fn decode_primary_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(512);
-    limits.max_image_height = Some(768);
-    limits.max_alloc = Some(8 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.to_rgba8();
+    let image = decode_bounded_artwork(bytes, 512, 768, 8 * 1024 * 1024)?.into_rgba8();
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return Err(());
@@ -9445,18 +9418,13 @@ fn decode_primary_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
 }
 
 fn decode_backdrop_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(BACKDROP_MAX_WIDTH);
-    limits.max_image_height = Some(BACKDROP_MAX_HEIGHT);
-    limits.max_alloc = Some(u64::from(BACKDROP_MAX_WIDTH) * u64::from(BACKDROP_MAX_HEIGHT) * 4);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.to_rgba8();
+    let image = decode_bounded_artwork(
+        bytes,
+        BACKDROP_MAX_WIDTH,
+        BACKDROP_MAX_HEIGHT,
+        u64::from(BACKDROP_MAX_WIDTH) * u64::from(BACKDROP_MAX_HEIGHT) * 4,
+    )?
+    .into_rgba8();
     let (width, height) = (image.width(), image.height());
     if width == 0 || height == 0 {
         return Err(());
@@ -9473,7 +9441,7 @@ fn decode_ambient_backdrop_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>)
     } else {
         image
     }
-    .to_rgba8();
+    .into_rgba8();
     let image = image::imageops::blur(&image, 6.0);
     Ok((image.width(), image.height(), image.into_raw()))
 }
@@ -9520,27 +9488,6 @@ mod ambient_backdrop_tests {
     }
 }
 
-fn decode_person_artwork(bytes: Vec<u8>) -> Result<(u32, u32, Vec<u8>), ()> {
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|_| ())?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Err(());
-    }
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(512);
-    limits.max_image_height = Some(768);
-    limits.max_alloc = Some(8 * 1024 * 1024);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.to_rgba8();
-    let (width, height) = (image.width(), image.height());
-    if width == 0 || height == 0 {
-        return Err(());
-    }
-    Ok((width, height, image.into_raw()))
-}
-
 async fn start_person_artwork_load(
     request_id: u64,
     name: String,
@@ -9557,7 +9504,7 @@ async fn start_person_artwork_load(
 
     let result = (client.get_person_image(&session, &name, tag.as_deref())).await;
     match result {
-        Ok(bytes) => match decode_artwork(bytes, true, &events).await {
+        Ok(bytes) => match decode_artwork(bytes, &events).await {
             Ok((width, height, rgba)) => {
                 send_event(
                     &events,
@@ -9630,7 +9577,7 @@ async fn start_primary_artwork_load(
         ),
     };
     match result {
-        Ok(bytes) => match decode_artwork(bytes, false, &events).await {
+        Ok(bytes) => match decode_artwork(bytes, &events).await {
             Ok((width, height, rgba)) => {
                 send_event(
                     &events,
@@ -11521,6 +11468,32 @@ mod artwork_decode_tests {
     };
 
     #[test]
+    fn trickplay_worker_preserves_jpeg_and_translucent_png_pixels() {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode(&[32, 96, 160, 220, 180, 40], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                &[32, 96, 160, 128, 220, 180, 40, 0],
+                2,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        for encoded in [jpeg, png] {
+            let reference = image::load_from_memory(&encoded).unwrap().into_rgba8();
+            let actual = super::decode_trickplay_sheet_bytes(encoded).unwrap();
+            assert_eq!(
+                actual,
+                egui::ColorImage::from_rgba_unmultiplied([2, 1], &reference)
+            );
+        }
+        assert!(super::decode_trickplay_sheet_bytes(vec![0; 16]).is_err());
+    }
+
+    #[test]
     fn decodes_server_jpeg_to_bounded_rgba_pixels() {
         let rgb = [32_u8, 96, 160, 220, 180, 40];
         let mut encoded = Vec::new();
@@ -11554,7 +11527,7 @@ mod artwork_decode_tests {
 
 #[cfg(test)]
 mod person_artwork_decode_tests {
-    use super::decode_person_artwork;
+    use super::decode_primary_artwork;
     use image::{
         ExtendedColorType, ImageEncoder,
         codecs::{jpeg::JpegEncoder, png::PngEncoder},
@@ -11568,7 +11541,7 @@ mod person_artwork_decode_tests {
             .encode(&pixels, 2, 1, ExtendedColorType::Rgb8)
             .expect("encode small JPEG fixture");
 
-        let (width, height, rgba) = decode_person_artwork(encoded).expect("decode JPEG");
+        let (width, height, rgba) = decode_primary_artwork(encoded).expect("decode JPEG");
         assert_eq!((width, height), (2, 1));
         assert_eq!(rgba.len(), 8);
     }
@@ -11581,7 +11554,7 @@ mod person_artwork_decode_tests {
             .write_image(&pixels, 2, 1, ExtendedColorType::Rgba8)
             .expect("encode small PNG fixture");
 
-        let (width, height, rgba) = decode_person_artwork(encoded).expect("decode PNG");
+        let (width, height, rgba) = decode_primary_artwork(encoded).expect("decode PNG");
         assert_eq!((width, height), (2, 1));
         assert_eq!(rgba.len(), 8);
     }
@@ -11594,7 +11567,7 @@ mod person_artwork_decode_tests {
             .write_image(&pixels, 514, 1, ExtendedColorType::Rgba8)
             .expect("encode oversized PNG fixture");
 
-        assert!(decode_person_artwork(encoded).is_err());
+        assert!(decode_primary_artwork(encoded).is_err());
     }
 }
 

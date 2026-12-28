@@ -46,6 +46,7 @@ fn populated() -> Settings {
         external_player: true,
         external_player_kind: kattri_settings::ExternalPlayerKind::Custom,
         external_player_path: Some(PathBuf::from("/opt/players/mpv")),
+        external_player_takes_mpv_options: true,
         max_streaming_bitrate: 20_000_000,
         theme_media: false,
         unknown: toml::Table::new(),

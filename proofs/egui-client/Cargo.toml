@@ -15,6 +15,7 @@ default = []
 eframe-demo = ["dep:eframe"]
 photo-counters = ["kattri-client-core/photo-counters"]
 perf-bench = []
+test-support = []
 
 [[bin]]
 name = "jellyfin-egui-client"

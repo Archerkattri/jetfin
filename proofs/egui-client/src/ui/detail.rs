@@ -76,10 +76,12 @@ impl WatchedToggle {
 }
 
 /// What the details header reports back to its caller.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailHeaderResponse {
     /// The Back pill was pressed.
     pub back: bool,
+    /// A clickable crew credit was pressed; open this person's filmography.
+    pub person_id: Option<String>,
 }
 
 /// Local presentation state for the expandable overview. It deliberately owns
@@ -202,9 +204,10 @@ impl DetailPanel {
                             ))
                             .size(16.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(colors.text),
                         )
-                        .fill(Color32::from_black_alpha(150))
+                        .fill(colors.overlay_fill())
+                        .stroke(colors.rim())
                         .corner_radius(egui::CornerRadius::same(18)),
                     )
                     .clicked();
@@ -398,8 +401,9 @@ impl DetailPanel {
                 self.show_overview_for(ui, &item.id, overview);
             });
         }
+        let person_id = show_crew_credits(ui, item, width);
         self.show_chapters_strip(ui, item, chapter_texture);
-        DetailHeaderResponse { back }
+        DetailHeaderResponse { back, person_id }
     }
 
     #[cfg(test)]
@@ -570,6 +574,76 @@ impl DetailPanel {
     }
 }
 
+/// Draws the compact, clickable crew credits line below the synopsis. Only non-empty roles are
+/// shown, and only credited people with an ID report a `person_id` when activated.
+fn show_crew_credits(ui: &mut Ui, item: &BaseItemDto, width: f32) -> Option<String> {
+    let credits = super::people::crew_credits(item.people.as_deref());
+    if credits.is_empty() {
+        return None;
+    }
+    let colors = crate::theme::active_palette();
+    let mut activated = None;
+    ui.scope(|ui| {
+        ui.set_max_width(width.min(860.0));
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            for credit in credits {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(credit.role.label())
+                                .size(13.5)
+                                .color(colors.muted),
+                        )
+                        .wrap(),
+                    );
+                    for (index, member) in credit.members.iter().enumerate() {
+                        if index > 0 {
+                            ui.label(RichText::new(",").size(13.5).color(colors.muted));
+                        }
+                        if let Some(id) = member.id.as_ref() {
+                            let response = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&member.name)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(colors.text),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if response.hovered() || response.has_focus() {
+                                let y = (response.rect.bottom() - 1.0).max(response.rect.top());
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(response.rect.left(), y),
+                                        egui::pos2(response.rect.right(), y),
+                                    ],
+                                    egui::Stroke::new(1.0, colors.accent),
+                                );
+                            }
+                            if response.clicked() {
+                                activated = Some(id.clone());
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(&member.name)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(colors.muted),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    });
+    activated
+}
+
 fn valid_external_provider_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -634,7 +708,7 @@ fn show_external_links(ui: &mut Ui, item: &BaseItemDto) {
             if ui
                 .add(
                     egui::Button::new(RichText::new(label).size(12.0))
-                        .fill(Color32::from_black_alpha(130))
+                        .fill(crate::theme::active_palette().overlay_fill())
                         .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY)),
                 )
                 .clicked()
@@ -958,8 +1032,8 @@ fn layout_overview(ui: &Ui, text: &str, width: f32) -> std::sync::Arc<egui::Gall
 #[cfg(test)]
 mod tests {
     use super::{
-        BACKDROP_MIN_USABLE_HEIGHT, DetailPanel, OVERVIEW_SEARCH_CHAR_BUDGET, WatchedToggle,
-        backdrop_height, bounded_prefix, direction, format_runtime, metadata_labels,
+        BACKDROP_MIN_USABLE_HEIGHT, DetailHeaderResponse, DetailPanel, OVERVIEW_SEARCH_CHAR_BUDGET,
+        WatchedToggle, backdrop_height, bounded_prefix, direction, format_runtime, metadata_labels,
     };
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
     use jellyfin_api::{BaseItemDto, UserItemDataDto};
@@ -1391,5 +1465,141 @@ mod tests {
         );
         assert_eq!(panel.take_requested_chapter_ticks(), Some(900_000_000));
         assert_eq!(panel.take_requested_chapter_ticks(), None);
+    }
+
+    fn credited_item() -> BaseItemDto {
+        serde_json::from_value(json!({
+            "Id": "item-credits",
+            "Name": "Credited Film",
+            "Type": "Movie",
+            "Overview": "A film with a crew.",
+            "People": [
+                { "Id": "p-dir", "Name": "Ada Vale", "Type": "Director" },
+                { "Id": "p-writer", "Name": "Noah Reed", "Type": "Writer" },
+                { "Id": "p-dop", "Name": "Iris Chen", "Type": "Director of Photography" },
+                { "Id": "", "Name": "Solo Producer", "Type": "Producer" }
+            ]
+        }))
+        .expect("credits fixture parses")
+    }
+
+    fn credits_frame(
+        context: &egui::Context,
+        panel: &mut DetailPanel,
+        item: &BaseItemDto,
+        events: Vec<Event>,
+    ) -> (egui::FullOutput, DetailHeaderResponse) {
+        let mut header = DetailHeaderResponse::default();
+        let mut output = context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 1400.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                header = panel.show(ui, item, None, |_| None, |_| {});
+            },
+        );
+        output.textures_delta.clear();
+        (output, header)
+    }
+
+    fn pointer_events(position: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(position),
+            Event::PointerButton {
+                pos: position,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn click_text(
+        context: &egui::Context,
+        panel: &mut DetailPanel,
+        item: &BaseItemDto,
+        text: &str,
+    ) -> DetailHeaderResponse {
+        let (output, _) = credits_frame(context, panel, item, Vec::new());
+        let shape = text_shape(&output, text).unwrap_or_else(|| panic!("{text} rendered"));
+        let click_pos = shape.pos + shape.galley.rect.size() / 2.0;
+        let _ = credits_frame(context, panel, item, pointer_events(click_pos, true));
+        let (_, header) = credits_frame(context, panel, item, pointer_events(click_pos, false));
+        header
+    }
+
+    #[test]
+    fn crew_credits_render_below_synopsis_and_click_opens_person_id() {
+        let item = credited_item();
+        let context = egui::Context::default();
+        let mut panel = DetailPanel::default();
+        let (output, header) = credits_frame(&context, &mut panel, &item, Vec::new());
+
+        let overview = text_shape(&output, "A film with a crew.").expect("overview rendered");
+        let directed = text_shape(&output, "Directed by").expect("director label rendered");
+        let written = text_shape(&output, "Written by").expect("writer label rendered");
+        let cinematography =
+            text_shape(&output, "Cinematography").expect("cinematography label rendered");
+        let produced = text_shape(&output, "Produced by").expect("producer label rendered");
+        let director = text_shape(&output, "Ada Vale").expect("director name rendered");
+        assert!(director.pos.y >= directed.pos.y);
+        assert!(directed.pos.y > overview.pos.y);
+        assert!(written.pos.y > directed.pos.y);
+        assert!(cinematography.pos.y > written.pos.y);
+        assert!(produced.pos.y > cinematography.pos.y);
+        assert_eq!(header.person_id, None);
+
+        let unlinked = click_text(&context, &mut panel, &item, "Solo Producer");
+        assert_eq!(unlinked.person_id, None);
+
+        let linked = click_text(&context, &mut panel, &item, "Ada Vale");
+        assert_eq!(linked.person_id.as_deref(), Some("p-dir"));
+    }
+
+    #[test]
+    fn crew_credits_only_show_non_empty_roles() {
+        let item: BaseItemDto = serde_json::from_value(json!({
+            "Id": "item-one-role",
+            "Name": "One Role",
+            "Type": "Movie",
+            "People": [
+                { "Id": "p-dir", "Name": "Ada Vale", "Type": "Director" }
+            ]
+        }))
+        .expect("fixture parses");
+        let context = egui::Context::default();
+        let mut panel = DetailPanel::default();
+        let (output, _) = credits_frame(&context, &mut panel, &item, Vec::new());
+
+        assert!(text_shape(&output, "Directed by").is_some());
+        assert!(text_shape(&output, "Written by").is_none());
+        assert!(text_shape(&output, "Cinematography").is_none());
+        assert!(text_shape(&output, "Produced by").is_none());
+    }
+
+    #[test]
+    fn crew_credits_render_headlessly_across_themes() {
+        use kattri_settings::ThemePreset;
+
+        let item = credited_item();
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            crate::theme::set_current_preset(preset);
+            let context = egui::Context::default();
+            let mut panel = DetailPanel::default();
+            let (output, _) = credits_frame(&context, &mut panel, &item, Vec::new());
+            assert!(text_shape(&output, "Directed by").is_some(), "{preset:?}");
+            assert!(text_shape(&output, "Ada Vale").is_some(), "{preset:?}");
+            assert!(
+                text_shape(&output, "Cinematography").is_some(),
+                "{preset:?}"
+            );
+        }
+        crate::theme::set_current_preset(ThemePreset::JellyfinDark);
     }
 }

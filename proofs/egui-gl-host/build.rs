@@ -134,9 +134,10 @@ fn find_rc_exe() -> Option<PathBuf> {
     versions.sort();
     versions.reverse();
 
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86") => &["x86", "x64"][..],
-        Ok("aarch64") => &["arm64", "x64"][..],
+    // rc.exe runs on the build host. Its .res output is architecture independent.
+    let arch = match env::consts::ARCH {
+        "x86" => &["x86", "x64"][..],
+        "aarch64" => &["arm64", "x64"][..],
         _ => &["x64", "x86"][..],
     };
 

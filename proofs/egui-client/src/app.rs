@@ -20,6 +20,7 @@ use crate::ui::media_requests::{MediaRequestsAction, MediaRequestsState, Request
 use crate::ui::music::MusicAction;
 use crate::ui::playlists::{MoveDirection, PlaylistIntent, PlaylistUiState};
 use crate::ui::skip_overrides::{self, SeriesSkipRules, SkipChoice};
+use crate::ui::surprise_me::{self, SurpriseAction};
 use crate::ui::{ui_text, ui_text_args};
 use crate::worker::downloads::DownloadsState;
 use crate::worker::downloads_batch::{
@@ -114,6 +115,28 @@ const MAX_LIVE_TV_LOGO_TEXTURES: usize = 128;
 /// Cast portraits are small, but a long session across many titles would keep every one.
 const MAX_PERSON_ARTWORK_TEXTURES: usize = 48;
 const CATALOG_PAGE_SIZE: u32 = 50;
+
+fn surprise_seed(salt: u64) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    now ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+/// Result of pressing the Home Kids Mode pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KidsModeToggle {
+    TurnedOn,
+    TurnedOff,
+    NeedsParentalSetup,
+    PinRequired,
+}
+
+impl KidsModeToggle {
+    pub(crate) fn opens_parental_settings(self) -> bool {
+        matches!(self, Self::NeedsParentalSetup | Self::PinRequired)
+    }
+}
 
 /// Items asked for in one catalog page, and the size the end-of-list check compares against.
 ///
@@ -870,6 +893,86 @@ mod launch_intent_tests {
         assert!(!app.auto_play.is_pending());
         assert!(app.pending_playback.is_none());
         assert!(!app.playback_start_loading);
+    }
+
+    #[test]
+    fn locked_kids_mode_prevents_switching_viewers_and_removing_the_ceiling() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.server = Some(ServerIdentity {
+            name: "Fixture".into(),
+            version: None,
+            id: None,
+        });
+        app.settings.settings_mut().parental.max_rating = Some(10);
+        app.settings.settings_mut().parental.pin_record = "invalid-record".into();
+        assert!(!app.can_switch_viewer(&ctx));
+        app.switch_viewer(&ctx);
+        assert!(app.server.is_some());
+        assert!(matches!(
+            app.toggle_kids_mode(&ctx),
+            super::KidsModeToggle::PinRequired
+        ));
+        assert_eq!(app.browse_rating_ceiling(&ctx), Some(10));
+    }
+
+    #[test]
+    fn xray_discards_stale_sessions_and_superseded_playback() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let (worker, events) = ApiWorker::with_event_sender_for_test();
+        app.worker = Some(worker);
+        app.session_epoch = app.session_epoch.next();
+        let old_epoch = app.session_epoch;
+        app.session_epoch = old_epoch.next();
+        app.xray_request = Some(42);
+        for (epoch, request_id) in [(old_epoch, 42), (app.session_epoch, 41)] {
+            events
+                .try_send(WorkerEvent::XRayTimelineLoaded {
+                    epoch,
+                    request_id,
+                    item_id: "old".into(),
+                    timeline: None,
+                })
+                .unwrap();
+            app.receive_worker_events(&ctx);
+            assert!(app.take_xray_timeline_loaded().is_none());
+            assert_eq!(app.xray_request, Some(42));
+        }
+        events
+            .try_send(WorkerEvent::XRayTimelineLoaded {
+                epoch: app.session_epoch,
+                request_id: 42,
+                item_id: "new".into(),
+                timeline: Some(Default::default()),
+            })
+            .unwrap();
+        app.receive_worker_events(&ctx);
+        assert_eq!(app.take_xray_timeline_loaded().unwrap().0, "new");
+        assert!(app.take_xray_timeline_loaded().is_none());
+    }
+
+    #[test]
+    fn switching_viewers_preserves_server_but_clears_private_session_state() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.server_url = SERVER_URL.into();
+        app.server = Some(ServerIdentity {
+            name: "Fixture".into(),
+            version: None,
+            id: None,
+        });
+        app.username = "alice".into();
+        app.password_input = Zeroizing::new("fixture".into());
+        app.sign_in_show_form = true;
+        app.user_is_admin = true;
+        crate::parental::set_run_unlock(&ctx, Some("viewer"), true);
+        app.switch_viewer(&ctx);
+        assert!(!crate::parental::run_unlocked(&ctx, Some("viewer")));
+        assert!(app.server.is_none());
+        assert_eq!(app.visible_server_preview().unwrap().name, "Fixture");
+        assert!(!app.user_is_admin && !app.sign_in_show_form);
+        assert!(app.username.is_empty() && app.password_input.is_empty());
     }
 
     #[test]
@@ -3554,6 +3657,9 @@ impl Drop for KattriApp {
 
 pub struct KattriApp {
     pub(crate) worker: Option<ApiWorker>,
+    xray_support: Option<bool>,
+    xray_request: Option<u64>,
+    xray_timeline: Option<(String, Option<jellyfin_api::XRayTimeline>)>,
     /// Download list and page state. The worker owns the jobs; this copy is what the page reads.
     pub(crate) downloads: DownloadsState,
     /// Bounded three-at-a-time dispatch for a bulk download.
@@ -3731,6 +3837,10 @@ pub struct KattriApp {
     mid_stream_recoveries: u8,
     pub(crate) browse_context: Option<BrowseContext>,
     pub(crate) home: HomeState,
+    /// Loaded-library snapshot, filters and modal state for the Surprise Me picker.
+    pub(crate) surprise_me: surprise_me::SurpriseMe,
+    /// Quick Kids Mode ceiling override, active until the PIN-protected exit succeeds.
+    pub(crate) kids_mode: bool,
     pub(crate) live_tv_channels: Vec<LiveTvChannel>,
     pub(crate) live_tv_channel_logos: HashMap<String, egui::TextureHandle>,
     live_tv_logo_queue: VecDeque<(String, String)>,
@@ -5226,9 +5336,8 @@ impl KattriApp {
     /// worker (no thread, no device-ID load), and sibling-crate tests in
     /// non-test debug builds get no worker at all. Neither path reaches
     /// `ApiWorker::new` or `device_id::load_for_process`.
-    /// `pub` under `debug_assertions` (like `setup_subtitle_handoff_test`) so
-    /// sibling crates' unit tests can use it; release builds do not contain it.
-    #[cfg(any(test, debug_assertions))]
+    /// Sibling crates opt into these fixtures for optimized tests via a dev-dependency.
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
     #[doc(hidden)]
     pub fn new_for_test(ctx: egui::Context) -> Self {
         #[cfg(test)]
@@ -5493,6 +5602,9 @@ impl KattriApp {
             .map(LinkedApp::new);
         Self {
             worker,
+            xray_support: None,
+            xray_request: None,
+            xray_timeline: None,
             connection_text: ConnectionText::from_status(&connection),
             connection,
             offline_tracker: OfflineTracker::new(),
@@ -5606,6 +5718,8 @@ impl KattriApp {
             mid_stream_recoveries: 0,
             browse_context: None,
             home: HomeState::default(),
+            surprise_me: surprise_me::SurpriseMe::default(),
+            kids_mode: false,
             live_tv_channels: Vec::new(),
             live_tv_channel_logos: HashMap::new(),
             live_tv_logo_queue: VecDeque::new(),
@@ -6509,7 +6623,7 @@ impl KattriApp {
         self.refresh_effective_subtitles();
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "test-support"))]
     #[doc(hidden)]
     pub fn setup_subtitle_handoff_test(&mut self) {
         self.playback_start_request_id = 52;
@@ -6536,7 +6650,7 @@ impl KattriApp {
         });
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, feature = "test-support"))]
     #[doc(hidden)]
     pub fn subtitle_handoff_test_selection(&self) -> Option<i32> {
         self.active_playback
@@ -8524,6 +8638,31 @@ impl KattriApp {
         }
     }
 
+    pub(crate) fn switch_viewer(&mut self, ctx: &egui::Context) {
+        let Some(server) = self.server.clone() else {
+            return;
+        };
+        if !self.can_switch_viewer(ctx) || !self.disconnect_keep_saved() {
+            return;
+        }
+        crate::ui::settings_parental::reset_viewer(ctx);
+        self.cancel_linked_handoff();
+        self.pending_launch_intent = None;
+        self.username.clear();
+        self.password_input.zeroize();
+        self.sign_in_show_form = false;
+        self.server_preview = Some((
+            self.server_url.trim().to_owned(),
+            self.allow_insecure_remote_http,
+            server,
+        ));
+    }
+
+    pub(crate) fn can_switch_viewer(&self, ctx: &egui::Context) -> bool {
+        self.settings.settings().parental.pin_record.is_empty()
+            || crate::parental::run_unlocked(ctx, self.settings.running_name())
+    }
+
     pub(crate) fn sign_in_with_saved_profile(&mut self, username: &str) {
         // Picking a profile by hand is a manual sign-in: a linked Play that
         // was waiting may open details but must never autoplay.
@@ -9185,6 +9324,7 @@ impl KattriApp {
     }
 
     fn begin_connection(&mut self, message: &str) -> u64 {
+        self.clear_xray();
         self.reset_ambient_artwork();
         self.current_user_id = None;
         // A new connection attempt starts a new session generation; results from any earlier
@@ -9272,6 +9412,8 @@ impl KattriApp {
         self.navigation.view = AppView::Home;
         self.browse_context = None;
         self.home = HomeState::default();
+        self.surprise_me = surprise_me::SurpriseMe::default();
+        self.kids_mode = false;
         self.live_tv_channels.clear();
         self.live_tv_channel_logos.clear();
         self.live_tv_logo_queue.clear();
@@ -12476,6 +12618,102 @@ impl KattriApp {
                     self.navigate_to_parent(page, tile.id, tile.name, false);
                 }
             },
+            HomeAction::OpenSurpriseMe => self.open_surprise_me(),
+            // The Home view handles this action with its egui context so the PIN run-unlock
+            // state and the Settings section request are available. This branch keeps the
+            // action total for non-UI callers.
+            HomeAction::ToggleKidsMode => {}
+        }
+    }
+
+    /// Opens the Surprise Me picker with a fresh random seed. The modal's first draw with the
+    /// active rating ceiling chooses the item.
+    pub(crate) fn open_surprise_me(&mut self) {
+        self.sync_surprise_items();
+        let seed = surprise_seed(self.next_request_id);
+        self.surprise_me.open(seed);
+    }
+
+    /// Draws the Surprise Me modal, if open, and applies its chosen action.
+    pub(crate) fn show_surprise_me(&mut self, ctx: &egui::Context, colors: crate::theme::Palette) {
+        if !self.surprise_me.is_open() {
+            return;
+        }
+        let ceiling = self.browse_rating_ceiling(ctx);
+        let action = surprise_me::show(ctx, &mut self.surprise_me, ceiling, colors);
+        self.apply_surprise_action(action);
+    }
+
+    pub(crate) fn apply_surprise_action(&mut self, action: SurpriseAction) {
+        match action {
+            SurpriseAction::None => {}
+            SurpriseAction::Close => self.surprise_me.close(),
+            SurpriseAction::Play(item_id) => {
+                self.surprise_me.close();
+                self.play_item(item_id, false);
+            }
+            SurpriseAction::OpenDetails(item_id) => {
+                self.surprise_me.close();
+                self.select_item(item_id);
+            }
+        }
+    }
+
+    fn sync_surprise_items(&mut self) {
+        let Self {
+            surprise_me,
+            items,
+            home,
+            ..
+        } = self;
+        surprise_me.record_media(items.iter());
+        surprise_me.record_media(home.media());
+    }
+
+    /// True while the running profile has a rating ceiling in effect for kids (either the
+    /// quick Kids Mode toggle or a locked parental PIN ceiling).
+    pub(crate) fn kids_mode_is_active(&self, ctx: &egui::Context) -> bool {
+        self.browse_rating_ceiling(ctx).is_some()
+    }
+
+    /// Toggles Kids Mode. Turning it on applies the configured parental ceiling; with no ceiling
+    /// configured it routes to Parental settings. Leaving a PIN-protected Kids Mode while the
+    /// profile is locked never clears the mode and routes to Parental unlock instead.
+    pub(crate) fn toggle_kids_mode(&mut self, ctx: &egui::Context) -> KidsModeToggle {
+        if self.kids_mode_is_active(ctx) {
+            let pin_protected = !self.settings.settings().parental.pin_record.is_empty();
+            if pin_protected && !crate::parental::run_unlocked(ctx, self.settings.running_name()) {
+                self.navigate_to(Page::Settings);
+                return KidsModeToggle::PinRequired;
+            }
+            self.kids_mode = false;
+            // Enabling the ceiling removed restricted rows from the local browse cache.
+            self.refresh_home();
+            KidsModeToggle::TurnedOff
+        } else {
+            let (max_rating, pin_protected) = {
+                let parental = &self.settings.settings().parental;
+                (parental.max_rating, !parental.pin_record.is_empty())
+            };
+            if max_rating.is_none() {
+                self.navigate_to(Page::Settings);
+                return KidsModeToggle::NeedsParentalSetup;
+            }
+            self.kids_mode = true;
+            if pin_protected {
+                crate::ui::settings_parental::reset_viewer(ctx);
+            }
+            self.surprise_me.close();
+            // These views can outlive Home and still contain the previous viewer's results.
+            self.clear_search(Duration::ZERO);
+            self.reset_people_detail();
+            self.catalog_selection.clear();
+            let ceiling = self.browse_rating_ceiling(ctx);
+            self.home.apply_rating_ceiling(ceiling);
+            self.items.retain(|item| {
+                crate::parental::item_is_shown(ceiling, item.official_rating.as_deref())
+            });
+            KidsModeToggle::TurnedOn
         }
     }
 
@@ -12657,9 +12895,13 @@ impl KattriApp {
     }
 
     /// The rating ceiling for browse rows of the running profile, or `None` when no ceiling
-    /// applies (no PIN, no limit, or the profile was unlocked in this run).
-    fn browse_rating_ceiling(&self, ctx: &egui::Context) -> Option<u32> {
+    /// applies (no PIN, no limit, or the profile was unlocked in this run). Kids Mode applies the
+    /// configured ceiling even after the profile was unlocked for this run.
+    pub(crate) fn browse_rating_ceiling(&self, ctx: &egui::Context) -> Option<u32> {
         let parental = &self.settings.settings().parental;
+        if self.kids_mode {
+            return parental.max_rating;
+        }
         crate::parental::running_profile_ceiling(
             ctx,
             &parental.pin_record,
@@ -12694,6 +12936,7 @@ impl KattriApp {
         }
         // Paging counts use the raw page length. Hidden items still advance the server offset.
         let page_size = page.items.len() as u32;
+        self.surprise_me.record_dtos(&page.items);
         let shown = crate::parental::shown_items(&page.items, ceiling);
         let page_start = requested_start;
         self.start_index = 0;
@@ -16374,53 +16617,39 @@ impl KattriApp {
         if requests.is_empty() {
             return;
         }
-        // Only inspect the artwork keys that are actually on screen. Building a map over every
-        // loaded card here made per-frame cost grow with page size and allocated even when all
-        // visible textures were already present.
-        #[derive(Clone, Copy, Default)]
+        // Borrow the visible keys so scanning offscreen cards never copies their IDs or tags.
+        #[derive(Default)]
         struct RequestedState {
-            present: bool,
-            loaded: bool,
+            texture: Option<egui::TextureHandle>,
             unloaded: bool,
         }
-        let mut requested: HashMap<(String, String), RequestedState> =
-            HashMap::with_capacity(requests.len());
+        let mut requested = HashMap::with_capacity(requests.len());
+        let mut states = Vec::with_capacity(requests.len());
         for (item_id, image_tag) in &requests {
             requested
-                .entry((item_id.clone(), image_tag.clone()))
-                .or_default();
+                .entry((item_id.as_str(), image_tag.as_str()))
+                .or_insert_with(|| {
+                    states.push(RequestedState::default());
+                    states.len() - 1
+                });
         }
-        let mut loaded_textures: HashMap<(String, String), egui::TextureHandle> = HashMap::new();
         for item in self.artwork_items() {
             let Some(tag) = item.primary_image_tag.as_deref() else {
                 continue;
             };
-            let key = (item.artwork_id.clone(), tag.to_owned());
-            let Some(state) = requested.get_mut(&key) else {
+            let Some(&index) = requested.get(&(item.artwork_id.as_str(), tag)) else {
                 continue;
             };
-            state.present = true;
             if let Some(texture) = item.artwork_texture.as_ref() {
-                state.loaded = true;
-                loaded_textures
-                    .entry(key)
-                    .or_insert_with(|| texture.clone());
+                states[index].texture.get_or_insert_with(|| texture.clone());
             } else {
-                state.unloaded = true;
+                states[index].unloaded = true;
             }
         }
-        // Copy an already-loaded texture to visible cards sharing the same artwork. The pass only
-        // runs when a requested key is both loaded somewhere and still missing on another card.
-        let mut shared: HashMap<(String, String), egui::TextureHandle> = HashMap::new();
-        for (key, state) in &requested {
-            if state.loaded
-                && state.unloaded
-                && let Some(texture) = loaded_textures.get(key)
-            {
-                shared.insert(key.clone(), texture.clone());
-            }
-        }
-        if !shared.is_empty() {
+        if states
+            .iter()
+            .any(|state| state.unloaded && state.texture.is_some())
+        {
             for item in self
                 .items
                 .iter_mut()
@@ -16434,28 +16663,25 @@ impl KattriApp {
                 let Some(tag) = item.primary_image_tag.as_deref() else {
                     continue;
                 };
-                if let Some(texture) = shared.get(&(item.artwork_id.clone(), tag.to_owned())) {
-                    item.artwork_texture = Some(texture.clone());
+                if let Some(&index) = requested.get(&(item.artwork_id.as_str(), tag)) {
+                    item.artwork_texture = states[index].texture.clone();
                 }
             }
         }
         let mut load_candidates = Vec::new();
-        for (item_id, image_tag) in requests {
-            let Some(state) = requested
-                .get(&(item_id.clone(), image_tag.clone()))
-                .copied()
-            else {
+        for key in &requests {
+            let Some(&index) = requested.get(&(key.0.as_str(), key.1.as_str())) else {
                 continue;
             };
-            if !state.present {
+            let state = &states[index];
+            if !state.unloaded && state.texture.is_none() {
                 continue;
             }
             self.next_artwork_access_tick = self.next_artwork_access_tick.saturating_add(1);
-            let key = (item_id, image_tag);
             self.artwork_access_ticks
                 .insert(key.clone(), self.next_artwork_access_tick);
-            if !state.loaded {
-                load_candidates.push(key);
+            if state.texture.is_none() {
+                load_candidates.push(key.clone());
             }
         }
         for key in load_candidates {
@@ -17695,6 +17921,13 @@ impl KattriApp {
 
     /// Check public GitHub Releases metadata on user request or startup.
     pub fn check_releases(&mut self) {
+        // A new check would replace the offer that owns the in-flight install status.
+        if matches!(
+            self.update.release_install,
+            crate::worker::update::ReleaseInstallStatus::Installing { .. }
+        ) {
+            return;
+        }
         let request_id = self.update.begin_release_check();
         let Some(worker) = self.worker.as_ref() else {
             self.update.release_check = crate::worker::update::ReleaseCheckStatus::Failed {
@@ -17859,6 +18092,16 @@ impl KattriApp {
         self.connection_request_id
     }
 
+    /// Settings needs the audio device list even before signing in.
+    pub fn needs_player_runtime(&self) -> bool {
+        crate::ui::has_server(&self.connection)
+            || (self.navigation.view == AppView::Library && self.navigation.page == Page::Settings)
+            || self.pending_playback.is_some()
+            || self.pending_local_playback.is_some()
+            || matches!(self.stream_launch, StreamLaunch::Ready(_))
+            || self.pending_stream_url.is_some()
+    }
+
     /// True while the single-column Connect / Sign-in form is shown.
     pub fn is_connect_screen(&self) -> bool {
         !matches!(self.connection, ConnectionStatus::Connected)
@@ -18006,7 +18249,43 @@ impl KattriApp {
         true
     }
 
+    pub fn check_xray_support(&mut self) -> Result<(), WorkerSubmitError> {
+        self.xray_support = None;
+        self.worker
+            .as_ref()
+            .ok_or(WorkerSubmitError::Stopped)?
+            .check_xray_support(self.session_epoch)
+    }
+
+    pub fn xray_support_available(&self) -> Option<bool> {
+        self.xray_support
+    }
+
+    pub fn load_xray_timeline(&mut self, item_id: String) -> Result<(), WorkerSubmitError> {
+        let request_id = self.allocate_request_id();
+        self.worker
+            .as_ref()
+            .ok_or(WorkerSubmitError::Stopped)?
+            .load_xray_timeline(self.session_epoch, request_id, item_id)?;
+        self.xray_request = Some(request_id);
+        self.xray_timeline = None;
+        Ok(())
+    }
+
+    pub fn take_xray_timeline_loaded(
+        &mut self,
+    ) -> Option<(String, Option<jellyfin_api::XRayTimeline>)> {
+        self.xray_timeline.take()
+    }
+
+    fn clear_xray(&mut self) {
+        self.xray_support = None;
+        self.xray_request = None;
+        self.xray_timeline = None;
+    }
+
     fn clear_connection(&mut self) {
+        self.clear_xray();
         self.reset_ambient_artwork();
         // End the session generation: any in-flight result from it is now stale.
         let _ = self.reduce_session(SessionEvent::SignOut);
@@ -18086,6 +18365,8 @@ impl KattriApp {
         self.navigation.view = AppView::Home;
         self.browse_context = None;
         self.home = HomeState::default();
+        self.surprise_me = surprise_me::SurpriseMe::default();
+        self.kids_mode = false;
         self.live_tv_channels.clear();
         self.live_tv_channel_logos.clear();
         self.live_tv_logo_queue.clear();
@@ -18515,6 +18796,7 @@ impl KattriApp {
                 } if self.home.is_pending(row, request_id) => {
                     self.record_network_success();
                     let ceiling = self.browse_rating_ceiling(ctx);
+                    self.surprise_me.record_dtos(&items);
                     let cards = items
                         .into_iter()
                         .map(crate::ui::home::card_from_item)
@@ -19508,6 +19790,18 @@ impl KattriApp {
                     self.dispatch_linked_sync(UserDataKind::Watched, &item_id, played);
                 }
                 WorkerEvent::DownloadsUpdated { rows, .. } => self.downloads.apply_rows(rows),
+                WorkerEvent::XRaySupport { available, .. } => self.xray_support = Some(available),
+                WorkerEvent::XRayTimelineLoaded {
+                    request_id,
+                    item_id,
+                    timeline,
+                    ..
+                } => {
+                    if self.xray_request == Some(request_id) {
+                        self.xray_request = None;
+                        self.xray_timeline = Some((item_id, timeline));
+                    }
+                }
                 WorkerEvent::MediaRequests { event } => self.apply_media_requests_event(event),
                 WorkerEvent::ExternalArtworkLoaded {
                     generation,
@@ -22580,8 +22874,8 @@ mod page_query_tests {
 #[cfg(test)]
 mod home_navigation_tests {
     use super::{
-        AppView, BrowseContext, HomeSuppressionOutcome, KattriApp, LibraryTab, Page, SaveState,
-        ServerIdentity, add_home_suppression, scoped_home_suppressions,
+        AppView, BrowseContext, HomeSuppressionOutcome, KattriApp, KidsModeToggle, LibraryTab,
+        Page, SaveState, ServerIdentity, add_home_suppression, scoped_home_suppressions,
     };
     use crate::catalog::MediaItem;
     use crate::settings_state::SettingsState;
@@ -23226,6 +23520,75 @@ mod home_navigation_tests {
             "the hide itself is kept"
         );
         cleanup(&directory, app);
+    }
+
+    #[test]
+    fn kids_mode_toggle_applies_configured_ceiling_and_routes_when_unset() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.settings.settings_mut().parental.max_rating = None;
+        app.settings.settings_mut().parental.pin_record.clear();
+
+        let outcome = app.toggle_kids_mode(&ctx);
+        assert_eq!(outcome, KidsModeToggle::NeedsParentalSetup);
+        assert!(!app.kids_mode);
+        assert_eq!(app.navigation.view, AppView::Library);
+        assert_eq!(app.navigation.page, Page::Settings);
+        assert!(!app.kids_mode_is_active(&ctx));
+
+        app.settings.settings_mut().parental.max_rating = Some(4);
+        let outcome = app.toggle_kids_mode(&ctx);
+        assert_eq!(outcome, KidsModeToggle::TurnedOn);
+        assert!(app.kids_mode);
+        assert!(app.kids_mode_is_active(&ctx));
+        assert_eq!(app.browse_rating_ceiling(&ctx), Some(4));
+
+        let outcome = app.toggle_kids_mode(&ctx);
+        assert_eq!(outcome, KidsModeToggle::TurnedOff);
+        assert!(!app.kids_mode);
+        assert_eq!(app.browse_rating_ceiling(&ctx), None);
+    }
+
+    #[test]
+    fn kids_mode_clears_previous_search_results_and_recommendations() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.settings.settings_mut().parental.max_rating = Some(4);
+        let item: jellyfin_api::BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id": "film", "Name": "Film", "Type": "Movie", "OfficialRating": "R"
+        }))
+        .unwrap();
+        app.search.results_applied(vec![item.clone()]);
+        app.similar.items.push(item.clone());
+        app.similar
+            .media
+            .push(crate::catalog::MediaItem::from_api(item));
+        assert_eq!(app.toggle_kids_mode(&ctx), KidsModeToggle::TurnedOn);
+        assert!(app.search.results.is_empty() && app.search.media.0.is_empty());
+        assert!(app.similar.items.is_empty() && app.similar.media.is_empty());
+    }
+
+    #[test]
+    fn leaving_pin_protected_kids_mode_never_bypasses_the_lock() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.settings.settings_mut().parental.max_rating = Some(4);
+        app.settings.settings_mut().parental.pin_record = "argon2id$locked".to_owned();
+        app.kids_mode = true;
+
+        let outcome = app.toggle_kids_mode(&ctx);
+        assert_eq!(outcome, KidsModeToggle::PinRequired);
+        assert!(app.kids_mode, "the protected mode must stay on");
+        assert_eq!(app.navigation.page, Page::Settings);
+        assert_eq!(app.browse_rating_ceiling(&ctx), Some(4));
+    }
+
+    #[test]
+    fn home_action_opens_surprise_me() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        assert!(!app.surprise_me.is_open());
+        app.apply_home_action(HomeAction::OpenSurpriseMe);
+        assert!(app.surprise_me.is_open());
     }
 }
 
@@ -24442,6 +24805,34 @@ mod music_queue_app_tests {
 }
 
 #[cfg(test)]
+mod player_startup_tests {
+    use super::{ConnectionStatus, KattriApp, Page};
+    use kattri_client_core::stream_url::StreamUrl;
+
+    #[test]
+    fn sign_in_can_wait_but_connected_and_standalone_playback_need_the_runtime() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        assert!(!app.needs_player_runtime());
+        app.pending_stream_url = Some(StreamUrl::parse("https://example.org/movie.mp4").unwrap());
+        assert!(app.needs_player_runtime());
+        assert!(app.take_stream_url().is_some());
+        assert!(!app.needs_player_runtime());
+        app.apply_connection_status(ConnectionStatus::LoadingItems);
+        assert!(app.needs_player_runtime());
+        app.apply_connection_status(ConnectionStatus::Connected);
+        assert!(app.needs_player_runtime());
+    }
+
+    #[test]
+    fn settings_can_probe_devices_while_signed_out() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.navigate_to(Page::Settings);
+        assert!(app.is_connect_screen());
+        assert!(app.needs_player_runtime());
+    }
+}
+
+#[cfg(test)]
 mod playback_report_feedback_tests {
     use super::{
         MAX_CONSECUTIVE_PROGRESS_REPORT_FAILURES, PendingPlaybackReport, PlaybackReportKind,
@@ -24759,6 +25150,40 @@ mod artwork_cache_tests {
                 .map(egui::TextureHandle::id),
             Some(loaded.id())
         );
+    }
+
+    #[test]
+    fn visible_artwork_shares_only_matching_tags_and_skips_absent_cards() {
+        let context = egui::Context::default();
+        let mut app = KattriApp::new_for_test(context.clone());
+        let card = |tag: &str| {
+            MediaItem::from_api(
+                serde_json::from_value(serde_json::json!({
+                    "Id": "shared", "Name": "Film", "Type": "Movie",
+                    "ImageTags": {"Primary": tag}
+                }))
+                .unwrap(),
+            )
+        };
+        let texture = context.load_texture(
+            "poster",
+            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        app.items = vec![card("new"), card("old"), card("new")];
+        app.items[2].artwork_texture = Some(texture);
+        let key = ("shared".to_owned(), "new".to_owned());
+        app.request_visible_artwork(vec![
+            key.clone(),
+            ("gone".into(), "new".into()),
+            key.clone(),
+        ]);
+        assert_eq!(app.items[0].artwork_texture.as_ref().unwrap().id(), id);
+        assert!(app.items[1].artwork_texture.is_none());
+        assert_eq!(app.artwork_access_ticks.len(), 1);
+        assert!(app.artwork_access_ticks.contains_key(&key));
+        assert!(app.pending_artwork_requests.is_empty());
     }
 
     #[test]

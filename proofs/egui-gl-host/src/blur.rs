@@ -22,17 +22,11 @@ pub(crate) const fn overlay_margin() -> egui::Margin {
 }
 
 fn frosted_glass_fill(palette: Palette, backdrop: bool) -> Color32 {
-    let alpha = if backdrop { 232 } else { 248 };
-    Color32::from_rgba_unmultiplied(
-        palette.panel.r(),
-        palette.panel.g(),
-        palette.panel.b(),
-        alpha,
-    )
+    palette.video_surface(backdrop)
 }
 
 fn frosted_glass_border(palette: Palette) -> Color32 {
-    Color32::from_rgba_unmultiplied(palette.text.r(), palette.text.g(), palette.text.b(), 34)
+    palette.rim().color
 }
 
 /// Paint `add_contents` inside a rounded frosted-glass frame with optional blurred video backdrop.
@@ -634,7 +628,7 @@ mod tests {
         );
         let dark_fill = frosted_glass_fill(dark, true);
         let light_fill = frosted_glass_fill(light, true);
-        assert_eq!(dark_fill, Color32::from_rgba_unmultiplied(21, 21, 23, 232));
+        assert_eq!(dark_fill, Color32::from_rgba_unmultiplied(30, 30, 38, 232));
         assert_eq!(
             light_fill,
             Color32::from_rgba_unmultiplied(245, 247, 250, 232)

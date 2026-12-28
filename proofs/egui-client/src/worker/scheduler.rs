@@ -22,7 +22,9 @@ const ARTWORK_CONCURRENCY: usize = 4;
 // Metadata discovery can take tens of seconds. A new launch supersedes
 // the old one without delaying playback controls or session boundaries.
 const STREAM_LAUNCH_KEY: usize = MEDIA_REQUESTS_READ_KEY + 1;
-const READ_KEYS: usize = STREAM_LAUNCH_KEY + 1;
+const XRAY_SUPPORT_KEY: usize = STREAM_LAUNCH_KEY + 1;
+const XRAY_TIMELINE_KEY: usize = XRAY_SUPPORT_KEY + 1;
+const READ_KEYS: usize = XRAY_TIMELINE_KEY + 1;
 /// One read key for every Requests list load. A newer load (or a service
 /// reconfiguration) supersedes queued and running older loads.
 const MEDIA_REQUESTS_READ_KEY: usize = 40;
@@ -335,6 +337,8 @@ impl WorkerCommand {
             Self::ListSeasonSiblings { .. } => Some(19),
             Self::ListExtras { .. } => Some(20),
             Self::GetLyrics { .. } => Some(21),
+            Self::CheckXRaySupport { .. } => Some(XRAY_SUPPORT_KEY),
+            Self::LoadXRayTimeline { .. } => Some(XRAY_TIMELINE_KEY),
             Self::ListMediaSegments { .. } => Some(22),
             Self::GetSeriesNextUp { .. } => Some(23),
             Self::ListGenres { .. } => Some(24),

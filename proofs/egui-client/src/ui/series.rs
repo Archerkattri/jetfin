@@ -253,8 +253,8 @@ fn episode_row(
     let thumb_radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
     ui.push_id(&episode.id, |ui| {
         egui::Frame::new()
-            .fill(colors.panel)
-            .stroke(egui::Stroke::new(1.0, colors.divider))
+            .fill(colors.surface())
+            .stroke(colors.rim())
             .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CARD))
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {

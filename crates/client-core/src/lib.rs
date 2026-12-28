@@ -68,6 +68,10 @@ pub mod syncplay_membership;
 pub mod volume;
 pub mod window_state;
 
+pub use language_memory::{
+    AudioTrackCandidate, LanguageCode, SUPPORTED_TRACK_LANGUAGES, choose_default_audio_fallback,
+};
+
 use std::time::Duration;
 
 const JELLYFIN_TICKS_PER_SECOND: u128 = 10_000_000;

@@ -39,7 +39,7 @@ use crate::blur::{
     BackdropBlur, OVERLAY_CORNER_RADIUS, OVERLAY_PADDING, overlay_margin, show_frosted_glass_frame,
 };
 use crate::player_icons::{self, OsdIcon};
-use jellyfin_egui_client::{SeekThumbnail, active_palette};
+use jellyfin_egui_client::{Palette, SeekThumbnail, active_palette};
 
 /// Width of the seek preview thumbnail in points.
 const SEEK_PREVIEW_WIDTH: f32 = 240.0;
@@ -141,6 +141,13 @@ pub struct PlayerControlsView<'a> {
     pub opacity: f32,
 }
 
+/// Whether the player chrome should offer the X-Ray pill and whether the panel is showing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct XRayControl {
+    pub available: bool,
+    pub active: bool,
+}
+
 /// One secondary subtitle the selector offers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SecondarySubtitleChoice {
@@ -227,6 +234,8 @@ pub enum PlayerControlAction {
     SelectQuality(Option<u64>),
     /// Enter or leave picture-in-picture (M2-12).
     TogglePip,
+    /// Show or hide the X-Ray In Scene panel.
+    ToggleXRay,
     /// Step exactly one frame, pausing first when playing (M6-12).
     StepFrame {
         /// True steps to the previous frame.
@@ -303,6 +312,7 @@ enum ControlId {
     MuteToggle,
     VolumeSlider,
     Fullscreen,
+    XRay,
 }
 
 /// Video chrome stays neutral white-on-black whatever the app theme is, because it sits on
@@ -515,8 +525,17 @@ pub(crate) fn draw_with_skip_and_extra(
     extra: impl FnOnce(&mut egui::Ui),
     preview: impl FnMut(Duration) -> Option<SeekThumbnail>,
     backdrop: Option<BackdropBlur>,
+    xray: XRayControl,
 ) -> Vec<PlayerControlAction> {
-    draw_controls(ui, view, skip, |_, _| {}, Some(extra), preview, backdrop)
+    draw_controls(
+        ui,
+        view,
+        skip,
+        |_, _| {},
+        Some(extra),
+        preview,
+        ControlOverlays { backdrop, xray },
+    )
 }
 
 // The host always goes through `draw_with_skip`. The plain draw and the observer hook exist for
@@ -561,7 +580,15 @@ fn draw_inner_with_skip(
     observe: impl FnMut(ControlId, egui::Rect),
     extra: impl FnOnce(&mut egui::Ui),
 ) -> Vec<PlayerControlAction> {
-    draw_controls(ui, view, skip, observe, Some(extra), |_| None, None)
+    draw_controls(
+        ui,
+        view,
+        skip,
+        observe,
+        Some(extra),
+        |_| None,
+        ControlOverlays::default(),
+    )
 }
 
 /// The seek position under `x` on a bar spanning `rect`, for a bar ending at `seek_end`.
@@ -681,6 +708,7 @@ fn paint_seek_preview(
     thumbnail: Option<SeekThumbnail>,
     opacity: f32,
 ) {
+    let palette = active_palette();
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
         egui::Id::unique("kattri-seek-preview"),
@@ -688,7 +716,7 @@ fn paint_seek_preview(
     let label = painter.layout_no_wrap(
         format_time(time),
         egui::FontId::monospace(13.0),
-        faded(OSD_TEXT, opacity),
+        faded(palette.text, opacity),
     );
     let image_size = thumbnail.map(|thumbnail| {
         egui::vec2(
@@ -709,13 +737,12 @@ fn paint_seek_preview(
         .max(screen.left() + 4.0);
     let top = (bar.top() - 10.0 - size.y).max(screen.top() + 4.0);
     let frame = egui::Rect::from_min_size(egui::pos2(left, top), size);
-    let palette = active_palette();
     let rounding = egui::CornerRadius::same(OVERLAY_CORNER_RADIUS);
-    painter.rect_filled(frame, rounding, faded(palette.panel, opacity));
+    painter.rect_filled(frame, rounding, faded(palette.overlay_fill(), opacity));
     painter.rect_stroke(
         frame,
         rounding,
-        egui::Stroke::new(1.0, faded(palette.divider, opacity)),
+        egui::Stroke::new(1.0, faded(palette.rim().color, opacity)),
         egui::StrokeKind::Inside,
     );
     let mut cursor = frame.min + egui::vec2(padding, padding);
@@ -733,7 +760,7 @@ fn paint_seek_preview(
     painter.galley(
         egui::pos2(label_left, cursor.y),
         label,
-        faded(OSD_TEXT, opacity),
+        faded(palette.text, opacity),
     );
 }
 
@@ -842,6 +869,10 @@ pub fn draw_pip_overlay(
         return PipOverlayAction::None;
     }
     let screen = ctx.content_rect();
+    let palette = active_palette();
+    let frame_fill = faded(palette.overlay_fill(), opacity);
+    let frame_stroke = egui::Stroke::new(1.0, faded(palette.rim().color, opacity));
+    let button_colors = ButtonColors::themed(&palette);
     let mut action = PipOverlayAction::None;
     egui::Area::new(egui::Id::unique("kattri-pip-exit"))
         .order(egui::Order::Foreground)
@@ -854,19 +885,16 @@ pub fn draw_pip_overlay(
         )
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(faded(Color32::from_black_alpha(150), opacity))
+                .fill(frame_fill)
+                .stroke(frame_stroke)
                 .corner_radius(egui::CornerRadius::same(8))
                 .show(ui, |ui| {
-                    if icon_button(
-                        ui,
-                        OsdIcon::Pip,
-                        "Exit picture-in-picture",
-                        true,
-                        opacity,
-                        |_| {},
-                    )
-                    .clicked()
-                    {
+                    let content = ButtonContent {
+                        icon: OsdIcon::Pip,
+                        accessible_name: "Exit picture-in-picture",
+                        enabled: true,
+                    };
+                    if icon_button_colored(ui, content, opacity, button_colors, |_| {}).clicked() {
                         action = PipOverlayAction::ExitPip;
                     }
                 });
@@ -883,16 +911,21 @@ pub fn draw_pip_overlay(
         )
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(faded(Color32::from_black_alpha(150), opacity))
+                .fill(frame_fill)
+                .stroke(frame_stroke)
                 .corner_radius(egui::CornerRadius::same(22))
                 .show(ui, |ui| {
-                    if primary_icon_button(
+                    let content = ButtonContent {
+                        icon: play_icon,
+                        accessible_name: play_label,
+                        enabled: true,
+                    };
+                    if primary_icon_button_colored(
                         ui,
-                        play_icon,
-                        play_label,
-                        true,
+                        content,
                         PRIMARY_BUTTON,
                         opacity,
+                        button_colors,
                         |_| {},
                     )
                     .clicked()
@@ -1234,6 +1267,12 @@ fn paint_seek_track(
     );
 }
 
+#[derive(Default)]
+struct ControlOverlays {
+    backdrop: Option<BackdropBlur>,
+    xray: XRayControl,
+}
+
 fn draw_controls(
     ui: &mut egui::Ui,
     view: PlayerControlsView<'_>,
@@ -1241,7 +1280,7 @@ fn draw_controls(
     mut observe: impl FnMut(ControlId, egui::Rect),
     extra: Option<impl FnOnce(&mut egui::Ui)>,
     mut preview: impl FnMut(Duration) -> Option<SeekThumbnail>,
-    backdrop: Option<BackdropBlur>,
+    ControlOverlays { backdrop, xray }: ControlOverlays,
 ) -> Vec<PlayerControlAction> {
     let opacity = view.opacity.clamp(0.0, 1.0);
     let seek_available = view.seek_enabled && view.duration.is_some_and(|d| !d.is_zero());
@@ -1591,6 +1630,16 @@ fn draw_controls(
                         }
                     }
 
+                    if xray.available
+                        && layout.medium
+                        && xray_pill_button(ui, xray.active, button_size, opacity, |rect| {
+                            observe(ControlId::XRay, rect)
+                        })
+                        .clicked()
+                    {
+                        actions.push(PlayerControlAction::ToggleXRay);
+                    }
+
                     let video = popover_icon_button(
                         ui,
                         PlaybackPopover::Video,
@@ -1817,6 +1866,60 @@ fn speed_pill_button(
     observe(rect);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Speed"));
     response.on_hover_text("Speed")
+}
+
+/// Compact text pill for the X-Ray panel. The active state tints the pill while the panel is up.
+fn xray_pill_button(
+    ui: &mut egui::Ui,
+    active: bool,
+    height: f32,
+    opacity: f32,
+    observe: impl FnOnce(egui::Rect),
+) -> egui::Response {
+    let compact = height < ICON_BUTTON;
+    let font_size = if compact { 11.0 } else { 12.0 };
+    let horizontal_padding = if compact { 5.0 } else { 8.0 };
+    let color = if active { Color32::WHITE } else { OSD_TEXT };
+    let galley = ui.painter().layout_no_wrap(
+        "X-Ray".to_owned(),
+        egui::FontId::proportional(font_size),
+        faded(color, opacity),
+    );
+    let width = (galley.size().x + 2.0 * horizontal_padding).max(height);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    let fill = if active {
+        Color32::from_white_alpha(50)
+    } else if response.hovered() {
+        Color32::from_white_alpha(38)
+    } else {
+        Color32::from_white_alpha(20)
+    };
+    let rounding = egui::CornerRadius::same((height / 2.0).round() as u8);
+    ui.painter()
+        .rect_filled(rect, rounding, faded(fill, opacity));
+    let stroke = if active {
+        OSD_FOCUS
+    } else {
+        Color32::from_white_alpha(30)
+    };
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0, faded(stroke, opacity)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        faded(color, opacity),
+    );
+    focus_ring(ui, &response, rounding, opacity);
+    observe(rect);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "X-Ray"));
+    response.on_hover_text("X-Ray")
 }
 
 /// One anchored playback surface. Each group owns its popup id, so opening one closes the others.
@@ -2753,6 +2856,50 @@ fn labeled_button(
     response.clicked()
 }
 
+#[derive(Clone, Copy)]
+struct ButtonContent<'a> {
+    icon: OsdIcon,
+    accessible_name: &'a str,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonColors {
+    text: Color32,
+    hover_text: Color32,
+    muted: Color32,
+    focus: Color32,
+    hover_fill: Color32,
+    primary_fill: Color32,
+    primary_hover_fill: Color32,
+}
+
+impl ButtonColors {
+    fn osd() -> Self {
+        Self {
+            text: OSD_TEXT,
+            hover_text: Color32::WHITE,
+            muted: OSD_MUTED,
+            focus: OSD_FOCUS,
+            hover_fill: Color32::from_white_alpha(38),
+            primary_fill: Color32::from_white_alpha(30),
+            primary_hover_fill: Color32::from_white_alpha(58),
+        }
+    }
+
+    fn themed(palette: &Palette) -> Self {
+        Self {
+            text: palette.text,
+            hover_text: palette.text,
+            muted: palette.muted,
+            focus: palette.focus,
+            hover_fill: palette.hover,
+            primary_fill: palette.raised,
+            primary_hover_fill: palette.hover,
+        }
+    }
+}
+
 /// An icon-only button painted by the chrome rather than by egui's button visuals, so the whole
 /// row can fade as one surface. A hover wash is the only resting decoration; the accessible name
 /// carries the meaning for screen readers and the tooltip.
@@ -2764,37 +2911,59 @@ fn icon_button(
     opacity: f32,
     observe: impl FnOnce(egui::Rect),
 ) -> egui::Response {
+    icon_button_colored(
+        ui,
+        ButtonContent {
+            icon,
+            accessible_name,
+            enabled,
+        },
+        opacity,
+        ButtonColors::osd(),
+        observe,
+    )
+}
+
+fn icon_button_colored(
+    ui: &mut egui::Ui,
+    content: ButtonContent<'_>,
+    opacity: f32,
+    colors: ButtonColors,
+    observe: impl FnOnce(egui::Rect),
+) -> egui::Response {
     let rounding = egui::CornerRadius::same(8);
     let (rect, response) = ui
-        .add_enabled_ui(enabled, |ui| {
+        .add_enabled_ui(content.enabled, |ui| {
             ui.allocate_exact_size(egui::vec2(ICON_BUTTON, ICON_BUTTON), Sense::click())
         })
         .inner;
-    let hover = response.hovered() && enabled;
+    let hover = response.hovered() && content.enabled;
     let fill = if hover {
-        Color32::from_white_alpha(38)
+        colors.hover_fill
     } else {
         Color32::TRANSPARENT
     };
     ui.painter()
         .rect_filled(rect, rounding, faded(fill, opacity));
-    let color = if !enabled {
-        OSD_MUTED
+    let color = if !content.enabled {
+        colors.muted
     } else if hover {
-        Color32::WHITE
+        colors.hover_text
     } else {
-        OSD_TEXT
+        colors.text
     };
     player_icons::paint(
         ui.painter(),
         icon_area(rect, 0.54),
-        icon,
+        content.icon,
         faded(color, opacity),
     );
-    focus_ring(ui, &response, rounding, opacity);
+    focus_ring_with_color(ui, &response, rounding, opacity, colors.focus);
     observe(rect);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible_name));
-    response.on_hover_text(accessible_name)
+    response.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, content.enabled, content.accessible_name)
+    });
+    response.on_hover_text(content.accessible_name)
 }
 
 /// The play/pause button. It is the one control with a filled circle, so the eye lands on it.
@@ -2807,30 +2976,58 @@ fn primary_icon_button(
     opacity: f32,
     observe: impl FnOnce(egui::Rect),
 ) -> egui::Response {
+    primary_icon_button_colored(
+        ui,
+        ButtonContent {
+            icon,
+            accessible_name,
+            enabled,
+        },
+        size,
+        opacity,
+        ButtonColors::osd(),
+        observe,
+    )
+}
+
+fn primary_icon_button_colored(
+    ui: &mut egui::Ui,
+    content: ButtonContent<'_>,
+    size: f32,
+    opacity: f32,
+    colors: ButtonColors,
+    observe: impl FnOnce(egui::Rect),
+) -> egui::Response {
     let rounding = egui::CornerRadius::same((size / 2.0).round() as u8);
     let (rect, response) = ui
-        .add_enabled_ui(enabled, |ui| {
+        .add_enabled_ui(content.enabled, |ui| {
             ui.allocate_exact_size(egui::vec2(size, size), Sense::click())
         })
         .inner;
     let fill = if response.hovered() {
-        Color32::from_white_alpha(58)
+        colors.primary_hover_fill
     } else {
-        Color32::from_white_alpha(30)
+        colors.primary_fill
     };
     ui.painter()
         .rect_filled(rect, rounding, faded(fill, opacity));
-    let color = if enabled { Color32::WHITE } else { OSD_MUTED };
+    let color = if content.enabled {
+        colors.text
+    } else {
+        colors.muted
+    };
     player_icons::paint(
         ui.painter(),
         icon_area(rect, 0.48),
-        icon,
+        content.icon,
         faded(color, opacity),
     );
-    focus_ring(ui, &response, rounding, opacity);
+    focus_ring_with_color(ui, &response, rounding, opacity, colors.focus);
     observe(rect);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, accessible_name));
-    response.on_hover_text(accessible_name)
+    response.widget_info(|| {
+        WidgetInfo::labeled(Role::Button, content.enabled, content.accessible_name)
+    });
+    response.on_hover_text(content.accessible_name)
 }
 
 pub fn sync_marker_button(
@@ -2959,11 +3156,21 @@ fn focus_ring(
     rounding: egui::CornerRadius,
     opacity: f32,
 ) {
+    focus_ring_with_color(ui, response, rounding, opacity, OSD_FOCUS);
+}
+
+fn focus_ring_with_color(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    rounding: egui::CornerRadius,
+    opacity: f32,
+    color: Color32,
+) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.expand(3.0),
             rounding,
-            egui::Stroke::new(2.0, faded(OSD_FOCUS, opacity)),
+            egui::Stroke::new(2.0, faded(color, opacity)),
             egui::StrokeKind::Outside,
         );
     }
@@ -3079,7 +3286,103 @@ fn fullscreen_icon_label(fullscreen: bool) -> (OsdIcon, &'static str) {
 }
 
 #[cfg(test)]
+#[path = "../../egui-client/src/ui/film_draw.rs"]
+mod film_draw;
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "explicit offline production of editable video layers"]
+    fn export_player_layers() {
+        use jellyfin_api::{XRayPerson, XRayTimeline};
+        let root = std::env::var_os("JETFIN_FILM").expect("film output directory");
+        for shot in ["player", "cast", "pip"] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "inter".into(),
+                egui::FontData::from_static(include_bytes!("../../../assets/fonts/Inter.ttf"))
+                    .into(),
+            );
+            fonts
+                .families
+                .get_mut(&egui::FontFamily::Proportional)
+                .unwrap()
+                .insert(0, "inter".into());
+            ctx.set_fonts(fonts);
+            super::film_draw::export(std::path::Path::new(&root), shot, &ctx, |ui| {
+                let stage = ctx.content_rect();
+                if shot == "pip" {
+                    super::draw_pip_overlay(&ctx, stage, Some(false), 1.);
+                    return;
+                }
+                super::paint_top_scrim(ui.painter(), stage, 1.);
+                super::paint_bottom_scrim(ui.painter(), stage, 1.);
+                egui::Area::new(Id::unique("theater_top"))
+                    .fixed_pos(stage.left_top())
+                    .show(&ctx, |ui| {
+                        ui.set_width(stage.width());
+                        draw_top_chrome_outcome(
+                            ui,
+                            TopChromeView {
+                                title: Some("Afterlight"),
+                                subtitle: Some("Chapter 3  /  The signal"),
+                                opacity: 1.,
+                                media_info_open: false,
+                                show_media_info: true,
+                            },
+                        );
+                    });
+                let paused = shot == "cast";
+                egui::Area::new(Id::unique("theater_controls"))
+                    .anchor(egui::Align2::LEFT_BOTTOM, egui::Vec2::ZERO)
+                    .show(&ctx, |ui| {
+                        ui.set_width(stage.width());
+                        let state = PlayerControlsView {
+                            paused: Some(paused),
+                            position: Duration::from_secs(1642),
+                            duration: Some(Duration::from_secs(5520)),
+                            quality_enabled: true,
+                            ..view(&[])
+                        };
+                        super::draw_with_skip_and_extra(
+                            ui,
+                            state,
+                            None,
+                            |_| {},
+                            |_| None,
+                            None,
+                            super::XRayControl {
+                                available: true,
+                                active: paused,
+                            },
+                        );
+                    });
+                if paused {
+                    let timeline = XRayTimeline {
+                        preview: false,
+                        people: [("Mira Vale", "Anja"), ("Theo Park", "Eli")]
+                            .into_iter()
+                            .map(|(name, role)| XRayPerson {
+                                id: name.into(),
+                                name: name.into(),
+                                role: Some(role.into()),
+                            })
+                            .collect(),
+                        scenes: vec![],
+                    };
+                    crate::xray_overlay::show(
+                        &ctx,
+                        &timeline,
+                        &timeline.people.iter().collect::<Vec<_>>(),
+                        1.,
+                        None,
+                    );
+                }
+            });
+        }
+    }
+
     use super::{
         ChapterChoice, ControlId, GamepadPlayerAction, MAX_CHAPTER_CHOICES, PlaybackPopover,
         PlayerControlAction, PlayerControlsView, SecondarySubtitleChoice, SkipControls,
@@ -3975,7 +4278,7 @@ mod tests {
                             asked.push(time);
                             None
                         },
-                        None,
+                        super::ControlOverlays::default(),
                     );
                 },
             );
@@ -4005,7 +4308,7 @@ mod tests {
                         asked.push(time);
                         None
                     },
-                    None,
+                    super::ControlOverlays::default(),
                 );
             },
         );
@@ -4748,6 +5051,7 @@ mod tests {
             ControlId::AudioMenu => 16,
             ControlId::SpeedMenu => 17,
             ControlId::PlaybackMenu => 18,
+            ControlId::XRay => 19,
         }
     }
 

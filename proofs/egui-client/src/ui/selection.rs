@@ -93,6 +93,10 @@ impl LibrarySelection {
     /// Drops ids that the freshly loaded page no longer contains. Auto-prefetch appends pages
     /// while the user selects, so stale ids are pruned rather than keeping the toolbar count.
     pub(crate) fn retain_loaded<'a>(&mut self, item_ids: impl IntoIterator<Item = &'a str>) {
+        if self.selected.is_empty() {
+            self.anchor = None;
+            return;
+        }
         let loaded: HashSet<&str> = item_ids.into_iter().collect();
         self.selected
             .retain(|item_id| loaded.contains(item_id.as_str()));
@@ -111,6 +115,13 @@ impl LibrarySelection {
 #[cfg(test)]
 mod tests {
     use super::LibrarySelection;
+
+    #[test]
+    fn empty_selection_skips_the_loaded_catalog() {
+        let mut selection = LibrarySelection::default();
+        selection.retain_loaded(std::iter::from_fn(|| panic!("visited a loaded card")));
+        assert!(!selection.is_active());
+    }
 
     #[test]
     fn toggle_adds_and_removes_the_same_item() {

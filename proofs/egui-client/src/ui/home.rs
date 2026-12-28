@@ -7,15 +7,15 @@
 
 use std::collections::BTreeSet;
 
-use super::{ui_text, ui_text_args};
-use egui::{RichText, Stroke, load::SizedTexture};
+use super::{direction, ui_text, ui_text_args};
+use egui::{FontId, RichText, Sense, Stroke, load::SizedTexture};
 use jellyfin_api::{BaseItemDto, UserView};
 use kattri_client_core::focus::FocusId;
 use kattri_i18n::ids;
 use kattri_settings::LayoutHeightPercent;
 
 use super::hero::{HeroBanner, HeroItem, HeroOptions};
-use super::row::{PosterRow, RowCard, RowOptions};
+use super::row::{PosterRow, PosterView, RowItem, RowOptions};
 use super::{CardFocus, HomePosterGroup};
 use crate::catalog::{MediaItem, MediaKind};
 use crate::parental::item_is_shown;
@@ -346,6 +346,10 @@ pub enum HomeAction {
     RetryCatalog(HomeCatalogKind),
     /// Open a library view in the paged catalog.
     OpenLibrary(MyMediaTile),
+    /// Open the Surprise Me random picker modal.
+    OpenSurpriseMe,
+    /// Toggle the quick Kids Mode ceiling on Home.
+    ToggleKidsMode,
 }
 
 impl HomeState {
@@ -617,6 +621,28 @@ impl HomeState {
             self.hero_content_version = self.hero_content_version.wrapping_add(1);
         }
     }
+
+    /// Drops loaded cards above `ceiling` immediately when a rating ceiling is applied.
+    /// `None` leaves the loaded rows untouched; they reload from the server normally.
+    pub fn apply_rating_ceiling(&mut self, ceiling: Option<u32>) {
+        let Some(ceiling) = ceiling else {
+            return;
+        };
+        let mut changed = false;
+        for row in &mut self.rows {
+            let before = row.cards.len();
+            row.cards
+                .retain(|card| item_is_shown(Some(ceiling), card.official_rating.as_deref()));
+            changed |= row.cards.len() != before;
+        }
+        let before = self.collections.len();
+        self.collections
+            .retain(|card| item_is_shown(Some(ceiling), card.official_rating.as_deref()));
+        changed |= self.collections.len() != before;
+        if changed {
+            self.hero_content_version = self.hero_content_version.wrapping_add(1);
+        }
+    }
 }
 
 impl HomeState {
@@ -698,7 +724,7 @@ impl HomeState {
     }
 
     pub fn hero_artwork(&self) -> Option<egui::load::SizedTexture> {
-        self.hero_card().map(card_view).and_then(|card| card.image)
+        self.hero_card().and_then(card_artwork)
     }
 }
 
@@ -964,19 +990,129 @@ fn accessible_card_name(card: &HomeCard) -> String {
     }
 }
 
-fn card_view(card: &HomeCard) -> RowCard {
-    RowCard {
-        id: card.media.id.clone(),
-        title: card.media.title.clone(),
-        accessible_name: Some(accessible_card_name(card)),
-        subtitle: card.subtitle.clone(),
-        progress: card.progress,
-        image: card
-            .media
-            .artwork_texture
-            .as_ref()
-            .map(|texture| SizedTexture::new(texture.id(), texture.size_vec2())),
+fn card_artwork(card: &HomeCard) -> Option<SizedTexture> {
+    card.media
+        .artwork_texture
+        .as_ref()
+        .map(|texture| SizedTexture::new(texture.id(), texture.size_vec2()))
+}
+
+impl RowItem for &HomeCard {
+    fn poster(&self) -> PosterView<'_> {
+        PosterView {
+            id: &self.media.id,
+            title: &self.media.title,
+            subtitle: self.subtitle.as_deref(),
+            progress: self.progress,
+            image: card_artwork(self),
+        }
     }
+
+    fn accessible_name(&self) -> String {
+        accessible_card_name(self)
+    }
+}
+
+/// Hub status passed into the Home chrome for the Kids Mode pill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HomeChrome {
+    /// A kid-safe ceiling is currently in effect.
+    pub kids_mode_active: bool,
+    /// The running profile has a parental rating ceiling configured.
+    pub kids_mode_configured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomePillTone {
+    Accent,
+    Success,
+    Neutral,
+}
+
+fn home_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    status: Option<&str>,
+    tone: HomePillTone,
+    colors: Palette,
+) -> egui::Response {
+    let fill = match tone {
+        HomePillTone::Accent => colors.accent,
+        HomePillTone::Success => colors.success,
+        HomePillTone::Neutral => colors.raised,
+    };
+    let label_color = match tone {
+        HomePillTone::Neutral => colors.text,
+        HomePillTone::Accent | HomePillTone::Success => crate::theme::readable_on(fill),
+    };
+    let status_color = match tone {
+        HomePillTone::Neutral => colors.muted,
+        HomePillTone::Accent | HomePillTone::Success => label_color,
+    };
+    let label_galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(13.5), label_color);
+    let status_galley = status.map(|status| {
+        ui.painter()
+            .layout_no_wrap(status.to_owned(), FontId::proportional(11.5), status_color)
+    });
+    let label_width = label_galley.size().x;
+    let label_height = label_galley.size().y;
+    let status_width = status_galley.as_ref().map_or(0.0, |galley| galley.size().x);
+    let pad_x = 15.0;
+    let gap = 7.0;
+    let width =
+        pad_x * 2.0 + label_width + status_galley.as_ref().map_or(0.0, |_| gap + status_width);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let bg = if tone == HomePillTone::Neutral && response.hovered() {
+        colors.hover
+    } else {
+        fill
+    };
+    let radius = egui::CornerRadius::same(17);
+    ui.painter().rect_filled(rect, radius, bg);
+    if tone == HomePillTone::Neutral {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, colors.divider),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(1.5),
+            radius,
+            Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let label_x = direction::start_box_left(rect, pad_x, label_width);
+    let label_pos = egui::pos2(label_x, rect.center().y - label_height * 0.5);
+    ui.painter().galley(label_pos, label_galley, label_color);
+    if let Some(status_galley) = status_galley {
+        let status_height = status_galley.size().y;
+        let status_x = if direction::is_rtl() {
+            label_x - gap - status_width
+        } else {
+            label_x + label_width + gap
+        };
+        ui.painter().galley(
+            egui::pos2(status_x, rect.center().y - status_height * 0.5),
+            status_galley,
+            status_color,
+        );
+    }
+    let accessible = match status {
+        Some(status) => format!("{label} {status}"),
+        None => label.to_owned(),
+    };
+    let selected = tone != HomePillTone::Neutral;
+    response.widget_info(move || {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, accessible.clone())
+    });
+    response
 }
 
 /// Draws the hero and the three rows. Artwork requests for visible cards are appended to
@@ -988,6 +1124,12 @@ pub(super) struct HeroRotation {
     pub reduce_motion: bool,
     /// Viewer height preference for the banner, 45-100% of the shipped height.
     pub height_percent: LayoutHeightPercent,
+}
+
+/// Per-frame Home view options: hero rotation plus the chrome pill status.
+pub(super) struct HomeViewOptions {
+    pub rotation: HeroRotation,
+    pub chrome: HomeChrome,
 }
 
 pub(super) fn show(
@@ -1004,15 +1146,56 @@ pub(super) fn show(
         Option<egui::Color32>,
         Option<SizedTexture>,
     ),
-    HeroRotation {
-        now_seconds,
-        auto_rotate,
-        interval_seconds,
-        reduce_motion,
-        height_percent,
-    }: HeroRotation,
+    HomeViewOptions {
+        rotation:
+            HeroRotation {
+                now_seconds,
+                auto_rotate,
+                interval_seconds,
+                reduce_motion,
+                height_percent,
+            },
+        chrome,
+    }: HomeViewOptions,
 ) -> Option<HomeAction> {
-    let mut action = None;
+    let mut chrome_action = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (status, tone) = if chrome.kids_mode_active {
+            ("On", HomePillTone::Success)
+        } else if chrome.kids_mode_configured {
+            ("Off", HomePillTone::Neutral)
+        } else {
+            ("Set up", HomePillTone::Neutral)
+        };
+        for (id, response, selection) in [
+            (
+                "home:surprise",
+                home_pill(ui, "Surprise Me", None, HomePillTone::Accent, colors),
+                HomeAction::OpenSurpriseMe,
+            ),
+            (
+                "home:kids",
+                home_pill(ui, "Kids Mode", Some(status), tone, colors),
+                HomeAction::ToggleKidsMode,
+            ),
+        ] {
+            if response.clicked() {
+                chrome_action = Some(selection.clone());
+            }
+            focus_entries.push(CardFocus {
+                row: 0,
+                id: FocusId::new(id),
+                center_x: response.rect.center().x,
+                focused: response.has_focus(),
+                response,
+                home_poster: None,
+                selection,
+            });
+        }
+    });
+    ui.add_space(14.0);
+    let mut action = chrome_action;
     let hero_was_visible = state.hero_visible;
     state.hero_visible = false;
     state.hovered_backdrop_id = None;
@@ -1141,12 +1324,13 @@ pub(super) fn show(
             resolve_hero_artwork(&card.media.backdrop_id, &card.media.id);
         let item = HeroItem {
             id: &card.media.id,
+            playable: super::is_playable_item_type(card.media.remote_type.as_deref()),
             title: hero_title,
             subtitle: hero_subtitle.as_deref(),
             overview,
             // Episodes and some titles have no backdrop of their own; their primary artwork
             // (a 16:9 still for episodes) is the fallback.
-            backdrop: hero_backdrop.or_else(|| card_view(card).image),
+            backdrop: hero_backdrop.or_else(|| card_artwork(card)),
             logo: hero_logo,
         };
         let height = hero_height(ui.ctx().content_rect().height(), height_percent);
@@ -1232,8 +1416,6 @@ pub(super) fn show(
                     continue;
                 }
 
-                let cards: Vec<RowCard> =
-                    visible_cards.iter().map(|card| card_view(card)).collect();
                 let is_latest =
                     matches!(kind, HomeRowKind::LatestMovies | HomeRowKind::LatestShows);
                 let options = RowOptions {
@@ -1242,7 +1424,7 @@ pub(super) fn show(
                     palette: colors,
                     ..RowOptions::default()
                 };
-                let response = row.poster.show(ui, title, &cards, &options);
+                let response = row.poster.show(ui, title, &visible_cards, &options);
                 if hovered_backdrop_id.is_none() {
                     if let Some(pos) = pointer_hover
                         && let Some((index, _)) = response
@@ -1346,8 +1528,8 @@ pub(super) fn show(
                                                 .strong()
                                                 .color(colors.text),
                                         )
-                                        .fill(colors.panel)
-                                        .stroke(Stroke::new(1.0, colors.divider))
+                                        .fill(colors.surface())
+                                        .stroke(colors.rim())
                                         .corner_radius(
                                             crate::theme::corner_radius(crate::theme::RADIUS_PANEL),
                                         ),
@@ -1438,13 +1620,11 @@ pub(super) fn show(
                 );
 
                 if !combined_cards.is_empty() {
-                    let cards: Vec<RowCard> =
-                        combined_cards.iter().copied().map(card_view).collect();
                     ui.add_space(26.0);
                     let response = continue_row.poster.show(
                         ui,
                         &title,
-                        &cards,
+                        &combined_cards,
                         &RowOptions {
                             card_width: 216.0,
                             image_aspect: 2.0 / 3.0,
@@ -1557,6 +1737,7 @@ pub(super) fn show(
     }
     let combined_row_slot = sections.combined_row_slot();
     for (section_index, section) in sections.order.iter().enumerate() {
+        let section_index = section_index + 1;
         match section {
             HomeSection::ContinueWatching if sections.combine_continue_next_up => {
                 if combined_row_slot == Some(HomeSection::ContinueWatching) {
@@ -1631,7 +1812,7 @@ fn handle_row_card_actions(
 
 fn failure_line(ui: &mut egui::Ui, title: &str, message: &str, colors: Palette) {
     egui::Frame::new()
-        .fill(colors.panel)
+        .fill(colors.surface())
         .stroke(Stroke::new(1.0, colors.danger))
         .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_OVERLAY))
         .inner_margin(egui::Margin::same(10))
@@ -1651,6 +1832,7 @@ fn failure_line(ui: &mut egui::Ui, title: &str, message: &str, colors: Palette) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Shape;
 
     #[test]
     fn hero_height_keeps_the_shipped_layout_by_default() {
@@ -1802,5 +1984,77 @@ mod tests {
         assert!(sections.shows_row(HomeRowKind::LatestMovies));
         assert!(sections.shows_row(HomeRowKind::LatestShows));
         assert!(!sections.shows_catalog(HomeCatalogKind::Collections));
+    }
+
+    #[test]
+    fn home_pills_render_headlessly_in_every_theme() {
+        use kattri_settings::ThemePreset;
+
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            let colors = crate::theme::palette_for(preset);
+            let context = egui::Context::default();
+            let mut state = HomeState::default();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 540.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut focus = Vec::new();
+                    let _ = show(
+                        ui,
+                        &mut state,
+                        colors,
+                        &mut focus,
+                        &mut Vec::new(),
+                        |_, _| (None, None, None),
+                        HomeViewOptions {
+                            rotation: HeroRotation {
+                                now_seconds: 0.0,
+                                auto_rotate: false,
+                                interval_seconds: 8.0,
+                                reduce_motion: true,
+                                height_percent: LayoutHeightPercent::DEFAULT,
+                            },
+                            chrome: HomeChrome {
+                                kids_mode_active: true,
+                                kids_mode_configured: true,
+                            },
+                        },
+                    );
+                    assert!(matches!(focus[0].selection, HomeAction::OpenSurpriseMe));
+                    assert!(matches!(focus[1].selection, HomeAction::ToggleKidsMode));
+                    assert_eq!(focus[0].row, focus[1].row);
+                },
+            );
+            output.textures_delta.clear();
+            assert!(text_shape(&output, "Surprise Me").is_some(), "{preset:?}");
+            assert!(text_shape(&output, "Kids Mode").is_some(), "{preset:?}");
+            assert!(text_shape(&output, "On").is_some(), "{preset:?}");
+        }
+    }
+
+    fn text_shape<'a>(
+        output: &'a egui::FullOutput,
+        expected: &str,
+    ) -> Option<&'a egui::epaint::TextShape> {
+        fn find<'a>(shape: &'a Shape, expected: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                Shape::Text(text) if text.galley.job.text == expected => Some(text),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, expected)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, expected))
     }
 }

@@ -73,7 +73,7 @@ impl Palette {
 // The shipped colors, shared by the themes and the widgets.
 pub const NIGHT_SLATE: Rgb = [0x0A, 0x0A, 0x0C];
 pub const PANEL: Rgb = [0x15, 0x15, 0x17];
-pub const RAISED: Rgb = [0x2A, 0x2A, 0x2D];
+pub const RAISED: Rgb = [0x2D, 0x2D, 0x36];
 pub const PRIMARY_TEXT: Rgb = [0xF5, 0xF5, 0xF7];
 pub const MUTED_TEXT: Rgb = [0xBA, 0xBA, 0xBF];
 pub const WARNING_TEXT: Rgb = [0xE8, 0xB9, 0x77];
@@ -81,8 +81,8 @@ pub const DANGER_TEXT: Rgb = [0xF4, 0xA9, 0xA2];
 pub const SUCCESS_TEXT: Rgb = [0x34, 0xD3, 0x99];
 pub const SELECTION_BLUE: Rgb = [0x48, 0x48, 0x4C];
 pub const HOVER_FILL: Rgb = [0x3A, 0x3A, 0x3E];
-pub const FIELD: Rgb = [0x1E, 0x1E, 0x22];
-pub const HAIRLINE: Rgb = [0x33, 0x33, 0x38];
+pub const FIELD: Rgb = [0x27, 0x27, 0x30];
+pub const HAIRLINE: Rgb = [0x4A, 0x4A, 0x55];
 
 /// egui's default weak-text alpha. The contrast boost raises it to 1.
 pub const WEAK_TEXT_ALPHA: f32 = 0.6;
@@ -100,7 +100,7 @@ pub fn palette(preset: Preset) -> Palette {
             muted: MUTED_TEXT,
             accent: [0xF5, 0xF5, 0xF7],
             focus: WHITE,
-            divider: [0x2C, 0x2C, 0x2F],
+            divider: [0x3B, 0x3B, 0x45],
             warning: WARNING_TEXT,
             danger: DANGER_TEXT,
             success: SUCCESS_TEXT,

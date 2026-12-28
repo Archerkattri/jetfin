@@ -1656,6 +1656,9 @@ pub struct PlaybackSettings {
     pub external_player_kind: ExternalPlayerKind,
     /// Absolute executable path for `Custom`; ignored for mpv and VLC.
     pub external_player_path: Option<PathBuf>,
+    /// Let a `Custom` executable receive mpv-style options for resume and IPC progress sync.
+    #[serde(default)]
+    pub external_player_takes_mpv_options: bool,
     /// Legacy `video.max_streaming_bitrate` in bits per second. 0 means no cap.
     pub max_streaming_bitrate: u64,
     /// Play a server theme intro/theme video/theme song when an item detail page opens, when
@@ -1686,6 +1689,7 @@ impl Default for PlaybackSettings {
             external_player: false,
             external_player_kind: ExternalPlayerKind::Mpv,
             external_player_path: None,
+            external_player_takes_mpv_options: false,
             max_streaming_bitrate: 0,
             theme_media: true,
             unknown: toml::Table::new(),
@@ -3144,5 +3148,35 @@ mod service_url_tests {
         assert!(saved.contains("future_flag = true"), "{saved}");
         let reloaded = load_from_str(&saved).expect("reload with unknown service key");
         assert_eq!(reloaded.service_urls, loaded.service_urls);
+    }
+}
+
+#[cfg(test)]
+mod external_player_tests {
+    use super::{ExternalPlayerKind, PlaybackSettings};
+
+    #[test]
+    fn external_player_takes_mpv_options_defaults_off_for_existing_profiles() {
+        assert!(!PlaybackSettings::default().external_player_takes_mpv_options);
+        let legacy: PlaybackSettings = toml::from_str(
+            "external_player = true\nexternal_player_kind = \"custom\"\nexternal_player_path = \"/opt/play.sh\"\n",
+        )
+        .expect("legacy playback settings parse");
+        assert_eq!(legacy.external_player_kind, ExternalPlayerKind::Custom);
+        assert!(!legacy.external_player_takes_mpv_options);
+    }
+
+    #[test]
+    fn external_player_takes_mpv_options_round_trips_when_enabled() {
+        let parsed: PlaybackSettings = toml::from_str("external_player_takes_mpv_options = true\n")
+            .expect("mpv options flag parses");
+        assert!(parsed.external_player_takes_mpv_options);
+        let text = toml::to_string(&parsed).expect("playback settings serialize");
+        assert!(
+            text.contains("external_player_takes_mpv_options = true"),
+            "{text}"
+        );
+        let reparsed: PlaybackSettings = toml::from_str(&text).expect("playback settings reparse");
+        assert!(reparsed.external_player_takes_mpv_options);
     }
 }

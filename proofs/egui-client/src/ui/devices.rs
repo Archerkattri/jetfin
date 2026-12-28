@@ -735,7 +735,8 @@ pub(crate) fn show(
                 let controllable = session.controllable() && !denied;
                 let feedback = app.devices.feedback(&target);
                 egui::Frame::new()
-                    .fill(colors.panel)
+                    .fill(colors.surface())
+                    .stroke(colors.rim())
                     .corner_radius(egui::CornerRadius::same(14))
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {

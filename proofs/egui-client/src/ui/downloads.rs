@@ -256,8 +256,8 @@ pub(crate) fn show(
         let hint = play_hint(row.server_id, row.user_id, session);
         let owner = row.owner();
         egui::Frame::new()
-            .fill(colors.panel)
-            .stroke(egui::Stroke::new(1.0, colors.divider))
+            .fill(colors.surface())
+            .stroke(colors.rim())
             .corner_radius(theme::corner_radius(theme::RADIUS_CARD))
             .inner_margin(egui::Margin::symmetric(16, 12))
             .show(ui, |ui| {

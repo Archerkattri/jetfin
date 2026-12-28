@@ -722,6 +722,373 @@ impl QueueSnapshot {
     }
 }
 
+/// Live state of the Radarr or Sonarr item matched to a Seerr request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArrLiveState {
+    Downloading,
+    Importing,
+    Queued,
+    OnDisk,
+    Monitored,
+    InLibrary,
+    Unmonitored,
+}
+
+/// Correlated Radarr/Sonarr status for one Seerr request, plus where to jump.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RequestArrInsight {
+    pub(crate) source: QueueSource,
+    pub(crate) state: ArrLiveState,
+    /// Clamped fraction in `0.0..=1.0` when the state reports progress.
+    pub(crate) progress: Option<f32>,
+    /// Optional download queue ETA label.
+    pub(crate) eta: Option<String>,
+    /// Optional queue status or tracked-download state label.
+    pub(crate) status_label: Option<String>,
+    /// Optional `YYYY-MM-DD` release date for a monitored movie.
+    pub(crate) release_date: Option<String>,
+    /// Sonarr episode counts as `(on disk, total)`.
+    pub(crate) episode_stats: Option<(u64, u64)>,
+    pub(crate) target_tab: RequestsTab,
+    pub(crate) prefill_query: String,
+}
+
+impl RequestArrInsight {
+    pub(crate) fn jump_label(&self) -> &'static str {
+        match self.target_tab {
+            RequestsTab::Movies => "Open in Movies",
+            RequestsTab::Series => "Open in Series",
+            RequestsTab::Queue => "View Queue",
+            _ => "Open",
+        }
+    }
+
+    pub(crate) fn badge_text(&self) -> String {
+        match self.state {
+            ArrLiveState::Downloading => {
+                let mut text = format!(
+                    "Downloading {}%",
+                    progress_percent(self.progress.unwrap_or(0.0))
+                );
+                if let Some(eta) = self
+                    .eta
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    text.push_str(&format!(" \u{00b7} {eta}"));
+                } else if let Some(status) = self
+                    .status_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .filter(|value| !value.eq_ignore_ascii_case("downloading"))
+                {
+                    text.push_str(&format!(" \u{00b7} {status}"));
+                }
+                text
+            }
+            ArrLiveState::Importing => "Importing".to_owned(),
+            ArrLiveState::Queued => "Queued".to_owned(),
+            ArrLiveState::OnDisk => format!("In {} \u{00b7} On Disk", self.source.label()),
+            ArrLiveState::Monitored => match self
+                .release_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                Some(date) => format!("Monitored \u{00b7} Releases {date}"),
+                None => format!("Monitored in {}", self.source.label()),
+            },
+            ArrLiveState::InLibrary => {
+                let base = format!("In {}", self.source.label());
+                match self.episode_stats {
+                    Some((have, total)) if total > 0 => {
+                        format!("{base} \u{00b7} {have}/{total} eps")
+                    }
+                    _ => base,
+                }
+            }
+            ArrLiveState::Unmonitored => {
+                format!("In {} \u{00b7} Unmonitored", self.source.label())
+            }
+        }
+    }
+}
+
+/// Lowercase alphanumeric title key bounded to the display title limit.
+fn normalize_title_key(text: &str) -> String {
+    text.chars()
+        .take(MAX_TITLE_CHARS)
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn parse_title_year(text: Option<&str>) -> Option<i32> {
+    let trimmed = text?.trim();
+    let digits: String = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .take(4)
+        .collect();
+    if digits.len() != 4 {
+        return None;
+    }
+    digits.parse::<i32>().ok()
+}
+
+fn year_compatible(request_year: Option<i32>, candidate_year: i64) -> bool {
+    match (request_year, candidate_year > 0) {
+        (Some(year), true) => i64::from(year) == candidate_year,
+        _ => true,
+    }
+}
+
+fn request_title_key(request: &SeerrRequestResponse) -> Option<(String, Option<i32>)> {
+    let title = normalize_title_key(request.title.as_deref()?.trim());
+    if title.is_empty() {
+        return None;
+    }
+    Some((title, parse_title_year(request.year.as_deref())))
+}
+
+fn find_radarr_movie<'a>(
+    request: &SeerrRequestResponse,
+    movies: &'a [RadarrMovie],
+) -> Option<&'a RadarrMovie> {
+    let requested_id = request
+        .media
+        .as_ref()
+        .and_then(|media| media.tmdb_id)
+        .filter(|id| *id > 0);
+    if let Some(tmdb_id) = requested_id
+        && let Some(movie) = movies.iter().find(|movie| movie.tmdb_id == tmdb_id)
+    {
+        return Some(movie);
+    }
+    let (title, year) = request_title_key(request)?;
+    movies.iter().find(|movie| {
+        (requested_id.is_none() || movie.tmdb_id <= 0)
+            && normalize_title_key(&movie.title) == title
+            && year_compatible(year, i64::from(movie.year))
+    })
+}
+
+fn find_sonarr_series<'a>(
+    request: &SeerrRequestResponse,
+    series: &'a [SonarrSeries],
+) -> Option<&'a SonarrSeries> {
+    // Sonarr's API type carries TVDB and IMDb ids, not TMDB; TVDB is the
+    // primary id when Seerr provides it.
+    let requested_id = request
+        .media
+        .as_ref()
+        .and_then(|media| media.tvdb_id)
+        .filter(|id| *id > 0);
+    if let Some(tvdb_id) = requested_id
+        && let Some(found) = series.iter().find(|series| series.tvdb_id == tvdb_id)
+    {
+        return Some(found);
+    }
+    let (title, year) = request_title_key(request)?;
+    series.iter().find(|series| {
+        (requested_id.is_none() || series.tvdb_id <= 0)
+            && normalize_title_key(&series.title) == title
+            && year_compatible(year, series.year)
+    })
+}
+
+fn bounded_label(text: &str, max_chars: usize) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| shorten_chars(trimmed, max_chars))
+}
+
+fn prefill_text(preferred: &str, fallback: &str) -> String {
+    let chosen = if preferred.trim().is_empty() {
+        fallback.trim()
+    } else {
+        preferred.trim()
+    };
+    chosen.chars().take(MAX_SEARCH_CHARS).collect()
+}
+
+fn radarr_release_date(movie: &RadarrMovie) -> Option<String> {
+    [
+        &movie.digital_release,
+        &movie.physical_release,
+        &movie.in_cinemas,
+    ]
+    .into_iter()
+    .map(|value| value.trim())
+    .find(|value| valid_iso_date(value))
+    .and_then(|value| value.get(..10))
+    .map(str::to_owned)
+}
+
+fn valid_iso_date(text: &str) -> bool {
+    text.len() >= 10
+        && text.as_bytes().get(..10).is_some_and(|bytes| {
+            bytes.iter().enumerate().all(|(index, byte)| match index {
+                4 | 7 => *byte == b'-',
+                _ => byte.is_ascii_digit(),
+            })
+        })
+}
+
+fn queue_live_state(status: &str, tracked_state: &str) -> ArrLiveState {
+    let status_key = status.trim().to_ascii_lowercase();
+    let tracked_key = tracked_state.trim().to_ascii_lowercase();
+    if matches!(status_key.as_str(), "queued" | "delay")
+        || matches!(tracked_key.as_str(), "queued" | "delay")
+        || tracked_key.contains("unavailable")
+    {
+        return ArrLiveState::Queued;
+    }
+    if tracked_key.starts_with("import") || status_key == "completed" {
+        return ArrLiveState::Importing;
+    }
+    ArrLiveState::Downloading
+}
+
+fn queue_item_insight(
+    source: QueueSource,
+    queue_title: &str,
+    status: &str,
+    tracked_state: &str,
+    progress: f32,
+    time_left: &str,
+    fallback_title: &str,
+) -> RequestArrInsight {
+    let progress = clamp_progress(f64::from(progress));
+    let status_label = [tracked_state.trim(), status.trim()]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .and_then(|value| bounded_label(value, 40));
+    RequestArrInsight {
+        source,
+        state: queue_live_state(status, tracked_state),
+        progress: Some(progress),
+        eta: bounded_label(time_left, 24),
+        status_label,
+        release_date: None,
+        episode_stats: None,
+        target_tab: RequestsTab::Queue,
+        prefill_query: prefill_text(queue_title, fallback_title),
+    }
+}
+
+fn resolve_radarr_insight(
+    request: &SeerrRequestResponse,
+    radarr_movies: &[RadarrMovie],
+    radarr_queue: &[RadarrQueueItem],
+) -> Option<RequestArrInsight> {
+    let movie = find_radarr_movie(request, radarr_movies);
+    let fallback_title = request.title.as_deref().unwrap_or_default();
+    if let Some(movie) = movie.filter(|m| m.id > 0)
+        && let Some(item) = radarr_queue.iter().find(|q| q.movie_id == movie.id)
+    {
+        return Some(queue_item_insight(
+            QueueSource::Radarr,
+            item.title.as_str(),
+            item.status.as_str(),
+            item.tracked_download_state.as_str(),
+            clamp_progress(item.progress_fraction()),
+            item.timeleft.as_str(),
+            fallback_title,
+        ));
+    }
+    let movie = movie?;
+    let base = RequestArrInsight {
+        source: QueueSource::Radarr,
+        state: ArrLiveState::InLibrary,
+        progress: None,
+        eta: None,
+        status_label: None,
+        release_date: None,
+        episode_stats: None,
+        target_tab: RequestsTab::Movies,
+        prefill_query: prefill_text(&movie.title, fallback_title),
+    };
+    if movie.has_file {
+        return Some(RequestArrInsight {
+            state: ArrLiveState::OnDisk,
+            ..base
+        });
+    }
+    if !movie.monitored {
+        return Some(RequestArrInsight {
+            state: ArrLiveState::Unmonitored,
+            ..base
+        });
+    }
+    Some(RequestArrInsight {
+        state: ArrLiveState::Monitored,
+        release_date: radarr_release_date(movie),
+        ..base
+    })
+}
+
+fn resolve_sonarr_insight(
+    request: &SeerrRequestResponse,
+    sonarr_series: &[SonarrSeries],
+    sonarr_queue: &[SonarrQueueItem],
+) -> Option<RequestArrInsight> {
+    let series = find_sonarr_series(request, sonarr_series);
+    let fallback_title = request.title.as_deref().unwrap_or_default();
+    if let Some(series) = series.filter(|s| s.id > 0)
+        && let Some(item) = sonarr_queue.iter().find(|q| q.series_id == series.id)
+    {
+        return Some(queue_item_insight(
+            QueueSource::Sonarr,
+            item.title.as_str(),
+            item.status.as_str(),
+            item.tracked_download_state.as_str(),
+            clamp_progress(item.progress_fraction()),
+            item.timeleft.as_str(),
+            fallback_title,
+        ));
+    }
+    let series = series?;
+    let stats = series.statistics;
+    let episode_stats =
+        (stats.episode_count > 0).then_some((stats.episode_file_count, stats.episode_count));
+    let progress = episode_stats.map(|_| clamp_progress(stats.completion_fraction()));
+    Some(RequestArrInsight {
+        source: QueueSource::Sonarr,
+        state: ArrLiveState::InLibrary,
+        progress,
+        eta: None,
+        status_label: None,
+        release_date: None,
+        episode_stats,
+        target_tab: RequestsTab::Series,
+        prefill_query: prefill_text(&series.title, fallback_title),
+    })
+}
+
+/// Correlate one Seerr request with the already-loaded Radarr/Sonarr lists.
+///
+/// TMDB ids win for movies and TVDB ids for series when both sides carry one;
+/// otherwise titles match after lowercase alphanumeric normalization, with
+/// the request year checked when either side has one.
+pub(crate) fn resolve_request_arr_insight(
+    request: &SeerrRequestResponse,
+    radarr_movies: &[RadarrMovie],
+    radarr_queue: &[RadarrQueueItem],
+    sonarr_series: &[SonarrSeries],
+    sonarr_queue: &[SonarrQueueItem],
+) -> Option<RequestArrInsight> {
+    let kind = request
+        .media_kind()
+        .map(|kind| kind.trim().to_ascii_lowercase());
+    match kind.as_deref() {
+        Some("movie") => resolve_radarr_insight(request, radarr_movies, radarr_queue),
+        Some("tv" | "series") => resolve_sonarr_insight(request, sonarr_series, sonarr_queue),
+        _ => None,
+    }
+}
+
 /// What a Seerr search hit can be requested as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiscoverKind {
@@ -943,6 +1310,7 @@ pub(crate) struct MediaRequestsState {
     /// Indices of the rows matching the query, capped at [`MAX_ROWS`].
     discover_visible: Vec<usize>,
     requests: LoadState<Vec<SeerrRequestResponse>>,
+    request_insights: Vec<Option<RequestArrInsight>>,
     movies: LoadState<Vec<RadarrMovie>>,
     /// Lowercased titles, parallel to the loaded rows.
     movies_search: Vec<String>,
@@ -980,6 +1348,7 @@ impl Default for MediaRequestsState {
             discover_search: Vec::new(),
             discover_visible: Vec::new(),
             requests: LoadState::NotLoaded,
+            request_insights: Vec::new(),
             movies: LoadState::NotLoaded,
             movies_search: Vec::new(),
             movies_visible: Vec::new(),
@@ -1107,6 +1476,12 @@ impl MediaRequestsState {
         self.rebuild_series_visible();
     }
 
+    /// Switch to a matched Radarr/Sonarr tab and filter to that title.
+    pub(crate) fn jump_to_arr(&mut self, tab: RequestsTab, query: &str) {
+        self.tab = tab;
+        self.set_query(query);
+    }
+
     pub(crate) fn discover_feed(&self) -> SeerrDiscoverFeed {
         self.discover_feed
     }
@@ -1156,6 +1531,7 @@ impl MediaRequestsState {
         self.clear_discover_results();
         self.artwork.clear();
         self.requests = LoadState::NotLoaded;
+        self.request_insights.clear();
         self.movies = LoadState::NotLoaded;
         self.movies_search.clear();
         self.movies_visible.clear();
@@ -1224,7 +1600,12 @@ impl MediaRequestsState {
         self.rebuild_discover_visible();
     }
 
-    pub(crate) fn set_requests(&mut self, rows: Vec<SeerrRequestResponse>) {
+    pub(crate) fn set_requests(
+        &mut self,
+        rows: Vec<SeerrRequestResponse>,
+        insights: Vec<Option<RequestArrInsight>>,
+    ) {
+        self.request_insights = insights;
         self.requests = LoadState::Loaded(rows);
     }
 
@@ -1621,6 +2002,41 @@ fn pill_badge(ui: &mut Ui, label: &str, tone: Color32, filled: bool) {
         });
 }
 
+fn arr_insight_tone(state: ArrLiveState, colors: Palette) -> Color32 {
+    match state {
+        ArrLiveState::Downloading | ArrLiveState::Importing | ArrLiveState::Monitored => {
+            colors.accent
+        }
+        ArrLiveState::Queued => colors.warning,
+        ArrLiveState::OnDisk | ArrLiveState::InLibrary => colors.success,
+        ArrLiveState::Unmonitored => colors.muted,
+    }
+}
+
+fn request_arr_insight_row(ui: &mut Ui, insight: &RequestArrInsight, colors: Palette) {
+    let tone = arr_insight_tone(insight.state, colors);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        pill_badge(ui, &insight.badge_text(), tone, false);
+        if insight.state == ArrLiveState::Downloading
+            && let Some(progress) = insight.progress
+        {
+            paint_progress_bar(ui, 84.0, progress, tone, colors);
+        }
+    });
+}
+
+fn jump_pill(ui: &mut Ui, label: &str, colors: Palette) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).color(colors.text).size(11.5))
+            .fill(colors.surface())
+            .stroke(colors.rim())
+            .corner_radius(CornerRadius::same(12))
+            .min_size(Vec2::new(0.0, 24.0)),
+    )
+    .clicked()
+}
+
 fn action_pill(ui: &mut Ui, label: &str, primary: bool, colors: Palette) -> bool {
     let (fill, fg, stroke) = if primary {
         (colors.accent, contrast_on(colors.accent), Stroke::NONE)
@@ -1671,8 +2087,9 @@ fn paint_progress_bar(ui: &mut Ui, width: f32, fraction: f32, tint: Color32, col
 
 fn card_frame(colors: Palette, pad_v: i8) -> egui::Frame {
     egui::Frame::new()
-        .fill(colors.raised)
-        .corner_radius(CornerRadius::same(10))
+        .fill(colors.surface())
+        .stroke(colors.rim())
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(14, pad_v))
 }
 
@@ -1763,7 +2180,7 @@ pub(crate) fn show(
                     .color(colors.text)
                     .size(12.5),
             )
-            .fill(colors.raised)
+            .fill(colors.inset())
             .stroke(Stroke::new(1.0, colors.divider))
             .corner_radius(CornerRadius::same(16))
             .min_size(Vec2::new(0.0, 32.0));
@@ -1791,7 +2208,7 @@ pub(crate) fn show(
                                 egui::Button::new(
                                     RichText::new("Dismiss").color(colors.text).size(11.5),
                                 )
-                                .fill(colors.raised)
+                                .fill(colors.inset())
                                 .stroke(Stroke::new(1.0, colors.divider))
                                 .corner_radius(CornerRadius::same(12)),
                             )
@@ -1881,7 +2298,7 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
         return;
     };
     egui::Frame::new()
-        .fill(colors.raised)
+        .fill(colors.inset())
         .stroke(Stroke::new(1.0, colors.divider))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(14))
@@ -1938,7 +2355,8 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 LoadState::Loaded(releases) => {
                     for release in releases.iter().take(20) {
                         egui::Frame::new()
-                            .fill(colors.panel)
+                            .fill(colors.surface())
+                            .stroke(colors.rim())
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
@@ -1999,7 +2417,8 @@ fn stream_picker_panel(ui: &mut Ui, state: &mut MediaRequestsState, colors: Pale
                 LoadState::Loaded(streams) => {
                     for stream in streams.iter().take(12) {
                         egui::Frame::new()
-                            .fill(colors.panel)
+                            .fill(colors.surface())
+                            .stroke(colors.rim())
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(10, 7))
                             .show(ui, |ui| {
@@ -2096,7 +2515,7 @@ fn search_row(ui: &mut Ui, state: &mut MediaRequestsState, colors: Palette) {
         && ui
             .add(
                 egui::Button::new(RichText::new("\u{00d7}").color(colors.muted).size(13.0))
-                    .fill(colors.raised)
+                    .fill(colors.inset())
                     .stroke(Stroke::new(1.0, colors.divider))
                     .corner_radius(CornerRadius::same(14))
                     .min_size(Vec2::new(26.0, 26.0)),
@@ -2172,7 +2591,7 @@ fn discover_feed_and_page_row(ui: &mut Ui, state: &mut MediaRequestsState, color
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let next_btn =
                 egui::Button::new(RichText::new("\u{203a}").color(colors.text).size(14.0))
-                    .fill(colors.raised)
+                    .fill(colors.inset())
                     .stroke(Stroke::new(1.0, colors.divider))
                     .corner_radius(CornerRadius::same(14))
                     .min_size(Vec2::new(28.0, 28.0));
@@ -2190,7 +2609,7 @@ fn discover_feed_and_page_row(ui: &mut Ui, state: &mut MediaRequestsState, color
             );
             let prev_btn =
                 egui::Button::new(RichText::new("\u{2039}").color(colors.text).size(14.0))
-                    .fill(colors.raised)
+                    .fill(colors.inset())
                     .stroke(Stroke::new(1.0, colors.divider))
                     .corner_radius(CornerRadius::same(14))
                     .min_size(Vec2::new(28.0, 28.0));
@@ -2627,7 +3046,7 @@ fn discover_poster_card(
                 .add_sized(
                     [CARD_POSTER_W, 28.0],
                     egui::Button::new(RichText::new(action.label()).color(colors.text).size(11.5))
-                        .fill(colors.raised)
+                        .fill(colors.inset())
                         .stroke(Stroke::new(1.0, colors.divider))
                         .corner_radius(CornerRadius::same(14)),
                 )
@@ -2677,6 +3096,7 @@ fn requests_body(
     colors: Palette,
 ) -> Option<RequestsTab> {
     let mut retry = None;
+    let mut pending_jump: Option<(RequestsTab, String)> = None;
     match &state.requests {
         LoadState::NotLoaded => empty_panel(ui, colors, "No requests loaded yet."),
         LoadState::Loading => loading(ui),
@@ -2691,7 +3111,7 @@ fn requests_body(
             empty_panel(ui, colors, "No requests yet.");
         }
         LoadState::Loaded(rows) => {
-            for request in rows.iter().take(MAX_ROWS) {
+            for (index, request) in rows.iter().take(MAX_ROWS).enumerate() {
                 let status = request
                     .media
                     .as_ref()
@@ -2700,6 +3120,7 @@ fn requests_body(
                 let title = request_title(request);
                 let poster_url = request.poster_url();
                 let poster_key = format!("seerr:req:{}", request.id);
+                let insight = state.request_insights.get(index).and_then(Option::as_ref);
                 card_frame(colors, 12).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         draw_mini_poster(
@@ -2719,6 +3140,13 @@ fn requests_body(
                                 status_tone(status, colors),
                                 false,
                             );
+                            if let Some(insight) = insight {
+                                ui.add_space(6.0);
+                                if jump_pill(ui, insight.jump_label(), colors) {
+                                    pending_jump =
+                                        Some((insight.target_tab, insight.prefill_query.clone()));
+                                }
+                            }
                             ui.add_space(theme::SPACE_SM);
                             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                 ui.label(
@@ -2758,6 +3186,10 @@ fn requests_body(
                                             .size(12.0),
                                     );
                                 }
+                                if let Some(insight) = insight {
+                                    ui.add_space(4.0);
+                                    request_arr_insight_row(ui, insight, colors);
+                                }
                                 if let Some(overview) = request
                                     .overview
                                     .as_deref()
@@ -2781,6 +3213,9 @@ fn requests_body(
                 ui.add_space(8.0);
             }
         }
+    }
+    if let Some((tab, query)) = pending_jump {
+        state.jump_to_arr(tab, &query);
     }
     retry
 }
@@ -3081,7 +3516,8 @@ fn series_body(
                             };
                             let season_actions_list = state.services.season_actions(series, season);
                             egui::Frame::new()
-                                .fill(colors.panel)
+                                .fill(colors.surface())
+                                .stroke(colors.rim())
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
@@ -4225,6 +4661,450 @@ mod tests {
         assert!(snapshot.every_attempt_failed());
     }
 
+    fn seerr_request(
+        id: i64,
+        kind: &str,
+        title: &str,
+        year: Option<&str>,
+        tmdb_id: Option<i64>,
+        tvdb_id: Option<i64>,
+    ) -> SeerrRequestResponse {
+        SeerrRequestResponse {
+            id,
+            request_type: Some(kind.to_owned()),
+            title: Some(title.to_owned()),
+            year: year.map(str::to_owned),
+            media: Some(SeerrMediaInfo {
+                id,
+                tmdb_id,
+                tvdb_id,
+                media_type: Some(kind.to_owned()),
+                status: SeerrMediaStatus::Processing,
+            }),
+            ..SeerrRequestResponse::default()
+        }
+    }
+
+    #[test]
+    fn arr_insight_matches_active_radarr_queue_download() {
+        let request = seerr_request(1, "movie", "Dune", Some("2021"), Some(438631), None);
+        let movie = RadarrMovie {
+            id: 11,
+            tmdb_id: 438631,
+            title: "Dune".to_owned(),
+            year: 2021,
+            monitored: true,
+            ..RadarrMovie::default()
+        };
+        let queue_item = RadarrQueueItem {
+            id: 77,
+            movie_id: 11,
+            title: "Dune.2021.2160p".to_owned(),
+            status: "downloading".to_owned(),
+            tracked_download_state: "downloading".to_owned(),
+            size: 100.0,
+            size_left: 58.0,
+            timeleft: "12m".to_owned(),
+        };
+        let insight = match resolve_request_arr_insight(&request, &[movie], &[queue_item], &[], &[])
+        {
+            Some(insight) => insight,
+            None => panic!("expected a queue match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::Downloading);
+        assert_eq!(insight.progress.map(progress_percent), Some(42));
+        assert_eq!(insight.eta.as_deref(), Some("12m"));
+        assert_eq!(insight.status_label.as_deref(), Some("downloading"));
+        assert_eq!(
+            insight.badge_text(),
+            "Downloading 42% \u{00b7} 12m",
+            "badge label"
+        );
+        assert_eq!(insight.target_tab, RequestsTab::Queue);
+        assert_eq!(insight.jump_label(), "View Queue");
+        assert_eq!(insight.prefill_query, "Dune.2021.2160p");
+    }
+
+    #[test]
+    fn arr_insight_reports_on_disk_radarr_movie() {
+        let request = seerr_request(2, "movie", "Dune", Some("2021"), Some(438631), None);
+        let movie = RadarrMovie {
+            id: 11,
+            tmdb_id: 438631,
+            title: "Dune".to_owned(),
+            year: 2021,
+            monitored: true,
+            has_file: true,
+            ..RadarrMovie::default()
+        };
+        let insight = match resolve_request_arr_insight(&request, &[movie], &[], &[], &[]) {
+            Some(insight) => insight,
+            None => panic!("expected an on-disk match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::OnDisk);
+        assert_eq!(insight.badge_text(), "In Radarr \u{00b7} On Disk");
+        assert_eq!(insight.target_tab, RequestsTab::Movies);
+        assert_eq!(insight.jump_label(), "Open in Movies");
+        assert_eq!(insight.prefill_query, "Dune");
+    }
+
+    #[test]
+    fn arr_insight_reports_monitoring_with_or_without_a_release_date() {
+        let request = seerr_request(
+            3,
+            "movie",
+            "Blade Runner 2049",
+            Some("2017"),
+            Some(335984),
+            None,
+        );
+        let searching = RadarrMovie {
+            id: 13,
+            tmdb_id: 335984,
+            title: "Blade Runner 2049".to_owned(),
+            year: 2017,
+            monitored: true,
+            ..RadarrMovie::default()
+        };
+        let insight = match resolve_request_arr_insight(&request, &[searching], &[], &[], &[]) {
+            Some(insight) => insight,
+            None => panic!("expected a searching match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::Monitored);
+        assert_eq!(insight.badge_text(), "Monitored in Radarr");
+
+        let releasing = RadarrMovie {
+            id: 14,
+            tmdb_id: 335984,
+            title: "Blade Runner 2049".to_owned(),
+            year: 2017,
+            monitored: true,
+            digital_release: "2027-03-01T00:00:00Z".to_owned(),
+            ..RadarrMovie::default()
+        };
+        let insight = match resolve_request_arr_insight(&request, &[releasing], &[], &[], &[]) {
+            Some(insight) => insight,
+            None => panic!("expected a monitored release match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::Monitored);
+        assert_eq!(
+            insight.badge_text(),
+            "Monitored \u{00b7} Releases 2027-03-01"
+        );
+        assert_eq!(insight.release_date.as_deref(), Some("2027-03-01"));
+    }
+
+    #[test]
+    fn arr_insight_reports_sonarr_episode_stats() {
+        let request = seerr_request(
+            4,
+            "tv",
+            "Severance",
+            Some("2022"),
+            Some(95396),
+            Some(371980),
+        );
+        let series = SonarrSeries {
+            id: 21,
+            tvdb_id: 371980,
+            title: "Severance".to_owned(),
+            year: 2022,
+            monitored: true,
+            statistics: SonarrSeasonStats {
+                episode_file_count: 8,
+                episode_count: 10,
+                ..SonarrSeasonStats::default()
+            },
+            ..SonarrSeries::default()
+        };
+        let insight = match resolve_request_arr_insight(&request, &[], &[], &[series], &[]) {
+            Some(insight) => insight,
+            None => panic!("expected a series match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::InLibrary);
+        assert_eq!(insight.episode_stats, Some((8, 10)));
+        assert_eq!(insight.progress.map(progress_percent), Some(80));
+        assert_eq!(insight.badge_text(), "In Sonarr \u{00b7} 8/10 eps");
+        assert_eq!(insight.target_tab, RequestsTab::Series);
+        assert_eq!(insight.jump_label(), "Open in Series");
+        assert_eq!(insight.prefill_query, "Severance");
+    }
+
+    #[test]
+    fn arr_insight_falls_back_to_normalized_title_and_year() {
+        let request = seerr_request(
+            5,
+            "movie",
+            "The Matrix: Reloaded!",
+            Some("2003"),
+            None,
+            None,
+        );
+        let movie = RadarrMovie {
+            id: 31,
+            tmdb_id: 0,
+            title: "The Matrix Reloaded".to_owned(),
+            year: 2003,
+            has_file: true,
+            ..RadarrMovie::default()
+        };
+        let insight = match resolve_request_arr_insight(&request, &[movie], &[], &[], &[]) {
+            Some(insight) => insight,
+            None => panic!("expected a normalized title match"),
+        };
+        assert_eq!(insight.state, ArrLiveState::OnDisk);
+        assert_eq!(insight.prefill_query, "The Matrix Reloaded");
+
+        let wrong_year = RadarrMovie {
+            id: 32,
+            tmdb_id: 0,
+            title: "The Matrix Reloaded".to_owned(),
+            year: 1999,
+            has_file: true,
+            ..RadarrMovie::default()
+        };
+        assert!(resolve_request_arr_insight(&request, &[wrong_year], &[], &[], &[]).is_none());
+    }
+
+    #[test]
+    fn arr_insight_rejects_colliding_titles_and_unrelated_queue_ids() {
+        let request = seerr_request(1, "movie", "Dune", Some("2021"), Some(42), None);
+        let mut movie = RadarrMovie {
+            id: 7,
+            title: "Dune".into(),
+            tmdb_id: 99,
+            year: 2021,
+            has_file: true,
+            ..Default::default()
+        };
+        let queue = [RadarrQueueItem {
+            movie_id: 8,
+            title: "Dune.2021.1080p".into(),
+            ..Default::default()
+        }];
+        assert!(
+            resolve_request_arr_insight(&request, std::slice::from_ref(&movie), &queue, &[], &[])
+                .is_none()
+        );
+        movie.tmdb_id = 42;
+        assert_eq!(
+            resolve_request_arr_insight(&request, &[movie], &queue, &[], &[])
+                .unwrap()
+                .state,
+            ArrLiveState::OnDisk
+        );
+        let tv = seerr_request(2, "tv", "Dune", None, None, Some(23));
+        let series = SonarrSeries {
+            tvdb_id: 24,
+            title: "Dune".into(),
+            ..Default::default()
+        };
+        assert!(resolve_request_arr_insight(&tv, &[], &[], &[series], &[]).is_none());
+    }
+
+    #[test]
+    fn arr_insight_returns_none_when_no_arr_item_matches() {
+        let request = seerr_request(
+            6,
+            "movie",
+            "Nonexistent Film",
+            Some("2024"),
+            Some(999999),
+            None,
+        );
+        let unrelated = RadarrMovie {
+            id: 1,
+            tmdb_id: 111,
+            title: "Other Film".to_owned(),
+            year: 2024,
+            ..RadarrMovie::default()
+        };
+        assert!(resolve_request_arr_insight(&request, &[unrelated], &[], &[], &[]).is_none());
+
+        let series_request = seerr_request(7, "tv", "Missing Show", None, None, Some(12345));
+        let unrelated_series = SonarrSeries {
+            id: 2,
+            tvdb_id: 9999,
+            title: "Different Show".to_owned(),
+            year: 2020,
+            ..SonarrSeries::default()
+        };
+        assert!(
+            resolve_request_arr_insight(&series_request, &[], &[], &[unrelated_series], &[])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn arr_insight_jump_switches_tab_and_prefills_query() {
+        let mut state = MediaRequestsState::with_services(ServiceConfig::new(true, true, true));
+        state.set_movies(vec![
+            RadarrMovie {
+                id: 1,
+                title: "Dune".to_owned(),
+                year: 2021,
+                ..RadarrMovie::default()
+            },
+            RadarrMovie {
+                id: 2,
+                title: "Arrival".to_owned(),
+                year: 2016,
+                ..RadarrMovie::default()
+            },
+        ]);
+        state.set_series(vec![SonarrSeries {
+            id: 3,
+            title: "Severance".to_owned(),
+            year: 2022,
+            ..SonarrSeries::default()
+        }]);
+
+        state.jump_to_arr(RequestsTab::Movies, "Dune");
+        assert_eq!(state.tab(), RequestsTab::Movies);
+        assert_eq!(state.query(), "Dune");
+        let visible_movies: Vec<&str> = state
+            .visible_movies()
+            .iter()
+            .map(|movie| movie.title.as_str())
+            .collect();
+        assert_eq!(visible_movies, ["Dune"]);
+
+        state.jump_to_arr(RequestsTab::Series, "Severance");
+        assert_eq!(state.tab(), RequestsTab::Series);
+        assert_eq!(state.query(), "Severance");
+        let visible_series: Vec<&str> = state
+            .series_rows()
+            .iter()
+            .filter_map(|row| match row {
+                SeriesRow::Series(series) => Some(series.title.as_str()),
+                SeriesRow::Season(_, _) => None,
+            })
+            .collect();
+        assert_eq!(visible_series, ["Severance"]);
+    }
+
+    #[test]
+    fn arr_insight_badges_render_cleanly_across_themes() {
+        use kattri_settings::ThemePreset;
+
+        for preset in [
+            ThemePreset::JellyfinDark,
+            ThemePreset::WarmDark,
+            ThemePreset::Light,
+        ] {
+            let colors = crate::theme::palette_for(preset);
+            let mut state = MediaRequestsState::with_services(ServiceConfig::new(true, true, true));
+            let requests = vec![
+                seerr_request(1, "movie", "Dune", Some("2021"), Some(438631), None),
+                seerr_request(2, "movie", "Arrival", Some("2016"), Some(329865), None),
+                seerr_request(
+                    3,
+                    "movie",
+                    "Blade Runner 2049",
+                    Some("2017"),
+                    Some(335984),
+                    None,
+                ),
+                seerr_request(
+                    4,
+                    "tv",
+                    "Severance",
+                    Some("2022"),
+                    Some(95396),
+                    Some(371980),
+                ),
+            ];
+            state.set_movies(vec![
+                RadarrMovie {
+                    id: 11,
+                    tmdb_id: 438631,
+                    title: "Dune".to_owned(),
+                    year: 2021,
+                    monitored: true,
+                    ..RadarrMovie::default()
+                },
+                RadarrMovie {
+                    id: 12,
+                    tmdb_id: 329865,
+                    title: "Arrival".to_owned(),
+                    year: 2016,
+                    monitored: true,
+                    has_file: true,
+                    ..RadarrMovie::default()
+                },
+                RadarrMovie {
+                    id: 13,
+                    tmdb_id: 335984,
+                    title: "Blade Runner 2049".to_owned(),
+                    year: 2017,
+                    monitored: true,
+                    ..RadarrMovie::default()
+                },
+            ]);
+            state.set_series(vec![SonarrSeries {
+                id: 21,
+                tvdb_id: 371980,
+                title: "Severance".to_owned(),
+                year: 2022,
+                monitored: true,
+                statistics: SonarrSeasonStats {
+                    episode_file_count: 8,
+                    episode_count: 10,
+                    ..SonarrSeasonStats::default()
+                },
+                ..SonarrSeries::default()
+            }]);
+            state.set_queue(QueueSnapshot {
+                radarr: vec![RadarrQueueItem {
+                    id: 77,
+                    movie_id: 11,
+                    title: "Dune.2021.2160p".to_owned(),
+                    status: "downloading".to_owned(),
+                    tracked_download_state: "downloading".to_owned(),
+                    size: 100.0,
+                    size_left: 58.0,
+                    timeleft: "12m".to_owned(),
+                }],
+                sonarr: Vec::new(),
+                radarr_status: QueueStatus::Loaded,
+                sonarr_status: QueueStatus::Loaded,
+            });
+            let queue = state.queue.loaded().unwrap();
+            let insights: Vec<_> = requests
+                .iter()
+                .map(|r| {
+                    resolve_request_arr_insight(
+                        r,
+                        state.movies.rows(),
+                        &queue.radarr,
+                        state.series.rows(),
+                        &queue.sonarr,
+                    )
+                })
+                .collect();
+            assert!(insights.iter().all(Option::is_some));
+            state.set_requests(requests, insights);
+            state.select_tab(RequestsTab::Requests);
+
+            let context = egui::Context::default();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_actions, chrome) = show(ui, &mut state, colors, None);
+                    assert!(!chrome.open_service_connections);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(state.tab(), RequestsTab::Requests);
+        }
+    }
+
     #[test]
     fn redesigned_tabs_render_cleanly_across_themes() {
         use jellyfin_api::seerr::SeerrRequestedBy;
@@ -4256,7 +5136,7 @@ mod tests {
                 },
                 seerr_hit(2, "tv", SeerrMediaStatus::Processing),
             ]);
-            state.set_requests(vec![SeerrRequestResponse {
+            let requests = vec![SeerrRequestResponse {
                 id: 332,
                 request_type: Some("movie".to_owned()),
                 title: Some("Arrival".to_owned()),
@@ -4274,7 +5154,8 @@ mod tests {
                     ..SeerrMediaInfo::default()
                 }),
                 ..SeerrRequestResponse::default()
-            }]);
+            }];
+            state.set_requests(requests, vec![]);
             state.set_movies(vec![RadarrMovie {
                 id: 101,
                 title: "Avatar: Fire and Ash".to_owned(),

@@ -512,8 +512,8 @@ fn user_row(
         .is_some_and(|current_id| same_user_id(current_id, &user.id));
     let current_user_known = current_user_is_known(snapshot);
     egui::Frame::new()
-        .fill(colors.panel)
-        .stroke(egui::Stroke::new(1.0, colors.divider))
+        .fill(colors.surface())
+        .stroke(colors.rim())
         .corner_radius(egui::CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(14, 10))
         .show(ui, |ui| {

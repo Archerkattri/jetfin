@@ -103,6 +103,42 @@ fn player_kind(kind: ExternalPlayerKind) -> PlayerKind {
     }
 }
 
+/// Environment hints for a custom player script: resume offset and IPC address only.
+fn custom_player_environment(
+    kind: PlayerKind,
+    resume_ticks: Option<i64>,
+    ipc_address: Option<&Path>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    if kind != PlayerKind::Custom {
+        return Vec::new();
+    }
+    let resume_ticks = resume_ticks.and_then(|ticks| u64::try_from(ticks).ok());
+    external_player::custom_player_env(resume_ticks, ipc_address.map(Path::as_os_str))
+}
+
+fn configure_player_environment(
+    command: &mut Command,
+    kind: PlayerKind,
+    resume_ticks: Option<i64>,
+    ipc_address: Option<&Path>,
+) {
+    // A player inherits the desktop environment, including any validation credentials
+    // and stale script hints. Only set hints belonging to this playback.
+    for key in [
+        "KATTRI_DEBUG_URL",
+        "KATTRI_DEBUG_USER",
+        "KATTRI_DEBUG_PASSWORD",
+        "JELLYFIN_TEST_URL",
+        "JELLYFIN_TEST_USER",
+        "JELLYFIN_TEST_PASSWORD",
+        "JETFIN_START_SECONDS",
+        "JETFIN_IPC_SERVER",
+    ] {
+        command.env_remove(key);
+    }
+    command.envs(custom_player_environment(kind, resume_ticks, ipc_address));
+}
+
 fn known_install_locations() -> Vec<PathBuf> {
     let mut locations = Vec::new();
     if cfg!(windows) {
@@ -273,8 +309,9 @@ impl ExternalPlayback {
         session_generation: u64,
     ) -> Result<Self, ExternalPlayerError> {
         let kind = player_kind(settings.external_player_kind);
+        let takes_mpv_options = settings.external_player_takes_mpv_options;
         let platform = host_platform();
-        let ipc_address = match kind.ipc_support() {
+        let ipc_address = match external_player::ipc_support_with_options(kind, takes_mpv_options) {
             IpcSupport::MpvJson => Some(external_player::ipc_address(
                 platform,
                 std::process::id(),
@@ -297,14 +334,17 @@ impl ExternalPlayback {
             |candidate| candidate.exists(),
             |candidate| candidate.is_file(),
         )?;
-        let arguments = external_player::launch_arguments(
+        let arguments = external_player::launch_arguments_with_options(
             kind,
             platform,
             url,
             resume_ticks,
             ipc_address.as_deref(),
+            takes_mpv_options,
         )?;
-        let child = Command::new(&program)
+        let mut command = Command::new(&program);
+        configure_player_environment(&mut command, kind, resume_ticks, ipc_address.as_deref());
+        let child = command
             .args(&arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -433,6 +473,7 @@ impl Drop for ExternalPlayback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
 
     fn test_address(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -460,5 +501,135 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = ipc_progress_after_spawn(Ok(()), receiver, cancel, test_address("started"));
         assert!(progress.is_some());
+    }
+
+    fn playback_settings(kind: ExternalPlayerKind, takes_mpv_options: bool) -> PlaybackSettings {
+        PlaybackSettings {
+            external_player: true,
+            external_player_kind: kind,
+            external_player_takes_mpv_options: takes_mpv_options,
+            ..PlaybackSettings::default()
+        }
+    }
+
+    #[test]
+    fn player_environment_excludes_validation_credentials_and_stale_script_hints() {
+        for kind in [PlayerKind::Custom, PlayerKind::Mpv, PlayerKind::Vlc] {
+            let mut command = Command::new("fixture");
+            configure_player_environment(&mut command, kind, None, None);
+            let vars = command
+                .get_envs()
+                .collect::<std::collections::BTreeMap<_, _>>();
+            for key in [
+                "KATTRI_DEBUG_PASSWORD",
+                "KATTRI_DEBUG_USER",
+                "KATTRI_DEBUG_URL",
+                "JELLYFIN_TEST_PASSWORD",
+                "JELLYFIN_TEST_USER",
+                "JELLYFIN_TEST_URL",
+                "JETFIN_START_SECONDS",
+                "JETFIN_IPC_SERVER",
+            ] {
+                assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}");
+            }
+        }
+        let mut command = Command::new("fixture");
+        configure_player_environment(&mut command, PlayerKind::Custom, Some(42_000_000), None);
+        let vars = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            vars[OsStr::new("JETFIN_START_SECONDS")],
+            Some(OsStr::new("4.2"))
+        );
+        assert_eq!(vars[OsStr::new("JETFIN_IPC_SERVER")], None);
+    }
+
+    #[test]
+    fn custom_mpv_options_setting_enables_ipc_and_mpv_argv() {
+        let settings = playback_settings(ExternalPlayerKind::Custom, true);
+        let kind = player_kind(settings.external_player_kind);
+        assert_eq!(
+            external_player::ipc_support_with_options(
+                kind,
+                settings.external_player_takes_mpv_options
+            ),
+            IpcSupport::MpvJson
+        );
+        let ipc = Path::new(r"\\.\pipe\jetfin-mpv-test");
+        let arguments = external_player::launch_arguments_with_options(
+            kind,
+            host_platform(),
+            "http://127.0.0.1:1/r/token",
+            Some(42_000_000),
+            Some(ipc),
+            settings.external_player_takes_mpv_options,
+        )
+        .expect("arguments");
+        assert!(arguments.iter().any(|arg| arg == "--force-window=yes"));
+        assert!(arguments.iter().any(|arg| arg == "--start=4.200"));
+        assert!(arguments.iter().any(|arg| arg == "--"));
+        assert!(
+            arguments
+                .iter()
+                .any(|arg| { arg.to_string_lossy().starts_with("--input-ipc-server=") })
+        );
+        assert_eq!(
+            arguments.last().map(|arg| arg.as_os_str()),
+            Some(OsStr::new("http://127.0.0.1:1/r/token"))
+        );
+    }
+
+    #[test]
+    fn custom_without_mpv_options_keeps_ipc_off_and_uses_env_hints() {
+        let settings = playback_settings(ExternalPlayerKind::Custom, false);
+        let kind = player_kind(settings.external_player_kind);
+        assert_eq!(
+            external_player::ipc_support_with_options(
+                kind,
+                settings.external_player_takes_mpv_options
+            ),
+            IpcSupport::Unsupported
+        );
+        let arguments = external_player::launch_arguments_with_options(
+            kind,
+            host_platform(),
+            "http://127.0.0.1:1/r/token",
+            Some(42_000_000),
+            None,
+            settings.external_player_takes_mpv_options,
+        )
+        .expect("arguments");
+        assert_eq!(arguments, [OsString::from("http://127.0.0.1:1/r/token")]);
+        let environment = custom_player_environment(kind, Some(42_000_000), None);
+        assert_eq!(
+            environment,
+            [("JETFIN_START_SECONDS", OsString::from("4.2"))]
+        );
+        let ipc = Path::new(r"\\.\pipe\jetfin-mpv-test");
+        let with_ipc = custom_player_environment(kind, Some(42_000_000), Some(ipc));
+        assert_eq!(
+            with_ipc,
+            [
+                ("JETFIN_START_SECONDS", OsString::from("4.2")),
+                (
+                    "JETFIN_IPC_SERVER",
+                    OsString::from(r"\\.\pipe\jetfin-mpv-test")
+                ),
+            ]
+        );
+        for (key, value) in &with_ipc {
+            let text = value.to_string_lossy();
+            assert!(!text.contains("http"), "{key} leaked a URL");
+            assert!(!text.contains("token"), "{key} leaked a token");
+        }
+    }
+
+    #[test]
+    fn built_in_players_receive_no_custom_env_hints() {
+        for kind in [PlayerKind::Mpv, PlayerKind::Vlc] {
+            let ipc = Path::new(r"\\.\pipe\jetfin-mpv-test");
+            assert!(custom_player_environment(kind, Some(42_000_000), Some(ipc)).is_empty());
+        }
     }
 }

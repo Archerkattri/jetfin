@@ -242,6 +242,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
                 "external_player",
                 "external_player_kind",
                 "external_player_path",
+                "external_player_takes_mpv_options",
                 "max_streaming_bitrate",
                 "theme_media",
             ][..],

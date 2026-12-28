@@ -12,7 +12,7 @@ use jellyfin_api::trickplay::{TrickplayInfo, pick_resolution};
 pub(crate) const MAX_SHEETS: usize = 4;
 /// Sheet requests in flight at once, so a fast drag does not queue the whole video.
 const MAX_PENDING: usize = 2;
-/// A decoded sheet normally uses about 23 MiB; reject unexpectedly large textures before upload.
+/// Budget for all retained RGBA sheets, also the largest accepted single sheet.
 const MAX_DECODED_SHEET_BYTES: usize = 64 * 1024 * 1024;
 
 /// One thumbnail ready to paint: a texture and the part of it that holds the thumbnail.
@@ -143,7 +143,7 @@ impl TrickplayState {
         ctx: &egui::Context,
         request_id: u64,
         item_id: &str,
-        image: Option<(u32, u32, Vec<u8>)>,
+        image: Option<egui::ColorImage>,
     ) {
         let Some(index) = self.pending.remove(&request_id) else {
             return;
@@ -151,44 +151,68 @@ impl TrickplayState {
         if self.item_id.as_deref() != Some(item_id) {
             return;
         }
-        let Some((width, height, rgba)) = image else {
+        let Some(image) = image else {
             self.failed.insert(index);
             return;
         };
-        let size = [width as usize, height as usize];
-        let Some(decoded_bytes) = size[0]
-            .checked_mul(size[1])
-            .and_then(|pixels| pixels.checked_mul(4))
-        else {
+        let size = image.size;
+        let max_side = ctx.input(|input| input.max_texture_side);
+        let Some(bytes) = sheet_bytes(size).filter(|&bytes| {
+            bytes / 4 == image.pixels.len() && size.iter().all(|&side| side <= max_side)
+        }) else {
             self.failed.insert(index);
             return;
         };
-        if size.contains(&0)
-            || decoded_bytes > MAX_DECODED_SHEET_BYTES
-            || decoded_bytes != rgba.len()
-        {
-            self.failed.insert(index);
-            return;
+        self.sheets.retain(|sheet| sheet.index != index);
+        let mut used: usize = self.sheets.iter().map(Sheet::bytes).sum();
+        while self.sheets.len() >= MAX_SHEETS || used + bytes > MAX_DECODED_SHEET_BYTES {
+            let Some(oldest) = self.sheets.pop_front() else {
+                break;
+            };
+            used -= oldest.bytes();
         }
         let texture = ctx.load_texture(
             format!("kattri-trickplay:{item_id}:{index}"),
-            egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
+            image,
             egui::TextureOptions::LINEAR,
         );
-        self.sheets.retain(|sheet| sheet.index != index);
         self.sheets.push_back(Sheet {
             index,
             texture,
             size,
         });
-        while self.sheets.len() > MAX_SHEETS {
-            self.sheets.pop_front();
-        }
     }
 
     #[cfg(test)]
     fn loaded_sheets(&self) -> Vec<u32> {
         self.sheets.iter().map(|sheet| sheet.index).collect()
+    }
+}
+
+impl Sheet {
+    fn bytes(&self) -> usize {
+        self.size[0] * self.size[1] * 4
+    }
+}
+
+pub(crate) fn sheet_bytes([width, height]: [usize; 2]) -> Option<usize> {
+    let bytes = width.checked_mul(height)?.checked_mul(4)?;
+    (1..=MAX_DECODED_SHEET_BYTES)
+        .contains(&bytes)
+        .then_some(bytes)
+}
+
+pub(crate) fn sheet_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    // JPEG sheets are opaque. Reduce alpha in cache-sized blocks so the compiler can
+    // vectorize the scan and we can stop early for sheets that need premultiplication.
+    let (pixels, _) = rgba.as_chunks::<4>();
+    let opaque = pixels
+        .chunks(1024)
+        .all(|block| block.iter().fold(255, |alpha, p| alpha & p[3]) == 255);
+    if opaque {
+        egui::ColorImage::from_rgba_premultiplied(size, rgba)
+    } else {
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba)
     }
 }
 
@@ -226,6 +250,45 @@ fn thumbnail_in(
 mod tests {
     use super::*;
 
+    #[test]
+    fn sheet_conversion_matches_egui_across_block_boundaries() {
+        let mut rgba = [19, 88, 217, 255].repeat(1026);
+        for (pixel, alpha) in [(0, 255), (1025, 128), (1024, 0), (1023, 254), (0, 1)] {
+            rgba[pixel * 4 + 3] = alpha;
+            assert_eq!(
+                sheet_image([1026, 1], &rgba).pixels,
+                egui::ColorImage::from_rgba_unmultiplied([1026, 1], &rgba).pixels
+            );
+            rgba[pixel * 4 + 3] = 255;
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing only, run with --ignored --nocapture"]
+    fn benchmark_opaque_sheet_conversion() {
+        use std::hint::black_box;
+        let rgba = [19, 88, 217, 255].repeat(3200 * 1800);
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..22 {
+            for i in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let image = if i == 0 {
+                    egui::ColorImage::from_rgba_unmultiplied([3200, 1800], black_box(&rgba))
+                } else {
+                    sheet_image([3200, 1800], black_box(&rgba))
+                };
+                black_box(image);
+                if round >= 2 {
+                    samples[i].push(start.elapsed());
+                }
+            }
+        }
+        for (name, mut times) in ["egui", "sheet_image"].into_iter().zip(samples) {
+            times.sort_unstable();
+            eprintln!("{name} median {:?}", times[times.len() / 2]);
+        }
+    }
+
     fn info() -> TrickplayInfo {
         TrickplayInfo {
             width: 4,
@@ -237,8 +300,8 @@ mod tests {
         }
     }
 
-    fn sheet_pixels() -> Option<(u32, u32, Vec<u8>)> {
-        Some((8, 4, vec![255; 8 * 4 * 4]))
+    fn sheet_pixels() -> Option<egui::ColorImage> {
+        Some(egui::ColorImage::filled([8, 4], egui::Color32::WHITE))
     }
 
     fn started() -> TrickplayState {
@@ -308,6 +371,48 @@ mod tests {
     }
 
     #[test]
+    fn large_sheets_respect_the_byte_budget_and_recent_hits() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.max_texture_side = 4096);
+        let mut state = started();
+        for index in 0..3 {
+            if index == 2 {
+                assert!(state.thumbnail(Duration::ZERO).0.is_some());
+            }
+            let id = 10 + u64::from(index);
+            state.sheet_requested(id, index);
+            state.sheet_loaded(
+                &ctx,
+                id,
+                "ep",
+                Some(egui::ColorImage::filled([3200, 1800], egui::Color32::WHITE)),
+            );
+        }
+        assert_eq!(state.loaded_sheets(), [0, 2]);
+        assert_eq!(state.thumbnail(Duration::from_secs(4)).1.unwrap().sheet, 1);
+    }
+
+    #[test]
+    fn renderer_limit_is_checked_before_eviction_or_upload() {
+        let ctx = egui::Context::default();
+        ctx.input_mut(|input| input.max_texture_side = 8);
+        let mut state = started();
+        state.sheet_requested(10, 0);
+        state.sheet_loaded(&ctx, 10, "ep", sheet_pixels());
+        for (id, size) in [(11, [9, 4]), (12, [4, 9])] {
+            state.sheet_requested(id, 1);
+            state.sheet_loaded(
+                &ctx,
+                id,
+                "ep",
+                Some(egui::ColorImage::filled(size, egui::Color32::WHITE)),
+            );
+            assert!(state.failed.contains(&1));
+            assert_eq!(state.loaded_sheets(), [0]);
+        }
+    }
+
+    #[test]
     fn a_sheet_for_a_previous_item_is_dropped() {
         let ctx = egui::Context::default();
         let mut state = started();
@@ -322,12 +427,22 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = started();
         state.sheet_requested(10, 0);
-        state.sheet_loaded(&ctx, 10, "ep", Some((0, 0, Vec::new())));
+        state.sheet_loaded(
+            &ctx,
+            10,
+            "ep",
+            Some(egui::ColorImage::filled([0, 0], egui::Color32::WHITE)),
+        );
         assert!(state.loaded_sheets().is_empty());
         assert!(state.failed.contains(&0));
 
         state.sheet_requested(11, 1);
-        state.sheet_loaded(&ctx, 11, "ep", Some((4096, 4096, vec![0])));
+        let mut malformed = sheet_pixels().unwrap();
+        malformed.size = [4096, 4096];
+        state.sheet_loaded(&ctx, 11, "ep", Some(malformed));
+        assert_eq!(sheet_bytes([4096, 4096]), Some(MAX_DECODED_SHEET_BYTES));
+        assert_eq!(sheet_bytes([4096, 4097]), None);
+        assert_eq!(sheet_bytes([usize::MAX, 2]), None);
         assert!(state.loaded_sheets().is_empty());
         assert!(state.failed.contains(&1));
     }

@@ -55,6 +55,94 @@ impl SeriesId {
     }
 }
 
+/// Supported track languages as `(canonical ISO 639-2/T code, English name)`.
+///
+/// The canonical code is what [`LanguageCode::canonical_iso639_2`] returns for every equivalent
+/// ISO 639-1 and ISO 639-2/B code in the same row of [`ISO639_EQUIVALENCES`].
+pub const SUPPORTED_TRACK_LANGUAGES: &[(&str, &str)] = &[
+    ("eng", "English"),
+    ("ukr", "Ukrainian"),
+    ("nld", "Dutch"),
+    ("deu", "German"),
+    ("fra", "French"),
+    ("spa", "Spanish"),
+    ("ita", "Italian"),
+    ("por", "Portuguese"),
+    ("pol", "Polish"),
+    ("tur", "Turkish"),
+    ("swe", "Swedish"),
+    ("ces", "Czech"),
+    ("jpn", "Japanese"),
+    ("kor", "Korean"),
+    ("zho", "Chinese"),
+    ("rus", "Russian"),
+    ("ara", "Arabic"),
+    ("hin", "Hindi"),
+    ("tha", "Thai"),
+    ("vie", "Vietnamese"),
+    ("ind", "Indonesian"),
+    ("ron", "Romanian"),
+    ("hun", "Hungarian"),
+    ("ell", "Greek"),
+    ("fin", "Finnish"),
+    ("dan", "Danish"),
+    ("nor", "Norwegian"),
+    ("heb", "Hebrew"),
+    ("bul", "Bulgarian"),
+    ("hrv", "Croatian"),
+    ("slk", "Slovak"),
+    ("srp", "Serbian"),
+    ("cat", "Catalan"),
+    ("msa", "Malay"),
+    ("tam", "Tamil"),
+    ("tel", "Telugu"),
+    ("ben", "Bengali"),
+    ("fas", "Persian"),
+];
+
+/// ISO 639-1, ISO 639-2/B, and ISO 639-2/T equivalence classes. The first element of each row is
+/// the canonical ISO 639-2/T code; every alias in the row maps to that canonical code.
+const ISO639_EQUIVALENCES: &[(&str, &[&str])] = &[
+    ("eng", &["en", "eng"]),
+    ("ukr", &["uk", "ukr"]),
+    ("nld", &["nl", "nld", "dut"]),
+    ("deu", &["de", "deu", "ger"]),
+    ("fra", &["fr", "fra", "fre"]),
+    ("spa", &["es", "spa"]),
+    ("ita", &["it", "ita"]),
+    ("por", &["pt", "por"]),
+    ("pol", &["pl", "pol"]),
+    ("tur", &["tr", "tur"]),
+    ("swe", &["sv", "swe"]),
+    ("ces", &["cs", "ces", "cze"]),
+    ("jpn", &["ja", "jpn"]),
+    ("kor", &["ko", "kor"]),
+    ("zho", &["zh", "zho", "chi"]),
+    ("rus", &["ru", "rus"]),
+    ("ara", &["ar", "ara"]),
+    ("hin", &["hi", "hin"]),
+    ("tha", &["th", "tha"]),
+    ("vie", &["vi", "vie"]),
+    ("ind", &["id", "ind"]),
+    ("ron", &["ro", "ron", "rum"]),
+    ("hun", &["hu", "hun"]),
+    ("ell", &["el", "ell", "gre"]),
+    ("fin", &["fi", "fin"]),
+    ("dan", &["da", "dan"]),
+    ("nor", &["no", "nor", "nob", "nno"]),
+    ("heb", &["he", "heb"]),
+    ("bul", &["bg", "bul"]),
+    ("hrv", &["hr", "hrv"]),
+    ("slk", &["sk", "slk", "slo"]),
+    ("srp", &["sr", "srp"]),
+    ("cat", &["ca", "cat"]),
+    ("msa", &["ms", "msa", "may"]),
+    ("tam", &["ta", "tam"]),
+    ("tel", &["te", "tel"]),
+    ("ben", &["bn", "ben"]),
+    ("fas", &["fa", "fas", "per"]),
+];
+
 /// An ISO 639 language code: two or three ASCII letters, stored in lowercase.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct LanguageCode(String);
@@ -73,6 +161,20 @@ impl LanguageCode {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Canonical ISO 639-2/T code when this code belongs to the equivalence table, otherwise this
+    /// code unchanged.
+    pub fn canonical_iso639_2(&self) -> &str {
+        ISO639_EQUIVALENCES
+            .iter()
+            .find(|entry| entry.1.contains(&self.0.as_str()))
+            .map_or(self.as_str(), |entry| entry.0)
+    }
+
+    /// True when both codes name the same language according to ISO 639-1/2 equivalence.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.canonical_iso639_2() == other.canonical_iso639_2()
     }
 }
 
@@ -109,6 +211,118 @@ impl TrackLanguage {
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
+}
+
+/// True when a title contains a commentary keyword as a whole ASCII word, case-insensitively.
+pub fn title_indicates_commentary(title: Option<&str>) -> bool {
+    const KEYWORDS: &[&str] = &["commentary", "commentaries"];
+    contains_title_keyword(title, KEYWORDS)
+}
+
+/// True when a title contains a dub keyword as a whole ASCII word, case-insensitively.
+pub fn title_indicates_dub(title: Option<&str>) -> bool {
+    const KEYWORDS: &[&str] = &["dub", "dubs", "dubbed", "dubbing"];
+    contains_title_keyword(title, KEYWORDS)
+}
+
+fn contains_title_keyword(title: Option<&str>, keywords: &[&str]) -> bool {
+    let Some(title) = title else {
+        return false;
+    };
+    title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .any(|token| {
+            keywords
+                .iter()
+                .any(|keyword| token.eq_ignore_ascii_case(keyword))
+        })
+}
+
+/// A pure audio-track description used to choose a sensible default when the viewer has no
+/// remembered language for the item.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioTrackCandidate {
+    pub language: Option<LanguageCode>,
+    pub title: Option<String>,
+    pub is_default: bool,
+    pub is_commentary: bool,
+    pub is_dub: bool,
+}
+
+impl AudioTrackCandidate {
+    /// Build a candidate from raw server strings. An unusable language becomes `None`, an unusable
+    /// title is dropped, and commentary or dub flags are detected from title keywords.
+    pub fn from_raw(language: Option<&str>, title: Option<&str>, is_default: bool) -> Self {
+        let title = sanitize_title(title);
+        Self {
+            language: language.and_then(LanguageCode::parse),
+            is_commentary: title_indicates_commentary(title.as_deref()),
+            is_dub: title_indicates_dub(title.as_deref()),
+            title,
+            is_default,
+        }
+    }
+}
+
+fn is_clean_audio(track: &AudioTrackCandidate) -> bool {
+    !track.is_commentary && !track.is_dub
+}
+
+/// Pick the first track matching `language`, preferring a non-commentary and non-dub track.
+fn pick_matching_language(
+    tracks: &[AudioTrackCandidate],
+    language: &LanguageCode,
+) -> Option<usize> {
+    let mut flagged_match = None;
+    for (index, track) in tracks.iter().enumerate() {
+        let Some(track_language) = track.language.as_ref() else {
+            continue;
+        };
+        if !track_language.matches(language) {
+            continue;
+        }
+        if is_clean_audio(track) {
+            return Some(index);
+        }
+        flagged_match.get_or_insert(index);
+    }
+    flagged_match
+}
+
+/// Choose the default audio track for an item that has no remembered series language.
+///
+/// Order: the preferred language, then the original language, then the file's default track
+/// (skipping commentary and dub tracks when another clean default or clean track exists). It never
+/// assumes English when the file does not mark an English track as preferred by these rules.
+/// Returns `None` only when `tracks` is empty.
+pub fn choose_default_audio_fallback(
+    tracks: &[AudioTrackCandidate],
+    preferred: Option<&LanguageCode>,
+    original: Option<&LanguageCode>,
+) -> Option<usize> {
+    if tracks.is_empty() {
+        return None;
+    }
+    if let Some(index) = preferred.and_then(|preferred| pick_matching_language(tracks, preferred)) {
+        return Some(index);
+    }
+    if let Some(index) = original.and_then(|original| pick_matching_language(tracks, original)) {
+        return Some(index);
+    }
+    if let Some(index) = tracks
+        .iter()
+        .position(|track| track.is_default && is_clean_audio(track))
+    {
+        return Some(index);
+    }
+    if let Some(index) = tracks.iter().position(is_clean_audio) {
+        return Some(index);
+    }
+    if let Some(index) = tracks.iter().position(|track| track.is_default) {
+        return Some(index);
+    }
+    Some(0)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,7 +423,10 @@ pub struct SeriesLanguageMemory {
 fn pick_index(stored: &StoredTrack, tracks: &[TrackLanguage]) -> Option<usize> {
     let mut first_match = None;
     for (index, track) in tracks.iter().enumerate() {
-        if track.language.as_ref() != Some(&stored.language) {
+        let Some(track_language) = track.language.as_ref() else {
+            continue;
+        };
+        if !track_language.matches(&stored.language) {
             continue;
         }
         if stored.title.is_some() && track.title.as_deref() == stored.title.as_deref() {
@@ -804,5 +1021,393 @@ mod tests {
         let entry = memory.entry_for(EPISODE_1).expect("test entry must parse");
         assert!(entry.subtitle_disabled());
         assert!(entry.subtitle_language().is_none());
+    }
+
+    fn code(raw: &str) -> LanguageCode {
+        LanguageCode::parse(raw).expect("test language code must parse")
+    }
+
+    fn candidate(
+        language: Option<&str>,
+        title: Option<&str>,
+        is_default: bool,
+        is_commentary: bool,
+        is_dub: bool,
+    ) -> AudioTrackCandidate {
+        AudioTrackCandidate {
+            language: language.map(code),
+            title: title.map(str::to_owned),
+            is_default,
+            is_commentary,
+            is_dub,
+        }
+    }
+
+    #[test]
+    fn iso639_codes_canonicalize_and_match_across_forms() {
+        let pairs: &[(&str, &[&str])] = &[
+            ("eng", &["en", "eng"]),
+            ("ukr", &["uk", "ukr"]),
+            ("nld", &["nl", "nld", "dut"]),
+            ("deu", &["de", "deu", "ger"]),
+            ("fra", &["fr", "fra", "fre"]),
+            ("spa", &["es", "spa"]),
+            ("ita", &["it", "ita"]),
+            ("por", &["pt", "por"]),
+            ("pol", &["pl", "pol"]),
+            ("tur", &["tr", "tur"]),
+            ("swe", &["sv", "swe"]),
+            ("ces", &["cs", "ces", "cze"]),
+            ("jpn", &["ja", "jpn"]),
+            ("kor", &["ko", "kor"]),
+            ("zho", &["zh", "zho", "chi"]),
+            ("rus", &["ru", "rus"]),
+            ("ara", &["ar", "ara"]),
+            ("hin", &["hi", "hin"]),
+            ("tha", &["th", "tha"]),
+            ("vie", &["vi", "vie"]),
+            ("ind", &["id", "ind"]),
+            ("ron", &["ro", "ron", "rum"]),
+            ("hun", &["hu", "hun"]),
+            ("ell", &["el", "ell", "gre"]),
+            ("fin", &["fi", "fin"]),
+            ("dan", &["da", "dan"]),
+            ("nor", &["no", "nor", "nob", "nno"]),
+            ("heb", &["he", "heb"]),
+            ("bul", &["bg", "bul"]),
+            ("hrv", &["hr", "hrv"]),
+            ("slk", &["sk", "slk", "slo"]),
+            ("srp", &["sr", "srp"]),
+            ("cat", &["ca", "cat"]),
+            ("msa", &["ms", "msa", "may"]),
+            ("tam", &["ta", "tam"]),
+            ("tel", &["te", "tel"]),
+            ("ben", &["bn", "ben"]),
+            ("fas", &["fa", "fas", "per"]),
+        ];
+
+        for &(canonical, codes) in pairs {
+            let expected = code(canonical);
+            assert_eq!(expected.canonical_iso639_2(), canonical);
+            for &raw in codes {
+                let parsed = code(raw);
+                assert_eq!(
+                    parsed.canonical_iso639_2(),
+                    canonical,
+                    "{raw} should canonicalize to {canonical}"
+                );
+                assert!(parsed.matches(&expected), "{raw} should match {canonical}");
+            }
+            assert!(code(codes[0]).matches(&code(canonical)));
+        }
+
+        let unknown = code("xyz");
+        assert_eq!(unknown.canonical_iso639_2(), "xyz");
+        assert!(unknown.matches(&code("xyz")));
+        assert!(!unknown.matches(&code("abc")));
+        assert!(!unknown.matches(&code("en")));
+        assert!(!code("en").matches(&code("de")));
+    }
+
+    #[test]
+    fn supported_languages_have_unique_valid_entries_and_cover_the_table() {
+        assert!(SUPPORTED_TRACK_LANGUAGES.len() >= 33);
+        let mut canonical_codes: Vec<&str> = SUPPORTED_TRACK_LANGUAGES
+            .iter()
+            .map(|&(canonical, _)| canonical)
+            .collect();
+        for &(canonical, name) in SUPPORTED_TRACK_LANGUAGES {
+            assert_eq!(canonical.len(), 3);
+            assert!(canonical.bytes().all(|byte| byte.is_ascii_lowercase()));
+            assert!(!name.trim().is_empty());
+            assert!(!name.chars().any(char::is_control));
+            let parsed = code(canonical);
+            assert_eq!(parsed.as_str(), canonical);
+            assert_eq!(parsed.canonical_iso639_2(), canonical);
+        }
+        let total = canonical_codes.len();
+        canonical_codes.sort_unstable();
+        canonical_codes.dedup();
+        assert_eq!(canonical_codes.len(), total);
+
+        let mut table_codes: Vec<&str> = ISO639_EQUIVALENCES
+            .iter()
+            .map(|&(canonical, _)| canonical)
+            .collect();
+        table_codes.sort_unstable();
+        assert_eq!(table_codes, canonical_codes);
+
+        for &(canonical, aliases) in ISO639_EQUIVALENCES {
+            assert!(aliases.contains(&canonical));
+            for &alias in aliases {
+                let parsed = code(alias);
+                assert_eq!(parsed.canonical_iso639_2(), canonical);
+                assert!(parsed.matches(&code(canonical)));
+            }
+        }
+    }
+
+    #[test]
+    fn pick_index_matches_equivalent_iso639_codes_and_keeps_stored_form() {
+        let mut memory = SeriesLanguageMemory::default();
+        memory.record_audio(Some(EPISODE_1), &track("uk"));
+        assert_eq!(
+            memory
+                .entry_for(EPISODE_1)
+                .and_then(|entry| entry.audio_language())
+                .map(LanguageCode::as_str),
+            Some("uk")
+        );
+        assert_eq!(
+            memory.choose_audio(EPISODE_2_HYPHENATED, &[track("eng"), track("ukr")]),
+            AudioChoice::Track(1)
+        );
+
+        memory.record_audio(Some(EPISODE_1), &track("dut"));
+        assert_eq!(
+            memory.choose_audio(EPISODE_1, &[track("eng"), track("nld")]),
+            AudioChoice::Track(1)
+        );
+        assert_eq!(
+            memory.choose_audio(EPISODE_1, &[track("eng"), track("nl")]),
+            AudioChoice::Track(1)
+        );
+
+        memory.record_audio(Some(EPISODE_1), &track("ger"));
+        assert_eq!(
+            memory.choose_audio(EPISODE_1, &[track("deu")]),
+            AudioChoice::Track(0)
+        );
+        assert_eq!(
+            memory.choose_audio(EPISODE_1, &[track("de")]),
+            AudioChoice::Track(0)
+        );
+
+        memory.record_subtitle(Some(EPISODE_1), &titled("fre", "VF"));
+        assert_eq!(
+            memory.choose_subtitle(
+                EPISODE_2_HYPHENATED,
+                &[titled("fra", "Other"), titled("fra", "VF")]
+            ),
+            SubtitleChoice::Track(1)
+        );
+    }
+
+    #[test]
+    fn persisted_records_with_iso639_aliases_match_equivalent_track_codes() {
+        let memory = SeriesLanguageMemory::from_records(vec![SeriesLanguageRecord {
+            series_id: EPISODE_1.to_owned(),
+            audio_language: Some("dut".to_owned()),
+            audio_title: Some("Original".to_owned()),
+            subtitle_language: Some("uk".to_owned()),
+            ..Default::default()
+        }]);
+
+        assert_eq!(
+            memory.choose_audio(
+                EPISODE_2_HYPHENATED,
+                &[track("eng"), titled("nl", "Original")]
+            ),
+            AudioChoice::Track(1)
+        );
+        assert_eq!(
+            memory.choose_subtitle(EPISODE_2_HYPHENATED, &[track("eng"), track("ukr")]),
+            SubtitleChoice::Track(1)
+        );
+        assert_eq!(
+            memory.to_records()[0].audio_language.as_deref(),
+            Some("dut")
+        );
+    }
+
+    #[test]
+    fn default_audio_fallback_prefers_preferred_language_then_original() {
+        let tracks = [
+            candidate(Some("eng"), None, true, false, false),
+            candidate(Some("jpn"), None, false, false, false),
+            candidate(Some("fre"), None, false, false, false),
+        ];
+
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("jpn")), Some(&code("eng"))),
+            Some(1)
+        );
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("ja")), Some(&code("eng"))),
+            Some(1)
+        );
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("de")), Some(&code("fr"))),
+            Some(2)
+        );
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("de")), None),
+            Some(0)
+        );
+        assert_eq!(choose_default_audio_fallback(&[], None, None), None);
+    }
+
+    #[test]
+    fn default_audio_fallback_matches_preferred_and_original_across_iso639_codes() {
+        let tracks = [
+            candidate(Some("eng"), None, true, false, false),
+            candidate(Some("nl"), None, false, false, false),
+            candidate(Some("ukr"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("dut")), None),
+            Some(1)
+        );
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, None, Some(&code("uk"))),
+            Some(2)
+        );
+        assert_eq!(
+            choose_default_audio_fallback(&tracks, Some(&code("ger")), Some(&code("uk"))),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn default_audio_fallback_prefers_clean_tracks_within_a_matching_language() {
+        let preferred_flagged = [
+            candidate(Some("eng"), Some("Director Commentary"), false, true, false),
+            candidate(Some("eng"), Some("Main"), false, false, false),
+            candidate(Some("jpn"), None, true, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&preferred_flagged, Some(&code("en")), None),
+            Some(1)
+        );
+
+        let dub_first = [
+            candidate(Some("fre"), Some("French Dub"), false, false, true),
+            candidate(Some("fra"), Some("Original"), false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&dub_first, Some(&code("fr")), None),
+            Some(1)
+        );
+
+        let original_flagged = [
+            candidate(Some("jpn"), Some("Japanese Dub"), false, false, true),
+            candidate(Some("jpn"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&original_flagged, Some(&code("de")), Some(&code("ja"))),
+            Some(1)
+        );
+
+        let only_flagged_match = [
+            candidate(Some("eng"), Some("Director Commentary"), false, true, false),
+            candidate(Some("jpn"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&only_flagged_match, Some(&code("en")), None),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn default_audio_fallback_respects_file_default_instead_of_assuming_english() {
+        let tracks = [
+            candidate(Some("eng"), None, false, false, false),
+            candidate(Some("fre"), None, true, false, false),
+        ];
+        assert_eq!(choose_default_audio_fallback(&tracks, None, None), Some(1));
+
+        let tracks = [
+            candidate(Some("eng"), None, true, false, false),
+            candidate(Some("fre"), None, false, false, false),
+        ];
+        assert_eq!(choose_default_audio_fallback(&tracks, None, None), Some(0));
+    }
+
+    #[test]
+    fn default_audio_fallback_skips_flagged_defaults_when_a_clean_track_exists() {
+        let commentary_default = [
+            candidate(Some("eng"), Some("Director Commentary"), true, true, false),
+            candidate(Some("jpn"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&commentary_default, None, None),
+            Some(1)
+        );
+
+        let dub_default = [
+            candidate(Some("eng"), Some("English Dub"), true, false, true),
+            candidate(Some("fre"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&dub_default, None, None),
+            Some(1)
+        );
+
+        let clean_default = [
+            candidate(Some("eng"), Some("Commentary"), true, true, false),
+            candidate(Some("fre"), None, true, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&clean_default, None, None),
+            Some(1)
+        );
+
+        let no_default_flags = [
+            candidate(Some("eng"), Some("English Dub"), false, false, true),
+            candidate(Some("jpn"), None, false, false, false),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&no_default_flags, None, None),
+            Some(1)
+        );
+
+        let all_flagged = [
+            candidate(Some("eng"), Some("Commentary"), true, true, false),
+            candidate(Some("jpn"), Some("Japanese Dub"), false, false, true),
+        ];
+        assert_eq!(
+            choose_default_audio_fallback(&all_flagged, None, None),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn audio_track_candidates_detect_commentary_and_dub_keywords_safely() {
+        let commentary =
+            AudioTrackCandidate::from_raw(Some("EN"), Some("  Director's Commentary  "), true);
+        assert_eq!(
+            commentary.language.as_ref().map(LanguageCode::as_str),
+            Some("en")
+        );
+        assert_eq!(commentary.title.as_deref(), Some("Director's Commentary"));
+        assert!(commentary.is_default);
+        assert!(commentary.is_commentary);
+        assert!(!commentary.is_dub);
+
+        for title in ["English Dub", "DUB", "Dubbed (Spanish)", "Audio dubbing"] {
+            assert!(
+                AudioTrackCandidate::from_raw(Some("eng"), Some(title), false).is_dub,
+                "{title}"
+            );
+        }
+        for title in ["Dublin", "Documentary", "Main Audio", "Dubln"] {
+            let parsed = AudioTrackCandidate::from_raw(Some("eng"), Some(title), false);
+            assert!(!parsed.is_dub, "{title}");
+        }
+        for title in ["Commentary", "Audio commentaries", "Commentary Track"] {
+            assert!(title_indicates_commentary(Some(title)), "{title}");
+        }
+        assert!(title_indicates_commentary(Some("Dublin Commentary Club")));
+        assert!(!title_indicates_commentary(None));
+        assert!(!title_indicates_dub(None));
+        assert!(!title_indicates_dub(Some("")));
+
+        let unusable =
+            AudioTrackCandidate::from_raw(Some("japanese"), Some("bad\u{0007}title"), false);
+        assert!(unusable.language.is_none());
+        assert!(unusable.title.is_none());
+        assert!(!unusable.is_commentary);
+        assert!(!unusable.is_dub);
+        assert!(!unusable.is_default);
     }
 }

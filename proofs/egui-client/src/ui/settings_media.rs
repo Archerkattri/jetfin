@@ -159,7 +159,7 @@ fn aspect_modes() -> [(AspectMode, &'static str); 8] {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn external_player_help(kind: ExternalPlayerKind) -> &'static str {
+fn external_player_help(kind: ExternalPlayerKind, takes_mpv_options: bool) -> &'static str {
     match kind {
         ExternalPlayerKind::Mpv => {
             "MPV gets the resume position and a local IPC channel; progress and completion are reported to Jellyfin."
@@ -167,8 +167,11 @@ fn external_player_help(kind: ExternalPlayerKind) -> &'static str {
         ExternalPlayerKind::Vlc => {
             "VLC gets the resume position, but progress sync is not available for it."
         }
+        ExternalPlayerKind::Custom if takes_mpv_options => {
+            "The custom player gets mpv options, the resume position and a local IPC channel; progress and completion are reported to Jellyfin."
+        }
         ExternalPlayerKind::Custom => {
-            "The custom player gets the stream address only; resume and progress sync are not available for it."
+            "The stream address is the only argument. Scripts can use the resume offset from the environment. Progress sync is off."
         }
     }
 }
@@ -296,11 +299,24 @@ pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                             );
                         }
                     }
+                    ui.checkbox(
+                        &mut playback.external_player_takes_mpv_options,
+                        "Takes mpv options (enable resume & progress sync)",
+                    );
+                    muted(
+                        ui,
+                        colors,
+                        "Custom scripts receive JETFIN_START_SECONDS and, when progress sync is enabled, JETFIN_IPC_SERVER.",
+                        12.0,
+                    );
                 }
                 muted(
                     ui,
                     colors,
-                    external_player_help(playback.external_player_kind),
+                    external_player_help(
+                        playback.external_player_kind,
+                        playback.external_player_takes_mpv_options,
+                    ),
                     12.0,
                 );
             }

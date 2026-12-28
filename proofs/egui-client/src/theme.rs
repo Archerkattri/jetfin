@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 mod contrast;
 mod host;
+mod surfaces;
 
 thread_local! {
     static PALETTE_CACHE: RefCell<Option<(ThemePreset, CustomTheme, Palette)>> = const { RefCell::new(None) };
@@ -546,33 +547,9 @@ fn apply_to_context(
         // contrast boost makes it opaque again.
         style.visuals.weak_text_alpha = contrast::weak_text_alpha(custom.contrast_percent);
         style.visuals.panel_fill = colors.background;
-        style.visuals.window_fill = if custom_surfaces {
-            Color32::from_rgba_unmultiplied(
-                colors.panel.r(),
-                colors.panel.g(),
-                colors.panel.b(),
-                242,
-            )
-        } else if preset == ThemePreset::WarmDark {
-            Color32::from_rgba_unmultiplied(0x27, 0x1B, 0x16, 242)
-        } else if light_mode {
-            // Follow the softened light panel instead of a hard-coded near-white window fill.
-            Color32::from_rgba_unmultiplied(
-                colors.panel.r(),
-                colors.panel.g(),
-                colors.panel.b(),
-                248,
-            )
-        } else {
-            Color32::from_rgba_unmultiplied(24, 26, 32, 242)
-        };
-        style.visuals.window_stroke = Stroke::new(1.0, colors.divider);
-        style.visuals.popup_shadow = egui::epaint::Shadow {
-            offset: [0, 8],
-            blur: 20,
-            spread: 0,
-            color: Color32::from_black_alpha(if light_surfaces { 48 } else { 140 }),
-        };
+        style.visuals.window_fill = colors.overlay_fill();
+        style.visuals.window_stroke = colors.rim();
+        style.visuals.popup_shadow = colors.shadow();
         style.visuals.window_shadow = style.visuals.popup_shadow;
         style.visuals.extreme_bg_color = colors.background;
         style.visuals.text_edit_bg_color = Some(if custom_surfaces {
@@ -593,7 +570,7 @@ fn apply_to_context(
         style.visuals.widgets.noninteractive.weak_bg_fill = colors.panel;
         style.visuals.widgets.noninteractive.fg_stroke.color = colors.text;
         style.visuals.widgets.inactive.bg_fill = colors.raised;
-        style.visuals.widgets.inactive.weak_bg_fill = colors.raised;
+        style.visuals.widgets.inactive.weak_bg_fill = colors.inset();
         style.visuals.widgets.inactive.fg_stroke.color = colors.text;
         // A hairline outlines text fields and checkboxes, which otherwise vanish on the page.
         style.visuals.widgets.inactive.bg_stroke = Stroke::new(

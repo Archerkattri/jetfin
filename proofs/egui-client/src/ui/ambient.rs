@@ -135,21 +135,46 @@ impl AmbientBackdrop {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let painter = ui.painter_at(rect);
-        let is_light = palette.background.r() > 128;
-        let (top_left, top_right) = if is_light {
-            (
-                Color32::from_rgba_unmultiplied(216, 40, 56, 28),
-                Color32::from_rgba_unmultiplied(44, 102, 210, 22),
-            )
-        } else {
-            (
-                Color32::from_rgba_unmultiplied(64, 20, 42, 95),
-                Color32::from_rgba_unmultiplied(18, 38, 66, 70),
-            )
-        };
-        let bottom = palette.background;
-        gradient_quad(&painter, rect, [top_left, top_right, bottom, bottom]);
+        // A single low-resolution mesh keeps the light pools soft at any viewport size.
+        // Interpolate vertex colors on the GPU instead of uploading a screen-sized image.
+        let mut mesh = egui::Mesh::default();
+        let light = palette.background.r() > 128;
+        const COLS: u32 = 28;
+        const ROWS: u32 = 18;
+        for row in 0..=ROWS {
+            let y = row as f32 / ROWS as f32;
+            for col in 0..=COLS {
+                let x = col as f32 / COLS as f32;
+                let falloff = |dx: f32, dy: f32| (1.0 - dx * dx - dy * dy).max(0.0).powi(3);
+                let warm = falloff((x - 0.115) / 0.46, (y - 0.26) / 0.69);
+                let cool = falloff((x - 0.815) / 0.46, (y - 0.79) / 0.65);
+                let color = if warm >= cool {
+                    Color32::from_rgba_unmultiplied(
+                        190,
+                        39,
+                        70,
+                        (warm * if light { 23.0 } else { 63.0 }) as u8,
+                    )
+                } else {
+                    Color32::from_rgba_unmultiplied(
+                        105,
+                        83,
+                        162,
+                        (cool * if light { 30.0 } else { 56.0 }) as u8,
+                    )
+                };
+                mesh.colored_vertex(
+                    rect.min + egui::vec2(x * rect.width(), y * rect.height()),
+                    color,
+                );
+                if row > 0 && col > 0 {
+                    let i = row * (COLS + 1) + col;
+                    mesh.add_triangle(i - COLS - 2, i - COLS - 1, i);
+                    mesh.add_triangle(i - COLS - 2, i, i - 1);
+                }
+            }
+        }
+        ui.painter_at(rect).add(egui::Shape::mesh(mesh));
     }
 }
 

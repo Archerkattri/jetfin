@@ -480,12 +480,20 @@ cleanup() {
     notify_failure
     if [ -n "$stage" ] && [ -d "$stage/Previous.app" ]; then
       if [ "$swapped" -eq 1 ] && [ -e "$launch_app" ]; then mv "$launch_app" "$stage/Failed.app" 2>/dev/null || true; fi
-      mv "$stage/Previous.app" "$dest_app" 2>/dev/null || true
+      if [ ! -e "$dest_app" ] && [ ! -L "$dest_app" ]; then
+        mv "$stage/Previous.app" "$dest_app" || true
+      fi
     fi
     if [ -d "$dest_app" ]; then open -a "$dest_app" >/dev/null 2>&1 || true; fi
   fi
   if [ -n "$mnt" ]; then hdiutil detach "$mnt" >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; fi
-  if [ -n "$stage" ]; then rm -rf "$stage" 2>/dev/null || true; fi
+  if [ -n "$stage" ]; then
+    if [ "$status" -ne 0 ] && [ -d "$stage/Previous.app" ]; then
+      echo "restore failed, previous app retained at $stage/Previous.app"
+    else
+      rm -rf "$stage" 2>/dev/null || true
+    fi
+  fi
 }
 trap cleanup EXIT
 for tick in $(seq 1 150); do
@@ -529,8 +537,14 @@ cleanup() {
   status=$?
   if [ "$status" -ne 0 ]; then
     if [ -d "$stage/Previous.app" ]; then
-      rm -rf "$launch_app" 2>/dev/null || true
-      mv "$stage/Previous.app" "$dest_app" 2>/dev/null || true
+      # The final move failed. A conflicting app may belong to someone else.
+      if [ ! -e "$dest_app" ] && [ ! -L "$dest_app" ]; then
+        mv "$stage/Previous.app" "$dest_app" || true
+      fi
+      if [ -d "$stage/Previous.app" ]; then
+        echo "restore failed, previous app retained at $stage/Previous.app" >&2
+        return "$status"
+      fi
     fi
   fi
   rm -rf "$stage" 2>/dev/null || true

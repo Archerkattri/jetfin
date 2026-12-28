@@ -4,6 +4,7 @@ mod debug_harness;
 mod position_trace;
 #[cfg(debug_assertions)]
 mod qa_metrics;
+use std::cell::OnceCell;
 use std::error::Error;
 use std::ffi::CString;
 #[cfg(any(debug_assertions, test))]
@@ -76,6 +77,7 @@ mod skip_prompt;
 mod syncplay_bridge;
 mod video_target;
 mod window_hooks;
+mod xray_overlay;
 
 use player_controls::{
     ChapterChoice, GamepadPlayerAction, PlayerControlAction, PlayerControlsView,
@@ -112,6 +114,11 @@ impl From<egui_winit::accesskit_winit::Event> for HostEvent {
     }
 }
 
+/// Active server playback's X-Ray lookup ID (the media source ID, or the item ID when absent).
+struct XRayPlayback {
+    lookup_id: String,
+}
+
 struct GlHost<'session> {
     mpv: MpvHost<'session>,
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -146,6 +153,14 @@ struct GlHost<'session> {
     report_close_grace: ReportCloseGrace,
     report_connection_generation: u64,
     report_connection_notice: Option<String>,
+    /// In Scene panel state. Hidden until the plugin probe and a scene answer.
+    xray: xray_overlay::XRayOverlayState,
+    /// Connection generation whose one-time X-Ray support probe was queued.
+    xray_probe_generation: Option<u64>,
+    /// Item and media-source IDs of the server playback currently loaded.
+    xray_playback: Option<XRayPlayback>,
+    /// Media source ID whose timeline was requested for the active playback.
+    xray_requested_id: Option<String>,
     sync_play_bridge: syncplay_bridge::SyncPlaybackBridge,
     syncplay_status_opt_in: bool,
     osd_visibility: OsdVisibility,
@@ -162,8 +177,7 @@ struct GlHost<'session> {
     destroyed: bool,
     player_input_active: bool,
     focus_before_player: Option<egui::Id>,
-    // The screenshot command goes to the same session the MpvHost renders from.
-    session: Option<&'session MpvSession>,
+    pending_player: Option<PlayerStartup<'session>>,
     pip: PipController,
     /// Queues a PiP toggle requested while the previous transition is still settling in the
     /// OS, so a rapid second toggle is not dropped (PB-19).
@@ -366,8 +380,7 @@ impl<'session> GlHost<'session> {
     fn new(
         event_loop: &ActiveEventLoop,
         proxy: EventLoopProxy<HostEvent>,
-        session: Option<&'session MpvSession>,
-        runtime_error: Option<String>,
+        runtime: &'session RuntimeCell,
         local_media: Result<Option<String>, String>,
         profile: Option<&str>,
         launch_intent: Option<DeepLinkIntent>,
@@ -485,14 +498,18 @@ impl<'session> GlHost<'session> {
         let driver_identity = unsafe { gl.get_parameter_string(glow::VERSION) };
         #[cfg(target_os = "android")]
         let renderer_started = Instant::now();
-        let mut mpv = MpvHost::new(
-            session,
-            runtime_error,
+        let startup = PlayerStartup {
+            runtime,
             provider,
             proxy,
             gpu_identity,
             driver_identity,
-        );
+        };
+        let (mut mpv, pending_player) = if runtime.get().is_some() {
+            (startup.start(), None)
+        } else {
+            (MpvHost::inactive(None), Some(startup))
+        };
         #[cfg(debug_assertions)]
         if stream_only_validation(std::env::var_os("KATTRI_DEBUG_STREAM_ONLY").as_deref()) {
             mpv.disable_reporting_for_validation()?;
@@ -596,6 +613,10 @@ impl<'session> GlHost<'session> {
             report_close_grace: ReportCloseGrace::default(),
             report_connection_generation,
             report_connection_notice: None,
+            xray: xray_overlay::XRayOverlayState::default(),
+            xray_probe_generation: None,
+            xray_playback: None,
+            xray_requested_id: None,
             sync_play_bridge: syncplay_bridge::SyncPlaybackBridge::default(),
             syncplay_status_opt_in,
             osd_visibility,
@@ -607,7 +628,7 @@ impl<'session> GlHost<'session> {
             destroyed: false,
             player_input_active: false,
             focus_before_player: None,
-            session,
+            pending_player,
             pip: PipController::new(),
             pip_toggle_gate: window_hooks::PipToggleGate::new(window_hooks::PIP_TOGGLE_SETTLE),
             pip_remembered: None,
@@ -1123,6 +1144,8 @@ impl<'session> GlHost<'session> {
         }
         let mut stop_external = false;
         let renderer_available = self.mpv.has_renderer();
+        // A deferred probe has not failed. Only show a warning after attempting startup.
+        let renderer_unavailable = !renderer_available && self.pending_player.is_none();
         let media_active = self.mpv.has_media();
         let mpv_loading = self.mpv.is_loading();
         let playback_preparing = self.kattri_app.playback_preparing();
@@ -1150,6 +1173,18 @@ impl<'session> GlHost<'session> {
                 quality_replacement_in_flight,
             );
         let theater = should_use_theater_view(renderer_available, player_surface_active);
+        let (xray_position, xray_paused) = {
+            let snapshot = self.mpv.controls_snapshot();
+            (
+                snapshot
+                    .position_seconds
+                    .filter(|position| position.is_finite() && *position >= 0.0),
+                snapshot.paused,
+            )
+        };
+        let xray_position_secs = xray_position.unwrap_or(f64::NAN);
+        let xray_video_active = media_active && self.mpv.has_video_track() == Some(true);
+        self.sync_xray(media_active, xray_video_active, xray_paused);
         if player_surface_active && !self.player_input_active {
             self.focus_before_player = self.egui.memory(|memory| memory.focused());
             if let Some(focused) = self.focus_before_player {
@@ -1194,6 +1229,24 @@ impl<'session> GlHost<'session> {
         let player_shortcut = shortcuts_enabled
             .then(|| player_controls::player_shortcut_action(&input.events))
             .flatten();
+        // X toggles the X-Ray panel when the plugin has people on screen now; otherwise it keeps
+        // its established stop-playback binding.
+        let mut xray_toggled_by_key = false;
+        if shortcuts_enabled
+            && xray_overlay::xray_shortcut_pressed(&input.events)
+            && self.xray.pill_available(xray_position_secs)
+        {
+            self.xray.toggle(xray_paused, xray_position_secs);
+            xray_toggled_by_key = true;
+        }
+        let playback_keys = if xray_toggled_by_key {
+            playback_keys
+                .into_iter()
+                .filter(|action| !matches!(action, mpv_host::PlaybackKeyAction::Stop))
+                .collect()
+        } else {
+            playback_keys
+        };
         let fullscreen = self.window.fullscreen().is_some();
         // In the fullscreen player there is no scrollable page behind the video: a plain
         // wheel changes the volume, Ctrl/Cmd keeps the wheel as a seek, and horizontal
@@ -1230,6 +1283,7 @@ impl<'session> GlHost<'session> {
         let quiet_media_key = player_controls::quiet_feedback_replaces_reveal(
             osd_was_visible,
             !playback_keys.is_empty()
+                || xray_toggled_by_key
                 || player_shortcut.is_some()
                 || wheel_seek.is_some()
                 || wheel_volume_notches != 0,
@@ -1264,12 +1318,12 @@ impl<'session> GlHost<'session> {
                 }
             }
         }
-        let mut fullscreen_toggle_requested = false;
+        let mut toggles = OsdToggles::default();
         if !self.egui.egui_wants_keyboard_input()
             && let Some(action) = host_shortcut_action(&input.events)
         {
             match action {
-                HostShortcutAction::ToggleFullscreen => fullscreen_toggle_requested = true,
+                HostShortcutAction::ToggleFullscreen => toggles.fullscreen = true,
                 HostShortcutAction::Minimize => self.window.set_minimized(true),
                 HostShortcutAction::ToggleAlwaysOnTop => {
                     self.kattri_app.toggle_always_on_top();
@@ -1387,6 +1441,13 @@ impl<'session> GlHost<'session> {
         );
         let chrome_opacity = self.chrome_opacity;
         let chrome_present = chrome_opacity > 0.001;
+        let xray_available = xray_video_active && self.xray.pill_available(xray_position_secs);
+        let xray_active = xray_available && self.xray.visible(xray_position_secs, xray_paused);
+        let xray_opacity = if self.xray.is_toggled() {
+            1.0
+        } else {
+            chrome_opacity
+        };
         let osd_hide_after = self.osd_visibility.time_until_hidden(osd_now);
         let controls_feedback = self.mpv.controls_feedback().cloned();
         self.kattri_app.set_media_playing(media_active);
@@ -1523,7 +1584,6 @@ impl<'session> GlHost<'session> {
         }
         let pip_available =
             renderer_available && media_active && self.mpv.has_video_track().unwrap_or(false);
-        let mut pip_toggle_requested = false;
         let mut up_next_visible = false;
         let shell_notice = self.shell_notice.as_ref().and_then(|(text, shown_at)| {
             let age = osd_now.saturating_sub(*shown_at);
@@ -1585,6 +1645,8 @@ impl<'session> GlHost<'session> {
             quality_enabled,
             quality_feedback: quality_change_feedback.as_deref(),
             track_feedback: track_feedback.as_deref(),
+            xray_available,
+            xray_active,
             toast: osd_toast_text.as_deref(),
         };
         // Active media uses the theater surface. A compact Media info action opens diagnostics
@@ -1594,6 +1656,7 @@ impl<'session> GlHost<'session> {
         let input_seen = !input.events.is_empty();
         let mpv = &mut self.mpv;
         let kattri_app = &mut self.kattri_app;
+        let xray_state = &self.xray;
         let mut output = self.egui.run_ui(input, |root| {
             #[cfg(target_os = "android")]
             self.tv_keyboard.reserve_space(root);
@@ -1610,7 +1673,7 @@ impl<'session> GlHost<'session> {
                 egui::Panel::top("stream_only_validation_notice")
                     .frame(
                         egui::Frame::new()
-                            .fill(chrome.panel)
+                            .fill(chrome.overlay_fill())
                             .inner_margin(egui::Margin::symmetric(16, 2)),
                     )
                     .show(root, |ui| {
@@ -1661,7 +1724,7 @@ impl<'session> GlHost<'session> {
                     TheaterEscapeAction::CloseMediaInfo => mpv.close_media_info(),
                     TheaterEscapeAction::StopPlayback => {
                         if pip_active {
-                            pip_toggle_requested = true;
+                            toggles.pip = true;
                         } else {
                             mpv.stop_playback();
                             if playback_preparing {
@@ -1737,7 +1800,7 @@ impl<'session> GlHost<'session> {
                                         pip_opacity,
                                     ) == player_controls::PipOverlayAction::ExitPip
                                     {
-                                        pip_toggle_requested = true;
+                                        toggles.pip = true;
                                     }
                                 }
                             } else {
@@ -1784,7 +1847,7 @@ impl<'session> GlHost<'session> {
                                     pip_opacity,
                                 ) {
                                     player_controls::PipOverlayAction::ExitPip => {
-                                        pip_toggle_requested = true;
+                                        toggles.pip = true;
                                     }
                                     player_controls::PipOverlayAction::TogglePaused => {
                                         if mpv.live_stream_active() {
@@ -1956,8 +2019,7 @@ impl<'session> GlHost<'session> {
                                         mpv,
                                         kattri_app,
                                         &osd,
-                                        &mut pip_toggle_requested,
-                                        &mut fullscreen_toggle_requested,
+                                        &mut toggles,
                                         backdrop_blur,
                                     );
                                 });
@@ -1971,7 +2033,7 @@ impl<'session> GlHost<'session> {
                                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -150.0))
                                 .show(ui.ctx(), |ui| {
                                     egui::Frame::new()
-                                        .fill(egui::Color32::from_black_alpha(196))
+                                        .fill(palette.overlay_fill())
                                         .stroke(egui::Stroke::new(1.0, palette.divider))
                                         .corner_radius(egui::CornerRadius::same(8))
                                         .inner_margin(egui::Margin::symmetric(12, 6))
@@ -1983,6 +2045,18 @@ impl<'session> GlHost<'session> {
                                             );
                                         });
                                 });
+                        }
+                        if xray_active && let Some(timeline) = xray_state.timeline() {
+                            let people = timeline.people_at(xray_position_secs);
+                            if !people.is_empty() {
+                                xray_overlay::show(
+                                    ui.ctx(),
+                                    timeline,
+                                    &people,
+                                    xray_opacity,
+                                    backdrop_blur,
+                                );
+                            }
                         }
                         // After the controls, so a Skip press shows the question this frame.
                         skip_prompt::show(ui.ctx(), kattri_app, chrome_present, backdrop_blur);
@@ -1999,7 +2073,7 @@ impl<'session> GlHost<'session> {
                 egui::Panel::top("native_playback_report_feedback")
                     .frame(
                         egui::Frame::new()
-                            .fill(chrome.panel)
+                            .fill(chrome.overlay_fill())
                             .stroke(egui::Stroke::new(1.0, chrome.divider))
                             .inner_margin(egui::Margin::symmetric(16, 6)),
                     )
@@ -2027,7 +2101,7 @@ impl<'session> GlHost<'session> {
             }
             if status_bar_visible(
                 media_active && !browse_with_music,
-                renderer_available,
+                !renderer_unavailable,
                 shell_notice.is_some() || external_active,
             ) {
                 let chrome = active_palette();
@@ -2035,13 +2109,13 @@ impl<'session> GlHost<'session> {
                     .exact_size(34.0)
                     .frame(
                         egui::Frame::new()
-                            .fill(chrome.panel)
+                            .fill(chrome.overlay_fill())
                             .stroke(egui::Stroke::new(1.0, chrome.divider))
                             .inner_margin(egui::Margin::symmetric(16, 0)),
                     )
                     .show(root, |ui| {
                         ui.horizontal_centered(|ui| {
-                            if !renderer_available {
+                            if renderer_unavailable {
                                 let (dot, _) = ui.allocate_exact_size(
                                     egui::vec2(8.0, 8.0),
                                     egui::Sense::hover(),
@@ -2090,6 +2164,10 @@ impl<'session> GlHost<'session> {
             #[cfg(target_os = "android")]
             self.tv_keyboard.show(root.ctx());
         });
+        if toggles.xray {
+            self.xray.toggle(xray_paused, xray_position_secs);
+            self.egui.request_repaint();
+        }
         if let Some(generation) = self.kattri_app.take_terminal_burn_in_replacement_failure() {
             self.sync_play_bridge.end(Some(generation));
         }
@@ -2124,6 +2202,17 @@ impl<'session> GlHost<'session> {
             event_loop,
             output.platform_output,
         );
+        // The UI drains worker events during draw. Start the runtime before consuming
+        // any playback request, including offline downloads and standalone streams.
+        if self.pending_player.is_some()
+            && self.kattri_app.needs_player_runtime()
+            && let Some(startup) = self.pending_player.take()
+        {
+            self.mpv = startup.start();
+            self.mpv
+                .set_sync_play_speed_locked(self.kattri_app.sync_play_speed_locked());
+            self.egui.request_repaint();
+        }
         // The window is changed after the UI pass, so no borrow of the UI is held here.
         if stop_external {
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -2139,10 +2228,10 @@ impl<'session> GlHost<'session> {
                 self.flush_playback_reports();
             }
         }
-        if pip_toggle_requested {
+        if toggles.pip {
             self.toggle_pip(event_loop);
         }
-        if fullscreen_toggle_requested {
+        if toggles.fullscreen {
             if self.pip.is_pip() {
                 let _ = self.pip.set_fullscreen_requested(true);
                 self.toggle_pip(event_loop);
@@ -2203,6 +2292,25 @@ impl<'session> GlHost<'session> {
             );
             #[cfg(debug_assertions)]
             qa_metrics::playback_queued(Instant::now());
+            if !replacement_handoff {
+                // A fresh title or version drops the old timeline and fetches the new source's
+                // own timeline once X-Ray support is known.
+                let metadata = playback.report_metadata();
+                self.xray_playback = if metadata.live_stream_id.is_some() {
+                    None
+                } else {
+                    let lookup_id = metadata
+                        .media_source_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(metadata.item_id.as_str())
+                        .to_owned();
+                    Some(XRayPlayback { lookup_id })
+                };
+                self.xray_requested_id = None;
+                self.xray.clear_timeline();
+            }
             let series_id = playback.series_id().map(str::to_owned);
             let default_embedded_subtitle_ordinal = playback.default_embedded_subtitle_ordinal();
             let external_subtitles = playback.take_external_subtitles();
@@ -2308,6 +2416,9 @@ impl<'session> GlHost<'session> {
         // A committed download the Downloads page resolved. It is a plain local file: no
         // relay, no playback report metadata and no server address is involved.
         if let Some(local) = self.kattri_app.take_local_playback() {
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            self.xray.clear_timeline();
             self.local_stem = Path::new(&local.path)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned());
@@ -2336,6 +2447,9 @@ impl<'session> GlHost<'session> {
         // relay. It carries no Jellyfin report metadata, so watch progress is
         // never sent to the Jellyfin server.
         if let Some(ext) = self.kattri_app.take_external_stream_playback() {
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            self.xray.clear_timeline();
             self.local_stem = Some(ext.title);
             let relay_url = ext.relay_url.as_str().to_owned();
             let video_settings = self.kattri_app.video_settings();
@@ -2373,6 +2487,9 @@ impl<'session> GlHost<'session> {
 
         if let Some(stream_url) = self.kattri_app.take_stream_url() {
             // A direct stream address has no item, so no per-title subtitle style applies.
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            self.xray.clear_timeline();
             self.kattri_app.on_playback_stopped();
             let audio_settings = self.kattri_app.playback_audio_settings();
             let load = ItemLoadSettings {
@@ -2889,7 +3006,7 @@ impl<'session> GlHost<'session> {
 
     fn take_screenshot(&mut self) {
         const NOTHING_TO_CAPTURE: &str = "Nothing to capture yet.";
-        let Some(session) = self.session else {
+        let Some(session) = self.mpv.session() else {
             self.set_shell_notice(NOTHING_TO_CAPTURE.to_owned());
             return;
         };
@@ -3161,6 +3278,69 @@ impl<'session> GlHost<'session> {
         }
     }
 
+    /// Synchronize X-Ray capability probing and the active playback's timeline with the worker.
+    ///
+    /// The probe runs once per signed-in connection generation. A timeline is requested only
+    /// after the plugin answered and a video playback is active, and a late reply is accepted
+    /// only when it belongs to the active media source.
+    fn sync_xray(&mut self, media_active: bool, video_active: bool, paused: Option<bool>) {
+        while let Some((item_id, timeline)) = self.kattri_app.take_xray_timeline_loaded() {
+            if self
+                .xray_playback
+                .as_ref()
+                .is_some_and(|playback| playback.lookup_id == item_id)
+                && self.xray_requested_id.as_deref() == Some(item_id.as_str())
+            {
+                self.xray.set_timeline(timeline);
+            }
+        }
+        if self.kattri_app.is_connect_screen() {
+            self.xray_probe_generation = None;
+            self.xray.reset();
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            return;
+        }
+        let generation = self.kattri_app.connection_generation();
+        if self.xray_probe_generation != Some(generation) {
+            self.xray_probe_generation = Some(generation);
+            self.xray.reset();
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            let _ = self.kattri_app.check_xray_support();
+        }
+        if let Some(available) = self.kattri_app.xray_support_available() {
+            self.xray.set_supported(available);
+            if !available {
+                self.xray_requested_id = None;
+            }
+        }
+        self.xray.observe_paused(paused);
+        if !media_active {
+            self.xray_playback = None;
+            self.xray_requested_id = None;
+            self.xray.clear_timeline();
+            return;
+        }
+        if !self.xray.is_supported() || !video_active {
+            return;
+        }
+        let Some(playback) = self.xray_playback.as_ref() else {
+            return;
+        };
+        if self.xray_requested_id.as_deref() == Some(playback.lookup_id.as_str()) {
+            return;
+        }
+        let lookup_id = playback.lookup_id.clone();
+        if self
+            .kattri_app
+            .load_xray_timeline(lookup_id.clone())
+            .is_ok()
+        {
+            self.xray_requested_id = Some(lookup_id);
+        }
+    }
+
     fn sync_report_connection(&mut self) {
         let generation = self.kattri_app.connection_generation();
         if generation == self.report_connection_generation {
@@ -3417,6 +3597,10 @@ struct OsdState<'a> {
     quality_enabled: bool,
     quality_feedback: Option<&'a str>,
     track_feedback: Option<&'a str>,
+    /// Whether the X-Ray pill should be offered for the current scene.
+    xray_available: bool,
+    /// Whether the In Scene panel is currently showing.
+    xray_active: bool,
     /// Short keyboard/wheel feedback shown while the chrome is hidden.
     toast: Option<&'a str>,
 }
@@ -3434,7 +3618,7 @@ fn show_music_transport(
     egui::Panel::bottom("music_transport")
         .frame(
             egui::Frame::new()
-                .fill(palette.panel)
+                .fill(palette.overlay_fill())
                 .stroke(egui::Stroke::new(1.0, palette.divider))
                 .inner_margin(egui::Margin::symmetric(16, 6)),
         )
@@ -3535,14 +3719,20 @@ fn up_next_card(
     true
 }
 
+#[derive(Default)]
+struct OsdToggles {
+    pip: bool,
+    fullscreen: bool,
+    xray: bool,
+}
+
 /// Draws the playback controls and performs the actions they return.
 fn osd_controls(
     ui: &mut egui::Ui,
     mpv: &mut MpvHost<'_>,
     kattri_app: &mut KattriApp,
     osd: &OsdState<'_>,
-    pip_toggle_requested: &mut bool,
-    fullscreen_toggle_requested: &mut bool,
+    toggles: &mut OsdToggles,
     backdrop: Option<blur::BackdropBlur>,
 ) {
     let palette = active_palette();
@@ -3708,6 +3898,10 @@ fn osd_controls(
                 .and_then(|item_id| kattri_app.trickplay_thumbnail(item_id, time))
         },
         backdrop,
+        player_controls::XRayControl {
+            available: osd.xray_available,
+            active: osd.xray_active,
+        },
     );
     if let Some(marker) = sync_marker {
         mpv.capture_sync_marker(marker);
@@ -3782,7 +3976,8 @@ fn osd_controls(
                     mpv.set_paused(true);
                 }
             }
-            PlayerControlAction::TogglePip => *pip_toggle_requested = true,
+            PlayerControlAction::TogglePip => toggles.pip = true,
+            PlayerControlAction::ToggleXRay => toggles.xray = true,
             PlayerControlAction::StepFrame { backward } => {
                 mpv.dispatch_playback_key(mpv_host::PlaybackKeyAction::FrameStep { backward });
             }
@@ -3804,7 +3999,7 @@ fn osd_controls(
                     mpv.seek_absolute(chapter.time);
                 }
             }
-            PlayerControlAction::ToggleFullscreen => *fullscreen_toggle_requested = true,
+            PlayerControlAction::ToggleFullscreen => toggles.fullscreen = true,
             PlayerControlAction::CycleAspect => {
                 let mode = kattri_app.cycle_video_aspect();
                 mpv.apply_video_aspect_mode(mode);
@@ -4584,12 +4779,55 @@ impl MpvRuntime {
     }
 }
 
+// Owned by run_host so the borrowed session always outlives its GL renderer.
+// Keep failures too: a missing runtime must not trigger a load on every repaint.
+type RuntimeCell = OnceCell<Result<MpvRuntime, String>>;
+
+#[test]
+fn deferred_player_is_quiet_until_a_load_actually_fails() {
+    let mut waiting = MpvHost::inactive(None);
+    assert!(waiting.session().is_none());
+    assert!(!waiting.has_renderer());
+    assert!(!waiting.has_media());
+    assert!(waiting.capability_warning().is_none());
+    assert!(waiting.close().is_ok());
+
+    let failed = MpvHost::inactive(Some("Missing library".into()));
+    assert_eq!(failed.status(), "Missing library");
+    assert!(failed.capability_warning().is_some());
+}
+
+struct PlayerStartup<'session> {
+    runtime: &'session RuntimeCell,
+    provider: Arc<HostGlContextProvider>,
+    proxy: EventLoopProxy<HostEvent>,
+    gpu_identity: String,
+    driver_identity: String,
+}
+
+impl<'session> PlayerStartup<'session> {
+    fn start(self) -> MpvHost<'session> {
+        match self.runtime.get_or_init(MpvRuntime::load) {
+            Ok(runtime) => MpvHost::new(
+                &runtime.session,
+                self.provider,
+                self.proxy,
+                self.gpu_identity,
+                self.driver_identity,
+            ),
+            Err(error) => {
+                report_warning(format!("libmpv runtime unavailable: {error}"));
+                MpvHost::inactive(Some(error.clone()))
+            }
+        }
+    }
+}
+
 struct HostApp<'session> {
     host: Option<GlHost<'session>>,
     #[cfg(target_os = "android")]
     suspended_host: Option<GlHost<'session>>,
-    session: Option<&'session MpvSession>,
-    runtime_error: Option<String>,
+    runtime: &'session RuntimeCell,
     local_media: Result<Option<String>, String>,
     profile: Option<String>,
     launch_intent: Option<DeepLinkIntent>,
@@ -4614,8 +4852,7 @@ struct HostApp<'session> {
 
 impl<'session> HostApp<'session> {
     fn new(
-        session: Option<&'session MpvSession>,
-        runtime_error: Option<String>,
+        runtime: &'session RuntimeCell,
         local_media: Result<Option<String>, String>,
         profile: Option<String>,
         launch_intent: Option<DeepLinkIntent>,
@@ -4626,8 +4863,7 @@ impl<'session> HostApp<'session> {
             host: None,
             #[cfg(target_os = "android")]
             suspended_host: None,
-            session,
-            runtime_error,
+            runtime,
             local_media,
             profile,
             launch_intent,
@@ -4694,8 +4930,7 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
             GlHost::new(
                 event_loop,
                 self.proxy.clone(),
-                self.session,
-                self.runtime_error.clone(),
+                self.runtime,
                 self.local_media.clone(),
                 self.profile.as_deref(),
                 self.launch_intent.take(),
@@ -5396,22 +5631,28 @@ fn run_host(event_loop: EventLoop<HostEvent>) -> Result<(), Box<dyn Error>> {
     };
     #[cfg(target_os = "android")]
     let runtime_started = Instant::now();
-    let runtime = MpvRuntime::load();
+    let runtime = RuntimeCell::new();
+    // Keep validation, Android and media launches eager. Normal desktop sign-in
+    // needs neither the player threads nor the video renderer.
+    #[cfg(debug_assertions)]
+    let validation =
+        stream_only_validation(std::env::var_os("KATTRI_DEBUG_STREAM_ONLY").as_deref());
+    #[cfg(not(debug_assertions))]
+    let validation = false;
+    if cfg!(target_os = "android")
+        || validation
+        || !should_resume_saved_sign_in(&local_media, launch_intent.is_some())
+    {
+        let _ = runtime.get_or_init(MpvRuntime::load);
+    }
     #[cfg(target_os = "android")]
     tracing::info!(
         elapsed_ms = runtime_started.elapsed().as_millis() as u64,
-        ready = runtime.is_ok(),
+        ready = runtime.get().is_some_and(Result::is_ok),
         "Android player runtime initialization returned"
     );
-    let runtime_error = runtime.as_ref().err().cloned();
-    if let Some(error) = &runtime_error {
-        report_warning(format!("libmpv runtime unavailable: {error}"));
-    }
-    let runtime = runtime.ok();
-    let session = runtime.as_ref().map(|runtime| &runtime.session);
     let mut app = HostApp::new(
-        session,
-        runtime_error,
+        &runtime,
         local_media,
         profile,
         launch_intent,
@@ -6964,7 +7205,7 @@ mod external_url_tests {
     #[test]
     fn accepts_valid_http_and_https_urls() {
         for url in [
-            "http://10.50.0.10:5055/settings/main",
+            "http://192.0.2.10:5055/settings/main",
             "https://github.com/Archerkattri/jetfin/releases",
             "http://[::1]:7878/settings/general",
         ] {
@@ -6996,7 +7237,11 @@ mod external_url_tests {
             "HTTP://example.org",
             oversized.as_str(),
         ] {
-            assert_eq!(validate_external_browser_url(url), None, "should reject {url:?}");
+            assert_eq!(
+                validate_external_browser_url(url),
+                None,
+                "should reject {url:?}"
+            );
         }
     }
 }
