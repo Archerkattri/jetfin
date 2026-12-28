@@ -4,13 +4,19 @@
         <field id="itemContent" type="node" onChange="onContent" />
         <field id="itemHasFocus" type="boolean" onChange="onFocus" />
     </interface>
+    <script type="text/brightscript" uri="pkg:/components/Theme.brs" />
     <script type="text/brightscript" uri="pkg:/components/MediaCard.brs" />
     <children>
-        <Rectangle id="border" width="180" height="269" color="0x24242BFF" />
-        <Poster id="art" translation="[4,4]" width="172" height="219" loadWidth="172" loadHeight="219"
-            loadDisplayMode="scaleToZoom" loadingBitmapUri="pkg:/images/placeholder.png"
-            failedBitmapUri="pkg:/images/placeholder.png" />
-        <Rectangle translation="[4,223]" width="172" height="42" color="0x151519FF" />
-        <Label id="name" translation="[12,225]" width="153" height="38" font="font:SmallSystemFont" />
+        <Poster id="focusRing" translation="[-4,-4]" width="192" height="284"
+            loadWidth="192" loadHeight="284" loadDisplayMode="scaleToFill"
+            uri="pkg:/images/media-ring.png" visible="false" />
+        <Rectangle id="backplate" width="184" height="276" color="0x15151BFF" />
+        <Poster id="art" translation="[3,3]" width="178" height="270" loadWidth="178" loadHeight="270"
+            loadDisplayMode="scaleToZoom" uri="pkg:/images/placeholder.png"
+            loadingBitmapUri="pkg:/images/placeholder.png" failedBitmapUri="pkg:/images/placeholder.png" />
+        <Rectangle id="progressTrack" translation="[14,262]" width="156" height="5" color="0x3A3A46FF" visible="false" />
+        <Rectangle id="progressFill" translation="[14,262]" width="0" height="5" color="0xFF5A42FF" visible="false" />
+        <Label id="name" translation="[0,286]" width="184" height="30" font="font:SmallSystemFont" color="0xE8E5EEFF" ellipsizeOnBoundary="true" />
+        <Label id="subtitle" translation="[0,314]" width="184" height="24" font="font:SmallSystemFont" color="0x8A8796FF" ellipsizeOnBoundary="true" visible="false" />
     </children>
 </component>

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component name="PersonCard" extends="Group">
+    <interface>
+        <field id="itemContent" type="node" onChange="onContent" />
+        <field id="itemHasFocus" type="boolean" onChange="onFocus" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/Theme.brs" />
+    <script type="text/brightscript" uri="pkg:/components/PersonCard.brs" />
+    <children>
+        <Poster id="focusRing" translation="[-4,-4]" width="184" height="224"
+            loadWidth="184" loadHeight="224" loadDisplayMode="scaleToFill"
+            uri="pkg:/images/person-ring.png" visible="false" />
+        <Rectangle id="backplate" width="176" height="216" color="0x15151BFF" />
+        <Poster id="art" translation="[3,3]" width="170" height="164" loadWidth="300" loadHeight="300"
+            loadDisplayMode="scaleToZoom" uri="pkg:/images/hero-placeholder.png"
+            loadingBitmapUri="pkg:/images/hero-placeholder.png" failedBitmapUri="pkg:/images/hero-placeholder.png" />
+        <Label id="name" translation="[0,170]" width="176" height="24" font="font:SmallBoldSystemFont" color="0xF4F1F6FF" ellipsizeOnBoundary="true" />
+        <Label id="subtitle" translation="[0,194]" width="176" height="20" font="font:SmallSystemFont" color="0xB8B4C2FF" ellipsizeOnBoundary="true" />
+    </children>
+</component>

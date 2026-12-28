@@ -4,36 +4,204 @@
         <field id="ready" type="boolean" onChange="onReady" />
         <field id="launch" type="assocarray" alwaysNotify="true" onChange="onLaunch" />
     </interface>
+    <script type="text/brightscript" uri="pkg:/components/Theme.brs" />
     <script type="text/brightscript" uri="pkg:/components/MainScene.brs" />
     <script type="text/brightscript" uri="pkg:/components/Account.brs" />
     <script type="text/brightscript" uri="pkg:/components/Playback.brs" />
+    <script type="text/brightscript" uri="pkg:/components/LocalPlaylist.brs" />
     <children>
         <Rectangle width="1920" height="1080" color="0x0A0A0CFF" />
-        <Rectangle translation="[88,65]" width="7" height="46" color="0xFF5A42FF" />
-        <Label translation="[111,55]" width="205" height="66" font="font:LargeBoldSystemFont" text="Jetfin" />
-        <Group id="hero" visible="false" translation="[88,153]">
-            <Rectangle width="1744" height="184" color="0x151519FF" />
-            <Rectangle width="7" height="184" color="0xC41218FF" />
-            <Poster id="heroArt" translation="[1485,0]" width="259" height="184" loadWidth="259" loadHeight="184"
-                loadDisplayMode="scaleToZoom" />
-            <Label translation="[30,15]" width="1400" height="36" text="Featured" color="0xFF5A42FF" font="font:SmallBoldSystemFont" />
-            <Label id="heroTitle" translation="[30,50]" width="1370" height="63" font="font:LargeBoldSystemFont" />
-            <Label id="heroCopy" translation="[32,115]" width="1350" height="48" font="font:MediumSystemFont" />
+
+        <Group id="loading" visible="false" translation="[64,112]" width="1792" height="492">
+            <Rectangle width="1792" height="492" color="0x121218FF" />
+            <Poster translation="[0,0]" width="1792" height="492" uri="pkg:/images/hero-placeholder.png"
+                loadWidth="1792" loadHeight="492" loadDisplayMode="scaleToZoom" opacity="0.65" />
+            <Rectangle translation="[0,0]" width="1792" height="492" color="0x0A0A0CB8" />
+            <Rectangle translation="[52,154]" width="64" height="6" color="0xFF5A42FF" />
+            <Label translation="[52,182]" width="1000" height="72" text="Loading..." font="font:LargeBoldSystemFont" color="0xF4F1F6FF" />
+            <Label translation="[54,266]" width="900" height="40" text="Talking to your Jellyfin server." font="font:MediumSystemFont" color="0xB8B4C2FF" />
         </Group>
-        <Label id="heading" translation="[88,156]" width="1744" height="72" font="font:LargeBoldSystemFont" />
-        <Group id="detail" visible="false" translation="[88,263]">
-            <Poster id="detailArt" width="340" height="510" loadWidth="340" loadHeight="510" loadDisplayMode="scaleToZoom"
-                loadingBitmapUri="pkg:/images/placeholder.png" failedBitmapUri="pkg:/images/placeholder.png" />
-            <Label id="detailMeta" translation="[395,4]" width="1295" height="56" color="0xFF8C79FF" font="font:MediumBoldSystemFont" />
-            <Label id="detailCopy" translation="[395,85]" width="1260" height="310" wrap="true" vertAlign="top" font="font:MediumSystemFont" />
+
+        <Group id="empty" visible="false" translation="[440,260]" width="1040" height="460">
+            <Rectangle width="1040" height="460" color="0x121218FF" />
+            <Rectangle width="1040" height="5" color="0xFF5A42FF" />
+            <Poster translation="[480,46]" width="80" height="80" uri="pkg:/images/brand-mark.png"
+                loadWidth="80" loadHeight="80" loadDisplayMode="scaleToFit" />
+            <Label id="emptyTitle" translation="[60,142]" width="920" height="72" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" horizAlign="center" />
+            <Label id="emptyHint" translation="[100,234]" width="840" height="160" font="font:MediumSystemFont" color="0xB8B4C2FF" wrap="true" horizAlign="center" vertAlign="top" />
         </Group>
-        <RowList id="rows" translation="[88,365]" itemSize="[1744,299]" itemSpacing="[0,10]"
-            rowItemSize="[[180,269]]" rowItemSpacing="[[23,0]]" numRows="2" showRowLabel="[true]"
-            vertFocusAnimationStyle="floatingFocus" drawFocusFeedback="false" itemComponentName="MediaCard" />
-        <Group id="actions" />
-        <Label id="status" translation="[88,991]" width="1744" height="48" font="font:SmallSystemFont" color="0xD2CED5FF" />
-        <Timer id="quickTimer" duration="3" repeat="true" />
+
+        <Group id="auth" visible="false">
+            <Poster id="authMark" translation="[370,300]" width="180" height="180" uri="pkg:/images/brand-mark.png"
+                loadWidth="180" loadHeight="180" loadDisplayMode="scaleToFit" />
+            <Label translation="[200,480]" width="520" height="90" text="jetfin" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" horizAlign="center" />
+
+            <Rectangle translation="[980,150]" width="820" height="820" color="0x252531FF" />
+            <Rectangle translation="[982,152]" width="816" height="816" color="0x121218FF" />
+            <Label id="authHeading" translation="[1042,222]" width="696" height="76" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" />
+            <Group translation="[1042,306]" width="696" height="96">
+                <Rectangle width="696" height="96" color="0x1B1B24FF" />
+                <Label translation="[24,12]" width="200" height="26" text="SERVER" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+                <Label id="authServer" translation="[24,42]" width="648" height="42" font="font:MediumBoldSystemFont" color="0xF4F1F6FF" ellipsizeOnBoundary="true" />
+            </Group>
+            <Label id="authStatus" translation="[1042,422]" width="696" height="84" font="font:MediumSystemFont" color="0xC8C4D2FF" wrap="true" vertAlign="top" />
+            <Label id="quickCode" translation="[1042,516]" width="696" height="82" font="font:LargeBoldSystemFont" color="0xFF8C79FF" horizAlign="center" visible="false" />
+            <Label translation="[1042,922]" width="696" height="28" text="Credentials are never saved on this device." font="font:SmallSystemFont" color="0x8A8796FF" />
+        </Group>
+
+        <Group id="profile" visible="false">
+            <Rectangle translation="[360,176]" width="1200" height="728" color="0x252531FF" />
+            <Rectangle translation="[362,178]" width="1196" height="724" color="0x121218FF" />
+            <Poster id="profileAvatarBox" translation="[422,236]" width="112" height="112"
+                loadWidth="64" loadHeight="64" loadDisplayMode="scaleToFit" uri="pkg:/images/avatar-circle.png" />
+            <Label id="profileInitialLabel" translation="[422,236]" width="112" height="112" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" horizAlign="center" vertAlign="center" />
+            <Label id="profileNameLabel" translation="[568,240]" width="890" height="72" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" ellipsizeOnBoundary="true" />
+            <Label id="profileSubLabel" translation="[570,312]" width="890" height="40" font="font:MediumSystemFont" color="0x8A8796FF" ellipsizeOnBoundary="true" />
+            <Rectangle translation="[422,396]" width="1076" height="1" color="0x22222DFF" />
+            <Label translation="[422,434]" width="220" height="32" text="SERVER" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+            <Label id="profileServerValue" translation="[670,430]" width="828" height="38" font="font:MediumSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label translation="[422,498]" width="220" height="32" text="SESSION" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+            <Label id="profileSessionValue" translation="[670,494]" width="828" height="38" font="font:MediumSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label translation="[422,562]" width="220" height="32" text="PLAYBACK" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+            <Label id="profilePlaybackValue" translation="[670,558]" width="828" height="38" font="font:MediumSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label translation="[422,626]" width="220" height="32" text="MOTION" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+            <Label id="profileDeviceValue" translation="[670,622]" width="828" height="38" font="font:MediumSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label translation="[422,854]" width="1000" height="28" text="Signing out clears the session token from memory." font="font:SmallSystemFont" color="0x6D6A79FF" />
+        </Group>
+
+        <Group id="hero" visible="false" translation="[48,108]" width="1824" height="500">
+            <Poster id="heroBackdrop" width="1824" height="500" loadWidth="1280" loadHeight="720" loadDisplayMode="scaleToZoom"
+                uri="pkg:/images/hero-placeholder.png" />
+            <Poster width="1824" height="500" loadDisplayMode="scaleToFill" uri="pkg:/images/backdrop-shade.png" />
+            <Rectangle id="heroProgressTrack" translation="[0,0]" width="1824" height="3" color="0x2B2B38AA" />
+            <Rectangle id="heroProgressFill" translation="[0,0]" width="280" height="3" color="0xF4F2F5CC" />
+            <Label id="heroEyebrow" translation="[64,42]" width="700" height="30" text="" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" visible="false" />
+            <Poster id="heroLogo" translation="[64,66]" width="460" height="120" loadWidth="460" loadHeight="120"
+                loadDisplayMode="scaleToFit" visible="false" />
+            <Label id="heroTitle" translation="[64,196]" width="1120" height="78" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" ellipsizeOnBoundary="true" />
+            <Label id="heroMeta" translation="[66,282]" width="1120" height="34" font="font:MediumBoldSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label id="heroCopy" translation="[66,326]" width="880" height="68" font="font:MediumSystemFont" color="0xB8B4C2FF" wrap="true" vertAlign="top" />
+            <Group id="heroButtons" translation="[64,404]" width="700" height="58" />
+            <Group id="heroDots" translation="[0,474]" width="1824" height="10" />
+        </Group>
+
+        <Group id="photoView" visible="false" translation="[0,96]">
+            <Rectangle width="1920" height="984" color="0x0A0A0CFF" />
+            <Poster id="photoImage" width="1920" height="860" loadWidth="1920" loadHeight="860"
+                loadDisplayMode="scaleToFit" uri="pkg:/images/hero-placeholder.png" />
+            <Label id="photoCaption" translation="[64,876]" width="1792" height="44" font="font:MediumBoldSystemFont" color="0xF4F1F6FF" horizAlign="center" ellipsizeOnBoundary="true" />
+        </Group>
+
+        <Group id="settingsView" visible="false" translation="[64,224]" width="1792" height="760">
+            <Label translation="[0,-96]" width="900" height="68" text="Settings" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" />
+            <Group id="settingsTabs" translation="[0,0]" width="1792" height="62" />
+            <Group id="settingsList" translation="[0,96]" width="1792" height="560" />
+        </Group>
+
+        <Group id="dashboardView" visible="false" translation="[64,316]" width="1792" height="680">
+            <Group id="dashboardList" translation="[0,0]" width="1792" height="680" />
+        </Group>
+
+        <Label id="heading" translation="[64,118]" width="1792" height="68" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" visible="false" />
+        <Label id="subheading" translation="[66,186]" width="1720" height="36" font="font:MediumSystemFont" color="0xB8B4C2FF" visible="false" />
+
+        <Group id="detail" visible="false" translation="[0,96]">
+            <Poster id="detailBackdrop" width="1920" height="984" loadWidth="1600" loadHeight="900" loadDisplayMode="scaleToZoom"
+                uri="pkg:/images/hero-placeholder.png" />
+            <Poster width="1920" height="984" loadDisplayMode="scaleToFill" uri="pkg:/images/backdrop-shade.png" />
+            <Rectangle id="detailArtFrame" translation="[72,152]" width="296" height="440" color="0x252531FF" />
+            <Poster id="detailArt" translation="[76,156]" width="288" height="432" loadWidth="360" loadHeight="540"
+                loadDisplayMode="scaleToZoom" uri="pkg:/images/placeholder.png" />
+            <Label id="detailKicker" translation="[416,136]" width="1200" height="34" font="font:SmallBoldSystemFont" color="0x8A8796FF" />
+            <Label id="detailTitle" translation="[416,176]" width="1380" height="132" font="font:LargeBoldSystemFont" color="0xF4F1F6FF" wrap="true" vertAlign="top" />
+            <Label id="detailMeta" translation="[418,322]" width="1380" height="40" font="font:MediumBoldSystemFont" color="0xE4E0EAFF" ellipsizeOnBoundary="true" />
+            <Label id="detailCopy" translation="[418,376]" width="1360" height="290" font="font:MediumSystemFont" color="0xC5C1D0FF" wrap="true" vertAlign="top" />
+        </Group>
+
+        <RowList id="rows" translation="[48,628]" itemSize="[1824,384]" rowItemSize="[[184,338]]"
+            rowItemSpacing="[[22,0]]" numRows="1" showRowLabel="[true]" rowLabelColor="0xF4F1F6FF"
+            vertFocusAnimationStyle="floatingFocus" rowFocusAnimationStyle="floatingFocus"
+            drawFocusFeedback="false" itemComponentName="MediaCard" itemSpacing="[0,0]" visible="false" />
+
+        <RowList id="peopleRows" translation="[64,300]" itemSize="[1792,380]" rowItemSize="[[176,216]]"
+            rowItemSpacing="[[18,0]]" numRows="2" showRowLabel="[true]" rowLabelColor="0xF4F1F6FF"
+            vertFocusAnimationStyle="floatingFocus" rowFocusAnimationStyle="floatingFocus"
+            drawFocusFeedback="false" itemComponentName="PersonCard" itemSpacing="[0,0]" visible="false" />
+
+        <Group id="liveTabs" visible="false" translation="[64,224]" width="1792" height="62" />
+
+        <Group id="seasons" visible="false" translation="[64,674]" width="1792" height="62" />
+
+        <RowList id="episodeRows" translation="[64,748]" itemSize="[1792,268]" rowItemSize="[[520,188]]"
+            rowItemSpacing="[[20,0]]" numRows="1" showRowLabel="[true]" rowLabelColor="0xF4F1F6FF"
+            vertFocusAnimationStyle="floatingFocus" rowFocusAnimationStyle="floatingFocus"
+            drawFocusFeedback="false" itemComponentName="EpisodeCard" itemSpacing="[0,0]" visible="false" />
+
+        <RowList id="channelRows" translation="[64,330]" itemSize="[1792,300]" rowItemSize="[[520,188]]"
+            rowItemSpacing="[[20,0]]" numRows="1" showRowLabel="[true]" rowLabelColor="0xF4F1F6FF"
+            vertFocusAnimationStyle="floatingFocus" rowFocusAnimationStyle="floatingFocus"
+            drawFocusFeedback="false" itemComponentName="LiveChannelCard" itemSpacing="[0,0]" visible="false" />
+
+        <RowList id="guideRows" translation="[64,650]" itemSize="[1792,268]" rowItemSize="[[520,188]]"
+            rowItemSpacing="[[20,0]]" numRows="1" showRowLabel="[true]" rowLabelColor="0xF4F1F6FF"
+            vertFocusAnimationStyle="floatingFocus" rowFocusAnimationStyle="floatingFocus"
+            drawFocusFeedback="false" itemComponentName="EpisodeCard" itemSpacing="[0,0]" visible="false" />
+
+        <Group id="actions" visible="false" />
+
+        <Label id="status" translation="[48,1040]" width="1824" height="28" font="font:SmallSystemFont" color="0x6E6B7AFF" />
+
+        <Group id="topbar" translation="[0,0]">
+            <Rectangle width="1920" height="92" color="0x0A0A0CFF" />
+            <Rectangle translation="[0,91]" width="1920" height="1" color="0x1C1C24FF" />
+            <Poster id="brandMark" translation="[48,22]" width="48" height="48" uri="pkg:/images/brand-mark.png"
+                loadWidth="48" loadHeight="48" loadDisplayMode="scaleToFit" />
+            <Label translation="[106,14]" width="160" height="64" text="jetfin" font="font:MediumBoldSystemFont" color="0xF4F1F6FF" vertAlign="center" />
+            <Group id="navGroup" translation="[260,20]" visible="false">
+                <Group id="navHome" translation="[0,0]" width="118" height="52">
+                    <Rectangle id="navHomeBg" width="118" height="52" color="0x262630FF" />
+                    <Rectangle id="navHomeAccent" translation="[20,49]" width="78" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Label id="navHomeLabel" width="118" height="52" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" horizAlign="center" vertAlign="center" text="Home" />
+                </Group>
+                <Group id="navLibraries" translation="[126,0]" width="142" height="52">
+                    <Rectangle id="navLibrariesBg" width="142" height="52" color="0x262630FF" />
+                    <Rectangle id="navLibrariesAccent" translation="[20,49]" width="102" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Label id="navLibrariesLabel" width="142" height="52" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" horizAlign="center" vertAlign="center" text="Libraries" />
+                </Group>
+                <Group id="navLiveTv" translation="[276,0]" width="128" height="52" visible="false">
+                    <Rectangle id="navLiveTvBg" width="128" height="52" color="0x262630FF" />
+                    <Rectangle id="navLiveTvAccent" translation="[20,49]" width="88" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Label id="navLiveTvLabel" width="128" height="52" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" horizAlign="center" vertAlign="center" text="Live TV" />
+                </Group>
+                <Group id="navDevices" translation="[412,0]" width="130" height="52">
+                    <Rectangle id="navDevicesBg" width="130" height="52" color="0x262630FF" />
+                    <Rectangle id="navDevicesAccent" translation="[20,49]" width="90" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Label id="navDevicesLabel" width="130" height="52" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" horizAlign="center" vertAlign="center" text="Devices" />
+                </Group>
+                <Group id="navPlaylists" translation="[550,0]" width="136" height="52">
+                    <Rectangle id="navPlaylistsBg" width="136" height="52" color="0x262630FF" />
+                    <Rectangle id="navPlaylistsAccent" translation="[20,49]" width="96" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Label id="navPlaylistsLabel" width="136" height="52" font="font:SmallBoldSystemFont" color="0xB8B4C2FF" horizAlign="center" vertAlign="center" text="Playlists" />
+                </Group>
+                <Group id="navSearch" translation="[1008,0]" width="316" height="52">
+                    <Rectangle id="navSearchBg" width="316" height="52" color="0x1B1B24FF" />
+                    <Rectangle id="navSearchAccent" translation="[20,49]" width="276" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Poster id="navSearchIcon" translation="[20,14]" width="24" height="24" loadWidth="32" loadHeight="32" loadDisplayMode="scaleToFit" uri="pkg:/images/search-icon.png" />
+                    <Label id="navSearchLabel" translation="[54,0]" width="242" height="52" font="font:SmallSystemFont" color="0x8A8796FF" horizAlign="left" vertAlign="center" text="Search" />
+                </Group>
+                <Group id="navProfile" translation="[1342,0]" width="270" height="52">
+                    <Rectangle id="navProfileBg" width="270" height="52" color="0x1B1B24FF" />
+                    <Rectangle id="navProfileAccent" translation="[20,49]" width="230" height="2" color="0xF4F2F5FF" visible="false" />
+                    <Poster id="navProfileAvatar" translation="[14,10]" width="32" height="32" loadWidth="64" loadHeight="64" loadDisplayMode="scaleToFit" uri="pkg:/images/avatar-circle.png" />
+                    <Label id="navProfileLabel" translation="[56,0]" width="196" height="52" font="font:SmallBoldSystemFont" color="0xE4E0EAFF" horizAlign="left" vertAlign="center" text="Profile" ellipsizeOnBoundary="true" />
+                </Group>
+            </Group>
+        </Group>
+
+        <Timer id="autoTimer" duration="2" repeat="false" />
+        <Timer id="quickTimer" duration="2" repeat="true" />
         <Timer id="progressTimer" duration="10" repeat="true" />
+        <Timer id="heroTimer" duration="8" repeat="true" />
         <Video id="video" width="1920" height="1080" visible="false" />
     </children>
 </component>

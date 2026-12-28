@@ -1,14 +1,13 @@
 """Validate and package the Roku channel with stable ZIP metadata and entry order."""
 import hashlib
 import json
-from pathlib import Path
 import re
 import struct
 import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 FOLDERS = {"source": {".brs"}, "components": {".xml", ".brs", ".json"}, "images": {".png"}}
@@ -61,7 +60,7 @@ def asset_files():
     return files
 
 
-def png_size(data):
+def png_size(data, *, rgba=False):
     check(data.startswith(b"\x89PNG\r\n\x1a\n"), "Invalid PNG signature")
     offset = 8
     chunks = []
@@ -76,7 +75,8 @@ def png_size(data):
         chunks.append(kind)
         if kind == b"IHDR":
             width, height, depth, color, *_ = struct.unpack(">2I5B", value)
-            check(depth == 8 and color == 2, "PNG must be opaque 8-bit RGB")
+            expected_color = 6 if rgba else 2
+            check(depth == 8 and color == expected_color, "PNG must be 8-bit RGBA" if rgba else "PNG must be opaque 8-bit RGB")
             size = width, height
         offset = end + 4
     check(chunks and chunks[0] == b"IHDR" and chunks[-1] == b"IEND" and b"IDAT" in chunks
@@ -335,10 +335,31 @@ def validate(files):
         check(manifest.get(key, "").isdigit(), f"manifest {key} must be digits")
     check(manifest.get("splash_min_time", "0").isdigit(), "manifest splash_min_time must be digits")
 
-    pngs = {path: png_size(data) for path, data in files.items() if path.endswith(".png")}
+    shade_path = "images/backdrop-shade.png"
+    rgba_assets = {
+        shade_path,
+        "images/pill-white-l.png",
+        "images/pill-white-r.png",
+        "images/pill-dark-l.png",
+        "images/pill-dark-r.png",
+        "images/pill-nav-l.png",
+        "images/pill-nav-r.png",
+        "images/pill-ring-l.png",
+        "images/pill-ring-r.png",
+        "images/media-ring.png",
+        "images/episode-ring.png",
+        "images/person-ring.png",
+        "images/dot-active.png",
+        "images/dot-inactive.png",
+        "images/avatar-circle.png",
+        "images/search-icon.png",
+    }
+    pngs = {path: png_size(data, rgba=path in rgba_assets)
+            for path, data in files.items() if path.endswith(".png")}
     for key, size in SIZES.items():
         uri = manifest.get(key, "")
-        check(uri.startswith("pkg:/images/") and pngs.get(uri[5:]) == size, f"{key} requires a {size} PNG")
+        check(uri.startswith("pkg:/images/") and uri[5:] not in rgba_assets and pngs.get(uri[5:]) == size,
+              f"{key} requires an opaque {size} PNG")
     for value in manifest.values():
         if value.startswith("pkg:/"):
             check(value[5:] in pngs, f"Missing manifest image {value}")

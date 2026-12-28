@@ -1,23 +1,216 @@
 sub startPlayback(resume as boolean)
     if m.item = invalid or m.busy or m.video.visible then return
+    m.focusBeforePlayback = m.focusArea
+    m.playbackFinished = false
     m.startTicks = 0&
     if resume then m.startTicks = itemTicks(m.item)
     requestPlayback(false)
 end sub
 
-sub requestPlayback(forceHls as boolean)
+sub tuneLiveChannel(channelId as string)
+    if channelId = "" or m.busy or m.video.visible then return
+    m.focusBeforePlayback = m.focusArea
+    m.liveTunedChannelId = channelId
+    m.liveTuneSeq++
+    m.playbackFinished = false
+    m.startTicks = 0&
     m.busy = true
-    m.forceHls = forceHls
-    m.status.text = "Preparing playback..."
-    direct = [{ Type: "Video", Container: "mp4,m4v", VideoCodec: "h264", AudioCodec: "aac" }]
+    m.status.text = "Tuning channel..."
+    direct = [
+        { Type: "Video", Container: "mp4,m4v", VideoCodec: "h264", AudioCodec: "aac" },
+        { Type: "Audio", Container: "mp3,aac,m4a,flac,ogg,wav", AudioCodec: "mp3,aac,flac,ogg,pcm_s16le" }
+    ]
     hls = [{ Type: "Video", Container: "ts", Protocol: "hls", Context: "Streaming", VideoCodec: "h264", AudioCodec: "aac", MaxAudioChannels: "2", SegmentLength: 4 }]
     codecs = [{ Type: "Video", Codec: "h264", Conditions: [
         { Condition: "LessThanEqual", Property: "Width", Value: "1920", IsRequired: false },
         { Condition: "LessThanEqual", Property: "Height", Value: "1080", IsRequired: false },
         { Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "8", IsRequired: false }
     ] }]
-    profile = { Name: "Jetfin Roku", MaxStreamingBitrate: 20000000, MaxStaticBitrate: 40000000, DirectPlayProfiles: direct, TranscodingProfiles: hls, CodecProfiles: codecs }
-    body = { UserId: m.userId, DeviceProfile: profile, MaxStreamingBitrate: 20000000, MaxAudioChannels: 2,
+    profile = { Name: "Jetfin Roku", MaxStreamingBitrate: m.maxBitrate, MaxStaticBitrate: 40000000, DirectPlayProfiles: direct, TranscodingProfiles: hls, CodecProfiles: codecs }
+    ' Match the Rust live tune path: PlaybackInfo with AutoOpenLiveStream=true
+    ' allocates the tuner and returns the LiveStreamId on the selected source.
+    body = { UserId: m.userId, DeviceProfile: profile, MaxStreamingBitrate: m.maxBitrate,
+        MaxAudioChannels: 2, EnableDirectPlay: true, EnableDirectStream: true, EnableTranscoding: true,
+        AutoOpenLiveStream: true, AllowVideoStreamCopy: true, AllowAudioStreamCopy: true }
+    request = { tag: "liveStream", method: "POST", path: "/Items/" + urlEscape(channelId) + "/PlaybackInfo",
+        query: {}, body: body, server: m.server, authorization: authHeader(),
+        epoch: m.epoch, tuneSeq: m.liveTuneSeq }
+    enqueueTask(request, "onApi")
+end sub
+
+sub handleLiveStreamResult(result as object)
+    ' Echoed context closes the allocation on its original server/session even
+    ' after Back, page navigation, or sign-out. Never use the current session.
+    seq = result.tuneSeq
+    server = textOrEmpty(result.server)
+    auth = textOrEmpty(result.authorization)
+    result.authorization = ""
+    stale = result.epoch <> m.epoch or seq <> m.liveTuneSeq or m.page.kind <> "livetv" or m.video.visible
+    liveId = ""
+    if result.code >= 200 and result.code < 300 then liveId = liveStreamIdFromData(result.data)
+    if liveId <> "" and stale then
+        closeLiveStreamWithContext(liveId, server, auth)
+        return
+    end if
+    if stale then return
+    m.busy = false
+    if liveId = "" then
+        if result.code >= 200 and result.code < 300
+            m.status.text = "Could not tune this channel. The server did not return a live stream."
+        else
+            m.status.text = "Could not tune this channel. " + failureMessage(result.code)
+        end if
+        return
+    end if
+    playLiveStream(result.data, liveId, server, auth)
+end sub
+
+function liveStreamIdFromData(data as dynamic) as string
+    if type(data) <> "roAssociativeArray" then return ""
+    if type(data.MediaSource) = "roAssociativeArray"
+        return validLiveStreamId(data.MediaSource.LiveStreamId)
+    end if
+    if type(data.MediaSources) = "roArray"
+        for each candidate in data.MediaSources
+            if type(candidate) = "roAssociativeArray"
+                id = validLiveStreamId(candidate.LiveStreamId)
+                if id <> "" then return id
+            end if
+        end for
+    end if
+    return validLiveStreamId(data.LiveStreamId)
+end function
+
+function validLiveStreamId(value as dynamic) as string
+    if GetInterface(value, "ifString") <> invalid
+        id = value.Trim()
+        if id <> "" and Len(id) <= 256
+            for i = 1 to Len(id)
+                code = Asc(Mid(id, i, 1))
+                if code < 33 or code > 126 then return ""
+            end for
+            return id
+        end if
+    end if
+    return ""
+end function
+
+sub playLiveStream(data as dynamic, liveStreamId as string, serverContext as string, authContext as string)
+    sources = []
+    if type(data) = "roAssociativeArray"
+        if type(data.MediaSources) = "roArray" then sources = data.MediaSources
+        if type(data.MediaSource) = "roAssociativeArray" then sources = [data.MediaSource]
+    end if
+    source = invalid
+    for each candidate in sources
+        if type(candidate) = "roAssociativeArray" and validLiveStreamId(candidate.LiveStreamId) <> ""
+            source = candidate
+            exit for
+        end if
+    end for
+    playSessionId = ""
+    if type(data) = "roAssociativeArray" then playSessionId = textOrEmpty(data.PlaySessionId)
+    if source = invalid
+        m.status.text = "Jellyfin returned no Live TV stream."
+        closeLiveStreamWithContext(liveStreamId, serverContext, authContext)
+        return
+    end if
+    content = CreateObject("roSGNode", "ContentNode")
+    content.title = liveChannelName(m.liveTunedChannelId)
+    content.HttpHeaders = ["Authorization: " + authContext]
+    content.playStart = 0
+    method = ""
+    if source.SupportsDirectPlay = true and isMp4Container(textOrEmpty(source.Container)) and validSourceId(source.Id)
+        content.streamFormat = "mp4"
+        method = "DirectPlay"
+        content.url = serverContext + "/Videos/" + urlEscape(m.liveTunedChannelId) + "/stream.mp4?static=true&mediaSourceId=" + urlEscape(source.Id)
+        content.url = content.url + "&liveStreamId=" + urlEscape(liveStreamId) + "&deviceId=" + urlEscape(m.deviceId)
+        if playSessionId <> "" then content.url = content.url + "&playSessionId=" + urlEscape(playSessionId)
+    else
+        candidate = getHlsUrl(textOrEmpty(source.TranscodingUrl))
+        if candidate <> ""
+            if Instr(1, candidate, "liveStreamId=") = 0
+                separator = "?"
+                if Instr(1, candidate, "?") > 0 then separator = "&"
+                candidate = candidate + separator + "liveStreamId=" + urlEscape(liveStreamId)
+            end if
+            if Instr(1, candidate, "deviceId=") = 0
+                candidate = candidate + "&deviceId=" + urlEscape(m.deviceId)
+            end if
+            content.streamFormat = "hls"
+            content.url = candidate
+            method = "Transcode"
+        end if
+    end if
+    if method = ""
+        m.status.text = "Jellyfin returned no compatible Live TV stream for this channel."
+        closeLiveStreamWithContext(liveStreamId, serverContext, authContext)
+        return
+    end if
+    m.attempt = { itemId: m.liveTunedChannelId, sourceId: textOrEmpty(source.Id), sessionId: playSessionId,
+        method: method, position: 0&, started: false, paused: false, live: true, liveStreamId: liveStreamId }
+    m.video.content = content
+    m.video.visible = true
+    m.video.SetFocus(true)
+    m.video.control = "play"
+end sub
+
+function liveChannelName(channelId as string) as string
+    for each channel in m.liveTvChannels
+        if LCase(textOrEmpty(channel.Id)) = LCase(channelId) then return textOrEmpty(channel.Name)
+    end for
+    return "Live TV"
+end function
+
+sub closeLiveStream(liveStreamId as string)
+    if validLiveStreamId(liveStreamId) = "" then return
+    closeLiveStreamWithContext(liveStreamId, m.server, authHeader())
+end sub
+
+sub closeLiveStreamWithContext(liveStreamId as string, serverContext as string, authContext as string)
+    id = validLiveStreamId(liveStreamId)
+    if id = "" or serverContext = "" or authContext = "" then return
+    if m.liveCloseQueue.Count() >= 8 then return
+    m.liveCloseQueue.Push({ liveStreamId: id, server: serverContext, authorization: authContext })
+    flushLiveCloses()
+end sub
+
+sub flushLiveCloses()
+    ' One close in flight at a time; only onLiveClose clears the guard, so
+    ' sign-out cannot reset it or discard queued cleanup.
+    if m.liveCloseBusy or m.liveCloseQueue.Count() = 0 then return
+    m.liveCloseBusy = true
+    entry = m.liveCloseQueue.Shift()
+    request = { tag: "liveClose", method: "POST", path: "/LiveStreams/Close",
+        query: { liveStreamId: entry.liveStreamId }, body: {},
+        server: entry.server, authorization: entry.authorization, epoch: m.epoch }
+    enqueueTask(request, "onLiveClose")
+end sub
+
+sub onLiveClose(event as object)
+    task = event.GetRoSGNode()
+    task.UnobserveField("response")
+    m.tasks.Delete(task.id)
+    m.liveCloseBusy = false
+    flushLiveCloses()
+end sub
+
+sub requestPlayback(forceHls as boolean)
+    m.busy = true
+    m.forceHls = forceHls
+    m.status.text = "Preparing playback..."
+    direct = [
+        { Type: "Video", Container: "mp4,m4v", VideoCodec: "h264", AudioCodec: "aac" },
+        { Type: "Audio", Container: "mp3,aac,m4a,flac,ogg,wav", AudioCodec: "mp3,aac,flac,ogg,pcm_s16le" }
+    ]
+    hls = [{ Type: "Video", Container: "ts", Protocol: "hls", Context: "Streaming", VideoCodec: "h264", AudioCodec: "aac", MaxAudioChannels: "2", SegmentLength: 4 }]
+    codecs = [{ Type: "Video", Codec: "h264", Conditions: [
+        { Condition: "LessThanEqual", Property: "Width", Value: "1920", IsRequired: false },
+        { Condition: "LessThanEqual", Property: "Height", Value: "1080", IsRequired: false },
+        { Condition: "LessThanEqual", Property: "VideoBitDepth", Value: "8", IsRequired: false }
+    ] }]
+    profile = { Name: "Jetfin Roku", MaxStreamingBitrate: m.maxBitrate, MaxStaticBitrate: 40000000, DirectPlayProfiles: direct, TranscodingProfiles: hls, CodecProfiles: codecs }
+    body = { UserId: m.userId, DeviceProfile: profile, MaxStreamingBitrate: m.maxBitrate, MaxAudioChannels: 2,
         EnableDirectPlay: not forceHls, EnableDirectStream: false, EnableTranscoding: true,
         AllowVideoStreamCopy: not forceHls, AllowAudioStreamCopy: not forceHls, StartTimeTicks: 0 }
     ' Use the native player's PlayStart against a full timeline for both formats.
@@ -25,6 +218,7 @@ sub requestPlayback(forceHls as boolean)
 end sub
 
 sub playNegotiated(data as dynamic)
+    m.busy = false
     if m.item = invalid then return
     if type(data) <> "roAssociativeArray"
         m.status.text = "Jellyfin returned an invalid playback response."
@@ -32,6 +226,36 @@ sub playNegotiated(data as dynamic)
     end if
     if type(data.MediaSources) <> "roArray" or textOrEmpty(data.PlaySessionId) = ""
         m.status.text = "Jellyfin returned no compatible stream."
+        return
+    end if
+    if textOrEmpty(m.item.Type) = "Audio"
+        audioSource = invalid
+        for each candidate in data.MediaSources
+            if type(candidate) = "roAssociativeArray" and validSourceId(candidate.Id)
+                if candidate.SupportsDirectPlay = true and isAudioContainer(textOrEmpty(candidate.Container))
+                    audioSource = candidate
+                    exit for
+                end if
+            end if
+        end for
+        if audioSource = invalid
+            m.status.text = "No compatible audio stream for this track."
+            return
+        end if
+        ext = audioExtension(textOrEmpty(audioSource.Container))
+        content = CreateObject("roSGNode", "ContentNode")
+        content.title = m.item.Name
+        content.HttpHeaders = ["Authorization: " + authHeader()]
+        content.playStart = 0
+        content.streamFormat = "mp3"
+        if ext = "m4a" or ext = "mp4" or ext = "aac" then content.streamFormat = "mp4"
+        content.url = m.server + "/Audio/" + urlEscape(m.item.Id) + "/stream." + ext + "?static=true&mediaSourceId=" + urlEscape(audioSource.Id) + "&playSessionId=" + urlEscape(data.PlaySessionId)
+        m.attempt = { itemId: m.item.Id, sourceId: audioSource.Id, sessionId: data.PlaySessionId,
+            method: "DirectPlay", position: 0&, started: false, paused: false, live: false, liveStreamId: "" }
+        m.video.content = content
+        m.video.visible = true
+        m.video.SetFocus(true)
+        m.video.control = "play"
         return
     end if
     directSource = invalid
@@ -78,6 +302,26 @@ sub playNegotiated(data as dynamic)
     m.video.SetFocus(true)
     m.video.control = "play"
 end sub
+
+function isAudioContainer(container as string) as boolean
+    for each token in container.Split(",")
+        value = LCase(token.Trim())
+        if value = "mp3" or value = "m4a" or value = "mp4" or value = "aac" or value = "flac" or value = "ogg" or value = "wav"
+            return true
+        end if
+    end for
+    return false
+end function
+
+function audioExtension(container as string) as string
+    for each token in container.Split(",")
+        value = LCase(token.Trim())
+        if value = "mp3" or value = "m4a" or value = "mp4" or value = "aac" or value = "flac" or value = "ogg" or value = "wav"
+            return value
+        end if
+    end for
+    return "mp3"
+end function
 
 function isMp4Container(container as string) as boolean
     for each token in container.Split(",")
@@ -206,11 +450,16 @@ sub onVideoState(event as object)
         updatePlaybackPosition()
         reportPlayback("Playing/Progress")
     else if state = "finished"
+        m.playbackFinished = true
         if m.item.RunTimeTicks <> invalid then m.attempt.position = m.item.RunTimeTicks
+        if m.autoplayNext = true and m.nextEpisode <> invalid and m.page.kind = "detail"
+            m.pendingAutoplayNext = m.nextEpisode
+            m.autoTimer.control = "start"
+        end if
         endPlayback("Playback finished.", false)
     else if state = "error"
         updatePlaybackPosition()
-        retryHls = m.attempt.method = "DirectPlay"
+        retryHls = m.attempt.method = "DirectPlay" and m.attempt.live <> true
         m.startTicks = m.attempt.position
         endPlayback("Playback failed.", false)
         if retryHls then requestPlayback(true)
@@ -226,6 +475,10 @@ sub onProgressTimer()
 end sub
 
 sub updatePlaybackPosition()
+    if m.attempt.live = true
+        m.attempt.position = 0&
+        return
+    end if
     if m.attempt.started and m.video.position <> invalid and m.video.position >= 0
         m.attempt.position = Int(m.video.position) * 10000000&
     end if
@@ -246,19 +499,47 @@ sub endPlayback(message as string, capturePosition = true as boolean)
     if m.attempt.started or m.attempt.method = "Transcode"
         reportPlayback("Playing/Stopped")
     end if
+    liveStreamId = ""
+    isLive = m.attempt.live = true
+    if isLive then liveStreamId = textOrEmpty(m.attempt.liveStreamId)
     m.attempt = invalid
     m.progressTimer.control = "stop"
     m.video.control = "stop"
     m.video.visible = false
     m.video.content = invalid
-    focusActions()
-    m.status.text = message
+    m.busy = false
+    if isLive
+        if liveStreamId <> "" then closeLiveStream(liveStreamId)
+        restoreFocus()
+        if m.page.kind = "livetv"
+            if m.focusBeforePlayback = "guide" and m.guideRows.visible
+                focusGuide()
+            else if m.channelRows.visible
+                focusChannels()
+            end if
+        end if
+        m.status.text = "Live TV stopped. Choose another channel to tune."
+        return
+    end if
+    restoreFocus()
+    if m.pendingAutoplayNext <> invalid
+        m.status.text = "Playing next episode..."
+    else if message = "Playback finished." and m.item <> invalid and textOrEmpty(m.item.Type) = "Episode"
+        m.status.text = "Playback finished. Choose Next Episode or More Episodes to continue."
+    else
+        m.status.text = message
+    end if
 end sub
 
 sub reportPlayback(endpoint as string)
     attempt = m.attempt
+    isLive = attempt.live = true
+    canSeek = not isLive
+    position = attempt.position
+    if isLive then position = 0&
     body = { ItemId: attempt.itemId, MediaSourceId: attempt.sourceId, PlaySessionId: attempt.sessionId,
-        PlayMethod: attempt.method, PositionTicks: attempt.position, IsPaused: attempt.paused, CanSeek: true }
+        PlayMethod: attempt.method, PositionTicks: position, IsPaused: attempt.paused, CanSeek: canSeek, IsLive: isLive }
+    if isLive then body.LiveStreamId = textOrEmpty(attempt.liveStreamId)
     request = { tag: endpoint, method: "POST", path: "/Sessions/" + endpoint, query: {}, body: body,
         server: m.server, authorization: authHeader(), epoch: m.epoch }
     count = m.reportQueue.Count()
@@ -287,6 +568,8 @@ sub onReport(event as object)
     m.reportBusy = false
     flushReports()
     if result.tag = "Playing/Stopped" and result.epoch = m.epoch and m.item <> invalid and not m.video.visible and not m.busy
-        if result.code >= 200 and result.code < 300 then fetch("detail", "/Items/" + m.item.Id, { userId: m.userId })
+        if result.code >= 200 and result.code < 300
+            fetch("detail", "/Items/" + urlEscape(m.item.Id), { userId: m.userId, fields: "Overview,Genres,People" })
+        end if
     end if
 end sub

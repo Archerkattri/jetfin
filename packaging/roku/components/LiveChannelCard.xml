@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<component name="LiveChannelCard" extends="Group">
+    <interface>
+        <field id="itemContent" type="node" onChange="onContent" />
+        <field id="itemHasFocus" type="boolean" onChange="onFocus" />
+    </interface>
+    <script type="text/brightscript" uri="pkg:/components/Theme.brs" />
+    <script type="text/brightscript" uri="pkg:/components/LiveChannelCard.brs" />
+    <children>
+        <Poster id="focusRing" translation="[-4,-4]" width="528" height="196"
+            loadWidth="528" loadHeight="196" loadDisplayMode="scaleToFill"
+            uri="pkg:/images/episode-ring.png" visible="false" />
+        <Rectangle id="backplate" width="520" height="188" color="0x15151BFF" />
+        <Poster id="art" translation="[3,3]" width="150" height="182" loadWidth="150" loadHeight="182"
+            loadDisplayMode="scaleToZoom" uri="pkg:/images/placeholder.png"
+            loadingBitmapUri="pkg:/images/placeholder.png" failedBitmapUri="pkg:/images/placeholder.png" />
+        <Label id="number" translation="[166,12]" width="336" height="28" font="font:SmallBoldSystemFont" color="0xFF8C79FF" ellipsizeOnBoundary="true" />
+        <Label id="name" translation="[166,42]" width="336" height="56" font="font:MediumBoldSystemFont" color="0xF4F1F6FF" wrap="true" vertAlign="top" />
+        <Label id="program" translation="[166,106]" width="336" height="50" font="font:SmallSystemFont" color="0xB8B4C2FF" wrap="true" vertAlign="top" />
+        <Rectangle id="progressTrack" translation="[166,162]" width="324" height="5" color="0x3A3A46FF" visible="false" />
+        <Rectangle id="progressFill" translation="[166,162]" width="0" height="5" color="0xFF5A42FF" visible="false" />
+    </children>
+</component>

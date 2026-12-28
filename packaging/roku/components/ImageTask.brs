@@ -26,6 +26,7 @@ sub runImage()
                     stat = files.Stat(path)
                     if type(stat) = "roAssociativeArray" and stat.size <> invalid and stat.size > 0 and stat.size <= 5242880
                         result.uri = path
+                        result.size = stat.size
                         result.ok = true
                     end if
                 end if

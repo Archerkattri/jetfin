@@ -6,7 +6,15 @@ sub runRequest()
     req = m.top.request
     ' The request field can contain a sign-in password. Drop the node's copy immediately.
     m.top.request = {}
-    result = { code: 0, data: invalid, tag: req.tag, epoch: req.epoch, error: "" }
+    result = { code: 0, data: invalid, tag: req.tag, epoch: req.epoch, dvrEpoch: req.dvrEpoch,
+        playlistEpoch: req.playlistEpoch, searchEpoch: req.searchEpoch, error: "",
+        server: req.server, authorization: "", tuneSeq: invalid }
+    ' Only live-tune responses need the originating auth context to close a
+    ' stale tuner allocation; never echo credentials for other requests.
+    if req.tag = "liveStream"
+        result.authorization = req.authorization
+        result.tuneSeq = req.tuneSeq
+    end if
     outPath = "tmp:/jetfin-response-" + CreateObject("roDeviceInfo").GetRandomUUID() + ".json"
     bodyPath = "tmp:/jetfin-request-" + CreateObject("roDeviceInfo").GetRandomUUID() + ".json"
     files = CreateObject("roFileSystem")
