@@ -4,9 +4,35 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.14 - unreleased (2026-12-25)
+## 1.0.15 - unreleased
 
-Target version for changes after the published desktop `v1.0.13` tag (`3a47650`, published 2026-12-23 UTC).
+### Browsing and playback
+
+- Find a movie with Surprise Me, filter by genre or runtime, and roll again without leaving the picker.
+- View cast information during playback when your server provides it.
+- Refresh the experimental Roku channel with episode and live channel cards. Ignore stale photo responses when switching images.
+
+### Performance and showcase
+
+- Defer desktop player initialization at sign-in and limit retained seek-preview textures to 64 MiB. Share decoder scheduling and image bounds checks across artwork loaders.
+- Refresh the showcase and [benchmark charts](README.md#benchmarks) with dated comparisons against Jellyfin Desktop and Jellyfin Media Player. In separate December 28 paired runs, Linux sign-in RSS fell from 244.7 to 137.6 MiB and Apple M3 RSS from 82.4 to 76.7 MiB. Windows debug working set changed from 113.7 to 115.0 MiB.
+
+### Updates and installation
+
+- Keep installation progress visible when a second update check is requested.
+- Preserve the previous macOS app bundle if the updater cannot restore it after a failed replacement.
+- Move Windows upgrades inside the installer rollback transaction. Check the compiled MSI upgrade sequence and checksum before uploading artifacts.
+- Embed Windows ARM64 resources when building on x64 and give universal installer components distinct identities.
+
+### Playback and accessibility
+
+- Register the Java VM before Android video initialization and accept the bundled ARMv7 and x86-64 player API.
+- Keep text fields focused when tapping the TV keyboard.
+- Update the Linux D-Bus dependency to `zbus` 5.19.1 while retaining accessibility and Secret Service integration.
+
+## 1.0.14 - published desktop release (2026-12-26 UTC, tag `f0bf1f7`)
+
+Changes since the published desktop `v1.0.13` tag (`3a47650`, published 2026-12-23 UTC).
 
 ### Added
 
@@ -38,7 +64,6 @@ Target version for changes after the published desktop `v1.0.13` tag (`3a47650`,
 - Workspace version bumped to **`1.0.14`** (`Cargo.toml`, `Cargo.lock`, and local `packaging/roku/manifest`).
 - Physical Android TV, Fire TV, and Roku hardware, audible playback, and real-server write workflows remain unvalidated.
 - Fresh idle-CPU re-measurement on Linux software GL (comparing `present` paint guard + 1000 ms redraw interval), Windows first-frame latency/presentation and packaged isolated memory soak, Android TV idle-emulator playback seek/stop/resume (`DEVICE_IN_USE` held by another session during this audit), and macOS interactive playback check remain pending.
-- Production Android release keystore and `v1.0.14` publication remain unprovisioned.
 
 ## 1.0.13 - published desktop release (2026-12-23 UTC, tag `3a47650`)
 

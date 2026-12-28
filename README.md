@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Native Rust desktop &amp; TV client for Jellyfin.</strong><br>
-  No WebView. Instant startup. Hardware-accelerated <code>libmpv</code> playback.
+  No WebView. Hardware-accelerated <code>libmpv</code> playback.
 </p>
 
 <p align="center">
@@ -24,17 +24,25 @@
 
 <p align="center">
   <a href="#install">All installers</a>
+  &middot; <a href="#channels">Stores and availability</a>
   &middot; <a href="#tour">Screenshot tour</a>
   &middot; <a href="#benchmarks">Benchmarks</a>
-  &middot; <a href="assets/benchmark/jetfin-showcase.mp4">UI showcase video</a>
+  &middot; <a href="#showcase">Watch the showcase</a>
   &middot; <a href="https://github.com/Archerkattri/jetfin/releases">Releases</a>
 </p>
+
+**[Download Jetfin 1.0.14](#install)** for Windows, macOS, Linux and Android TV. **[1.0.15 is in development](CHANGELOG.md#1015---unreleased)** with Surprise Me, cast information during playback, and lower sign-in memory on Linux and macOS. The showcase previews this build.
 
 <p align="center">
   <img src="assets/screenshots/home.jpg" alt="Jetfin Home screen with rotating hero banner and synced ambient backdrop">
 </p>
 
 ---
+
+<a id="showcase"></a>
+## Jetfin in 80 seconds
+
+[Watch the 80-second showcase](assets/benchmark/jetfin-showcase.mp4?raw=true) for a tour of search, Surprise Me, Watch Together and player controls. The film uses Jetfin’s native interface with a fictional library. The [benchmarks](#benchmarks) start at 1:00 for launch time, 1:05 for idle memory and 1:10 for the December Windows comparison.
 
 ## Why Jetfin
 
@@ -109,7 +117,24 @@
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Historical medians recorded in the 2026-11 benchmark snapshots (5 runs after 1 warmup launch) against `Jellyfin Desktop 2.0.0-dev` (Windows/Linux) and `Jellyfin Media Player 1.12.0` (macOS).
+### Jetfin vs. Jellyfin Desktop
+
+[![Animated launch and memory comparisons with Jellyfin Desktop on Windows and Linux and Jellyfin Media Player on macOS](assets/benchmark/jetfin-vs-desktop.gif)](assets/benchmark/jetfin-vs-desktop.mp4)
+
+**Windows x64 · December 27, 2026**. These figures measure the first window and idle memory. They do not measure how long a movie takes to start.
+
+| Metric | Jetfin test build | Jellyfin Desktop |
+|---|---:|---:|
+| First window handle | 77.8 ms | 2,224.3 ms |
+| Working set after 20 s | 118.0 MiB | 342.5 MiB |
+| Private memory after 20 s | 90.8 MiB | 289.2 MiB |
+
+Five measured launches per client followed one warmup. The harness polled every 50 ms and sampled the process tree. The optimized Jetfin build (`0f58e00f`) used isolated profiles. Jellyfin Desktop (`980c376c`) reported video initialization warnings. These conditions limit the comparison to this run.
+
+<details>
+<summary>November 2026 cross-platform comparisons shown in the video</summary>
+
+Five measured runs followed one warmup. Windows and Linux used Jellyfin Desktop 2.0.0-dev. macOS used Jellyfin Media Player 1.12.0 with a different readiness signal. These measurements predate 1.0.15.
 
 | Platform | Metric | Jetfin | Official Jellyfin |
 | --- | --- | ---: | ---: |
@@ -120,18 +145,44 @@ Historical medians recorded in the 2026-11 benchmark snapshots (5 runs after 1 w
 | **macOS ARM64** | Launch readiness | **73.5 ms** (`1` proc) | 721.2 ms (`2` procs) |
 | **macOS ARM64** | Idle RSS | **63.9 MiB** | 206.0 MiB |
 
-<p align="center">
-  <a href="assets/benchmark/jetfin-vs-desktop.mp4"><img src="assets/benchmark/jetfin-vs-desktop.gif" alt="Jetfin vs Jellyfin Desktop benchmark"></a>
-</p>
+</details>
 
-> **Note:** Recent 1.0.12/1.0.13/1.0.14 local checks improved idle CPU and fixed the X11 shutdown path, external stream relay, updater asset matching, and Connect-screen TV keyboard navigation. A 10.3-minute Windows `e7d6de5` soak across 20 playback cycles recorded flat private memory (`+0.085 MiB/min`, final idle `163.05 MiB` WS / `138.74 MiB` Private) with clean exit 0; a Linux X11/Xvfb `4490648` idle check recorded `229.71 -> 229.71 MiB` (`0.00 MiB` delta over 30 s). The figures in the table above are historical snapshots, not measurements of the latest uncommitted tree.
+### Jetfin 1.0.15 sign-in measurements
+
+On December 28, 2026, the Linux build opened its window **55.3 ms sooner** and used **107.1 MiB less memory** at sign-in. On the Mac, memory fell by 5.7 MiB and launch time was nearly unchanged. Windows showed no clear gain between optimization passes.
+
+| Platform | Runs per build | First visible window, earlier → later | Memory at sign-in, earlier → later |
+|---|---:|---:|---:|
+| Linux x64 · RTX 4060 | 8 | 295.2 → **240.0 ms** | 244.7 → **137.6 MiB** RSS |
+| macOS · Apple M3 | 5 | 180.2 → **180.3 ms** | 82.4 → **76.7 MiB** RSS |
+| Windows x64 · debug | 5 | 126.2 → **128.2 ms** | 113.7 → **115.0 MiB** working set |
+
+Each value is a median after one warmup per build with disposable profiles. Linux compared the initial and optimized release builds with audio disabled. macOS compared the previous package with the universal app running natively on Apple Silicon. Both Windows debug builds already deferred player startup. Packaging checks overlapped the first measured Windows launches.
+
+Compare builds within each row. Window visibility can precede readiness for input. These samples predate the seek-preview cache and decoder refactor. In three separate Linux video launches per build, median RSS stayed near 265 MiB (265.3 → 265.0 MiB) and the window appeared in 305.3 → 315.9 ms.
+
+<details>
+<summary>Artwork, audio filters and seek previews</summary>
+
+These tests isolate individual operations. Allocation counts describe calls to the allocator, so they do not predict the app's total memory use.
+
+| Operation | Earlier | Later |
+| --- | ---: | ---: |
+| Draw a Windows row with 9 of 1,000 posters visible | 7,065 allocations/frame | 68 allocations/frame |
+| Find artwork for 9 of 1,000 loaded items on Linux | 2,077 allocations/call | 39 allocations/call |
+| Recheck unchanged equalizer settings on Linux | 31 allocations/call | 0 allocations/call |
+| Keep 3,200 × 1,800 seek previews after visiting four sheets | 87.89 MiB | 43.95 MiB |
+
+The row test used 100 measured frames after 10 warmups. The Linux release harness alternated six pairs. The preview figure counts retained pixel data only. A 64 MiB budget now fits two sheets of that size, so revisiting a distant scene may require a new fetch. Three real-server samples matched the original decoder across 14,080,000 pixels.
+
+</details>
 
 ---
 
 <a id="install"></a>
 ## Install
 
-### Live Package Managers
+### Install with a package manager
 
 **Windows (Scoop)** &mdash; dedicated bucket [`Archerkattri/scoop-jetfin`](https://github.com/Archerkattri/scoop-jetfin) (x64 &amp; ARM64):
 
@@ -150,7 +201,7 @@ brew install --cask archerkattri/jetfin/jetfin
 
 Every release asset includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
-> **Updating from 1.0.12 or 1.0.13?** Those builds had the in-app update button accidentally removed during the 1.0.12 release integration. Download and run the `v1.0.14` installer above once; `v1.0.14` restores the banner **Update now** button and **Settings → General → Updates** check/install flow. `rust-main` (for the next release) also adds **Settings → About → Updates → Check for updates**.
+> **Updating from 1.0.12 or 1.0.13?** Those versions lack the in-app update button. Download and run the `v1.0.14` installer below once; `v1.0.14` restores the banner **Update now** button and **Settings → General → Updates** check/install flow. `rust-main` (for the next release) also adds **Settings → About → Updates → Check for updates**.
 >
 > Or run the one-time Windows updater from PowerShell — it downloads the latest MSI, verifies its SHA-256, and launches the installer:
 > ```powershell
@@ -168,29 +219,32 @@ Every release asset includes a matching `.sha256` sidecar file for verification.
 | **Android TV / Fire OS (ARM64)** | [Signed APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk.sha256) |
 | **Android TV / Fire OS (Universal ARM64 + ARMv7)** | [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk.sha256) |
 
-### Channel Status (Submissions, Previews &amp; Pending Catalogs)
+<a id="channels"></a>
+### Stores and availability
 
-| Channel | Status | Notes |
-| --- | --- | --- |
-| **GitHub Releases** | Live | Direct downloads + `.sha256` sidecars for `v1.0.14` |
-| **Scoop** (`Archerkattri/scoop-jetfin`) | Live | Dedicated bucket; this repo also mirrors `bucket/jetfin.json` |
-| **Homebrew** (`Archerkattri/homebrew-jetfin`) | Live | Dedicated cask tap (`Jetfin.app`) |
-| **AppImageHub** | Pending indexing | Source entry merged via [PR #14503](https://github.com/AppImage/appimage.github.io/pull/14503); public catalog page not indexed yet &mdash; use the direct GitHub AppImage above |
-| **WinGet** | Submitted | Open [PR #518287](https://github.com/microsoft/winget-pkgs/pull/518287) awaiting merge |
-| **AUR (`jetfin-bin`)** | Prepared | `PKGBUILD` and `.SRCINFO` ready locally; AUR registration was temporarily closed |
-| **Chocolatey (`jetfin`)** | Ready for review | Validation, verification, and virus scan passed; awaiting human moderator approval: https://community.chocolatey.org/packages/jetfin/1.0.14 |
-| **IzzyOnDroid** | Submitted | [Codeberg issue #1254](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) awaiting review |
-| **Amazon Appstore** | In Review | Fire TV release submitted with the universal ARM64 + ARMv7 APK |
-| **F-Droid** | Recipe prepared | Draft source/offline recipe and disabled metadata in `packaging/fdroid/`; Kotlin verifier AAR built from source locally and recipe/static tests pass; full Linux/F-Droid buildserver validation (including source-built `libmpv`) remains pending before fdroiddata submission |
-| **Snapcraft / Nixpkgs** | Packages built | `packaging/snap/` and `packaging/stores/nix/` built in Linux workflow `52050835039`; not submitted to Snap Store/nixpkgs; Snap runtime confinement unvalidated |
-| **Flatpak** | Direct download | [Download the Linux x64 `.flatpak` bundle](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.flatpak) and install it with `flatpak install --user ./kattri-1.0.14-linux-x64.flatpak` |
+Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jetfin/releases/latest) is the source for stable downloads and SHA-256 checksums. Store reviews run independently.
 
-Flathub store submission is not being pursued; the prepared reference files remain in `packaging/flatpak/flathub/`.
+| Where to get Jetfin | Availability |
+| --- | --- |
+| [Scoop](https://github.com/Archerkattri/scoop-jetfin) · Windows | **Available** in our bucket for x64 and ARM64. |
+| [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) · macOS | **Available** in our tap for Apple Silicon and Intel. |
+| [AppImageHub](https://appimage.github.io/Jetfin/) · Linux | **Listed**. Download the x64 AppImage from GitHub. |
+| Flatpak · Linux | **Direct download**. Run `flatpak install --user ./kattri-1.0.14-linux-x64.flatpak` from your download folder. No Flathub listing. |
+| Android TV and Fire OS | **Direct download**. Use the signed APK above or track releases with Obtainium. |
+| [Chocolatey](https://community.chocolatey.org/packages/jetfin/1.0.14) · Windows | Awaiting moderation. Use the MSI or Scoop while the package is under review. |
+| [WinGet](https://github.com/microsoft/winget-pkgs/pull/518287) · Windows | Submission open for `Archerkattri.Jetfin`. |
+| [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) · Android TV | Inclusion request open. |
+| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) · Fire TV | Last reported in review. Public availability unconfirmed. |
+| [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) | Local packaging recipes only. Snap and Nix builds were checked in CI. |
+| [F-Droid](packaging/fdroid/README.md) · Google Play TV | Offline build recipe in progress for F-Droid. No Play Store release. |
+| [Roku](packaging/roku/README.md) | Experimental sideload build. Physical-device testing and store certification pending. |
+| [Samsung Tizen](packaging/tizen-tv/README.md) | Archived feasibility probe. No Jetfin app available. |
+
 
 ### TV Platforms
 
 - **Android TV / Fire TV (sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.14-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) (owner-signed `arm64-v8a`, API 28+, target API 34; SHA-256 `6b4a9f21c7a603e89688ae2ad5dba2c359b5b321a939529765d2e7b512262fd2`) or the [`Jetfin-TV-1.0.14-universal.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk) (owner-signed `arm64-v8a` + `armeabi-v7a` for 32-bit Fire TV hardware; SHA-256 `7749b4d4b2dee11a39d6a655fa2f8749b060a6c9589a711cd6606f3db484438f`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` (or `^Jetfin-TV-[0-9.]+-universal\.apk$` on 32-bit devices). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
-- **Roku:** paused prototype in `packaging/roku/` (SceneGraph/BrightScript sideload only; Roku does not support native Rust).
+- **Roku:** [experimental channel](packaging/roku/README.md) (SceneGraph/BrightScript sideload only; Roku does not support native Rust).
 - **Samsung TV (Tizen):** unsupported (retail Tizen restricts third-party apps to Web `.wgt` / .NET `.tpk`).
 
 ---
