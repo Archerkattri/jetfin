@@ -9,8 +9,8 @@ PackageName: Jetfin
 PackageUrl: https://github.com/Archerkattri/jetfin
 License: GPL-3.0-only
 LicenseUrl: https://github.com/Archerkattri/jetfin/blob/rust-main/LICENSE
-ShortDescription: Native Rust desktop client for Jellyfin built with egui and libmpv.
-Description: Jetfin is a fast, native Jellyfin desktop client written in Rust with egui, OpenGL, and libmpv. It supports desktop and 10-foot TV modes, synced ambient backdrops, hardware-decoded playback, offline downloads, Live TV, Watch Together, and Requests & Manage.
+ShortDescription: Browse and play movies, shows and music from your Jellyfin server.
+Description: Connect to your own Jellyfin server on Windows. Search your libraries, play video with libmpv, choose audio and subtitle tracks, and save media for offline viewing. Use a keyboard, mouse or gamepad. Live TV and Watch Together depend on your server. Jetfin is an independent client and includes no media.
 Tags:
   - jellyfin
   - media-player

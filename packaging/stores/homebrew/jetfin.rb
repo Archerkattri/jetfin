@@ -4,7 +4,7 @@ cask "jetfin" do
 
   url "https://github.com/Archerkattri/jetfin/releases/download/v#{version}/kattri-#{version}-macos-universal.dmg"
   name "Jetfin"
-  desc "Native Rust desktop client for Jellyfin built with egui and libmpv"
+  desc "Browse and play movies, shows and music from your Jellyfin server"
   homepage "https://github.com/Archerkattri/jetfin"
 
   livecheck do

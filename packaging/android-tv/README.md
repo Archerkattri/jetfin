@@ -8,9 +8,16 @@ button drive the same controls as the desktop keyboard. Press Select in a
 focused text field to bring up the remote keyboard. Back dismisses the keyboard
 or closes the current view, and leaves Jetfin from the home screen.
 
-The older `v1.0.12-dev` preview APK linked by earlier READMEs predates the
-current 1.0.13 UI polish. No current or owner-signed APK has been published;
-build from source below for the UI described here.
+## Download
+
+[Jetfin 1.0.14](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.14) includes
+two owner-signed APKs with SHA-256 checksums. Choose ARM64 for a 64-bit TV or
+universal for a TV with a 32-bit ARM operating system. A debug build uses a
+different signing key. Moving from debug to release requires an uninstall and
+removes local app data.
+
+This checkout targets 1.0.15. See [stores and availability](../../README.md#channels)
+for submission status.
 
 ## Build a sideloadable APK
 
@@ -42,7 +49,12 @@ validated yet. It is not for Vega OS Fire TV devices, which cannot install Andro
 See the distribution runbook for Fire TV installation and compatibility checks.
 
 For a UI build on an x86-64 emulator, install `x86_64-linux-android` with rustup
-and pass `--abi x86_64`. The x86-64 build omits libmpv and cannot play media.
+and pass `--abi x86_64`. The default x86-64 build omits libmpv. Add
+`--emulator-playback --signing debug` to bundle native x86-64 libmpv for playback
+tests without ARM translation. For offline builds, include `default-x86_64.jar`
+from the same media-kit v1.1.11 release as the ARMv7 library in the artifact
+directory. The builder checks its SHA-256. This option is limited to debug
+signing and leaves the universal APK's ARM targets unchanged.
 
 ## Preview limits
 

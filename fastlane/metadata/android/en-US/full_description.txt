@@ -1,6 +1,6 @@
-Jetfin brings your Jellyfin media server to Android TV with a native interface built for the big screen and a remote control.
+Watch movies and shows from your Jellyfin server on Android TV. Browse collections, play music and explore Live TV with your remote.
 
-Browse your movie, show and music libraries, open item details, and play media with the five-way D-pad. Select opens the on-screen keyboard in text fields, so you can enter a server address and sign in without a touchscreen or mouse. Playback is rendered by libmpv.
+Use the five-way D-pad to browse your library, open details and start playback. Select opens the on-screen keyboard in text fields, so you can enter a server address and sign in without a touchscreen or mouse. Playback is rendered by libmpv.
 
 Features
 

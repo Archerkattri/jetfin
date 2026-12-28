@@ -2,7 +2,7 @@
 pkgname=jetfin-bin
 pkgver=1.0.14
 pkgrel=1
-pkgdesc="Native Rust desktop client for Jellyfin built with egui and libmpv"
+pkgdesc="Browse and play movies, shows and music from your Jellyfin server"
 arch=('x86_64')
 url="https://github.com/Archerkattri/jetfin"
 license=('GPL-3.0-only')

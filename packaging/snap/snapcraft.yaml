@@ -1,10 +1,7 @@
 # Snapcraft scaffold for Jetfin 1.0.14 (Linux x64 AppImage payload).
 #
-# STATUS: SCAFFOLD ONLY. Snapcraft/snapd are not installed on the preparation
-# host, so this file has NOT been built with `snapcraft pack`, installed, or
-# launched under strict confinement. Only YAML parsing and shell syntax of the
-# launcher were checked. See README.md for the full validation status and for
-# the manual interface connections the app likely needs.
+# CI run 52050835039 built the snap. Installation and playback under strict
+# confinement still need runtime checks. See README.md for interface connections.
 #
 # The published AppImage is pinned by URL and SHA-256 (v1.0.14 release asset,
 # 30,685,688 bytes, same digest as packaging/stores/aur/PKGBUILD). It is

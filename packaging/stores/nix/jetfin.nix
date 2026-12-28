@@ -27,7 +27,7 @@ appimageTools.wrapType2 (finalAttrs: {
   '';
 
   meta = {
-    description = "Native Rust desktop client for Jellyfin built with egui and libmpv";
+    description = "Browse and play movies, shows and music from your Jellyfin server";
     homepage = "https://github.com/Archerkattri/jetfin";
     license = lib.licenses.gpl3Only;
     sourceProvenance = with lib.sourceTypes; [ binaryNativeCode ];

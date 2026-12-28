@@ -124,7 +124,7 @@ CARGO_HOME="$PWD/target/fdroid/cargo-home" \
    `build.py`'s ARMv7 `source.txt` still names the old `media-kit` prebuilt
    release.
 5. **Revision/update tracking.** `commit:` is an explicit placeholder: recipe
-   files are uncommitted and the `v1.0.14` tag predates them, so a new commit/tag
+   files postdate the `v1.0.14` tag, so a new commit/tag
    SHA is required. `versionCode` is computed by `build.py` and passed to
    `aapt2` rather than read from `AndroidManifest.xml`; `UpdateCheckMode: Static`
    /manual build blocks remain until a validated extraction path exists.

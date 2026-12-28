@@ -1,0 +1,5 @@
+Jetfin 1.0.15
+- Fix player startup on ARMv7 TVs.
+- Keep the text field focused when tapping the on-screen keyboard.
+- Fit both Surprise Me actions on 720p screens.
+- Show details instead of a playback action for books.

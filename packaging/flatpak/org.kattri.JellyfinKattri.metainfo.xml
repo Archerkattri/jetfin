@@ -3,7 +3,7 @@
   <id>org.kattri.JellyfinKattri</id>
   <metadata_license>CC0-1.0</metadata_license>
   <name>Jetfin</name>
-  <summary>A fast, native Jellyfin desktop client</summary>
+  <summary>Browse and play your Jellyfin library on the desktop</summary>
   <project_license>GPL-3.0-only</project_license>
   <developer id="org.kattri">
     <name>Kattri</name>
@@ -67,6 +67,16 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.15" type="development" date="2026-12-27">
+      <description>
+        <p>Pick a movie with Surprise Me, see cast details during playback and use less memory at sign-in. Keep update progress visible during installation.</p>
+      </description>
+    </release>
+    <release version="1.0.14" date="2026-12-26">
+      <description>
+        <p>Restore the update controls and improve Requests and external playback.</p>
+      </description>
+    </release>
     <release version="1.0.13" date="2026-12-22">
       <description>
         <p>Add Settings Service Connections with destination-bound OS keyring storage, Requests safety and pagination fixes, unit-normalized wheel volume, J/L/0-9 playback shortcuts, exact subtitle visibility feedback, PiP placement persistence, and updated dependencies.</p>

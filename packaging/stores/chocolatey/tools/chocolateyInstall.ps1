@@ -1,5 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
+if (-not [Environment]::Is64BitOperatingSystem) {
+  throw 'Jetfin requires x64 or ARM64 Windows.'
+}
+
 $version = '1.0.14'
 $baseUrl = "https://github.com/Archerkattri/jetfin/releases/download/v$version"
 $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') -or ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64')

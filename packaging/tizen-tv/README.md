@@ -1,7 +1,9 @@
-# Jetfin for Samsung Tizen TV — feasibility and packaging probe
+# Archived Tizen packaging-feasibility probe (not a supported target)
 
-**Status: blocked for a genuine Jetfin client. No installable Jetfin client
-package was produced.** The only supported retail Samsung TV application types
+**Status: not supported. The project owner decided not to pursue a Tizen client;
+no installable Jetfin client package exists or is planned.** This directory is
+retained only as a historical packaging-feasibility record and unsigned `.wgt`
+probe. The only supported retail Samsung TV application types
 are Tizen Web (`.wgt`, HTML/CSS/JavaScript) and Tizen .NET (`.tpk`, C#). Native
 Rust/egui is not a supported TV application runtime, and there is no supported
 way to ship Jetfin's current egui client unchanged on a retail Samsung TV.
@@ -90,11 +92,12 @@ existing probe archive.
 
 ```sh
 python packaging/tizen-tv/build_probe.py
-python packaging/tizen-tv/build_probe.py --verify target/tizen-tv/jetfin-tizen-probe-1.0.12.wgt
+python packaging/tizen-tv/build_probe.py --verify target/tizen-tv/jetfin-tizen-probe-1.0.15.wgt
 python -m unittest discover -s packaging/tizen-tv -p "test_*.py" -v
 ```
 
-Generated on 2026-12-17 (Windows, Python 3.12.10):
+Historical build recorded on 2026-12-17 (workspace version was then `1.0.12`; the
+current builder stamps the workspace version, currently `1.0.15`):
 
 - Package: `target/tizen-tv/jetfin-tizen-probe-1.0.12.wgt`
 - SHA-256: `aa3b2630640a02b4c0ef8aab2a3722869a770a925c6cb1963b4fcebe98603791`
@@ -120,13 +123,8 @@ Generated on 2026-12-17 (Windows, Python 3.12.10):
   by `tizen install` to a permitted connected TV/emulator. The probe is still
   not a Jetfin client even when signed.
 
-## Decision needed before further implementation
+## Decision (final)
 
-1. **Approve a separate Tizen Web client** (HTML/CSS/JS + AVPlay/`<video>`,
-   optional Rust→WASM shared modules, `.wgt` signed with Samsung certs), or
-2. **Approve a Tizen .NET client** (C# + Tizen.NUI/Xamarin.Forms, `.tpk`,
-   2018+ TVs), or
-3. **Stop Tizen work** and keep Jetfin on desktop and Android TV.
-
-Until one option is chosen, no genuine Jetfin Samsung Tizen package exists and
-none should be claimed.
+Tizen is **not a supported target**. Do not advertise Samsung TV/Tizen support
+or treat this probe as a Jetfin client. Revisit only if the project owner later
+approves a separate Tizen Web or Tizen .NET client plus Samsung signing.
