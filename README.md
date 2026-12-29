@@ -232,7 +232,7 @@ Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jet
 | Flatpak · Linux | **Direct download**. Run `flatpak install --user ./kattri-1.0.15-linux-x64.flatpak` from your download folder. No Flathub listing. |
 | Android TV and Fire OS | **Direct download**. Use the signed APK above or track releases with Obtainium. |
 | [Chocolatey](https://community.chocolatey.org/packages/jetfin/1.0.14) · Windows | Awaiting moderation. Use the MSI or Scoop while the package is under review. |
-| [WinGet](https://github.com/microsoft/winget-pkgs/pull/518287) · Windows | Submission open for `Archerkattri.Jetfin`. |
+| [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) · Windows | Submission open for `Archerkattri.Jetfin` `1.0.15`. |
 | [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) · Android TV | Inclusion request open. |
 | [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) · Fire TV | Last reported in review. Public availability unconfirmed. |
 | [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) | Local packaging recipes only. Snap and Nix builds were checked in CI. |
