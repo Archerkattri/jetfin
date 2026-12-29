@@ -1,16 +1,15 @@
 # Jetfin Snapcraft scaffold (Linux x86_64)
 
-Optional distribution scaffold that packages the published Jetfin 1.0.14
-Linux x64 AppImage for Snapcraft. GitHub Actions run `52050835039` built the
-snap on Ubuntu and inspected its packaged files; Snap install/launch under
-strict confinement remains unvalidated locally.
+Optional distribution scaffold that packages the published Jetfin 1.0.15
+Linux x64 AppImage for Snapcraft. Snap installation and launch under
+strict confinement remain unvalidated.
 
 ## Status
 
 | Item | State |
 | --- | --- |
 | YAML file | Written; parses as YAML (`python3` + PyYAML static check) |
-| `snapcraft pack` | **Passed** in GitHub Actions run `52050835039` (`snap` job) |
+| `snapcraft pack` | The 1.0.14 package passed in GitHub Actions run `52050835039` |
 | Snap install / launch / strict confinement | **Not validated** - no snapd/snap run |
 | AppImage extraction in `override-build` | **Built** in GitHub Actions; launcher runtime unvalidated |
 | Launcher shell syntax | Checked with `sh -n`/`bash -n` and disposable launcher test |
@@ -22,8 +21,8 @@ metadata/screenshots.
 ## What `snapcraft.yaml` does
 
 - `base: core22`, `confinement: strict`, `architectures: [amd64]`.
-- Downloads the pinned `v1.0.14` AppImage from GitHub Releases with
-  `source-checksum: sha256/990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb`
+- Downloads the pinned `v1.0.15` AppImage from GitHub Releases with
+  `source-checksum: sha256/a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb`
   (same digest as `packaging/stores/aur/PKGBUILD` and the release asset).
 - Extracts the AppImage at build time with `--appimage-extract` into
   `opt/jetfin`. It does not mount the AppImage at runtime because strict snaps
@@ -64,7 +63,7 @@ Snapcraft and its build provider configured, run from the repository root:
 ```sh
 cd packaging/snap
 snapcraft pack
-sudo snap install --dangerous ./jetfin_1.0.14_amd64.snap
+sudo snap install --dangerous ./jetfin_1.0.15_amd64.snap
 snap connections jetfin
 jetfin
 ```

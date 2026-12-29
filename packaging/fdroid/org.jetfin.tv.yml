@@ -21,21 +21,19 @@ Repo: https://github.com/Archerkattri/jetfin.git
 
 Disabled: "Draft only: source-only offline recipe has not been validated on Linux or the F-Droid buildserver; keep disabled until proven."
 
-# build.py derives versionCode from Cargo.toml's workspace SemVer (1.0.14 => 1000014)
+# build.py derives versionCode from Cargo.toml's workspace SemVer (1.0.15 => 1000015)
 # and passes it to aapt2; AndroidManifest.xml has no versionCode/versionName.
 # F-Droid's default manifest/tag update checks cannot read it, so keep static manual
 # update blocks until a validated UpdateCheckData or version extraction path exists.
 UpdateCheckMode: Static
-CurrentVersion: 1.0.14
-CurrentVersionCode: 1000014
+CurrentVersion: 1.0.15
+CurrentVersionCode: 1000015
 
 Builds:
-  - versionName: '1.0.14'
-    versionCode: 1000014
-    # TODO: replace with the full 40-char SHA of the commit that adds these recipe
-    # files. The v1.0.14 tag commit is f0bf1f7ff3880285098dc444de90621255838079,
-    # but it predates packaging/fdroid/recipes.
-    commit: 8443090bc5d5e78243e1f275c750c1a9b281077b
+  - versionName: '1.0.15'
+    versionCode: 1000015
+    # The release commit includes the offline build scripts.
+    commit: d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08
     ndk: 27.0.12077973
     timeout: 14400
     disable: "Draft only: unproven on Linux/F-Droid buildserver (source-built libmpv/verifier AAR, Cargo vendoring, prebuild network/cache access, buildserver toolchain packages, unsigned output signing path and real device playback all require validation)."
@@ -53,4 +51,4 @@ Builds:
       - bash packaging/fdroid/recipes/libmpv/build_libmpv_android.sh --ndk "$$NDK$$" --arch arm64 --skip-download
       - (cd target/fdroid/artifacts && sha256sum rustls-platform-verifier-0.2.0.aar kotlin-stdlib-2.2.20.jar libmpv-0.41.0-android-arm64-lgpl-20260906162952.tar.gz > SHA256SUMS)
       - CARGO_HOME="$PWD/target/fdroid/cargo-home" python3 packaging/fdroid/recipes/build_offline.py --artifacts target/fdroid/artifacts --sdk "$$SDK$$" --ndk "$$NDK$$" --java-home "${JAVA_HOME:?}" --profile release --signing unsigned --abi arm64-v8a --offline
-    output: target/android-tv/Jetfin-TV-1.0.14-arm64-v8a-unsigned.apk
+    output: target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk

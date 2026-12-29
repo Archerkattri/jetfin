@@ -62,11 +62,11 @@ class SourcesTests(unittest.TestCase):
         release = sources["release"]
         self.assertEqual(
             release["appimage_sha256"],
-            "990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb",
+            "a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb",
         )
         self.assertEqual(
             validate.sri_from_hex(release["appimage_sha256"]),
-            "sha256-mQ8YhegpLoT24phQlooEgod8RDR1P5MdU89yru7fTds=",
+            "sha256-paUhCWl5hzWdDM8mLQX9tPpxutZB/as6h6j8o01okPs=",
         )
 
     def test_verifier_source_pin_matches_observed_aar_resource(self):
@@ -299,10 +299,10 @@ class MetadataAndValidatorTests(unittest.TestCase):
         self.assertEqual(org, proposed)
         self.assertIn("disabled", org["Disabled"].lower())
         build = org["Builds"][0]
-        self.assertEqual(build["commit"], "8443090bc5d5e78243e1f275c750c1a9b281077b")
+        self.assertEqual(build["commit"], "d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08")
         self.assertIn("disable", build)
         self.assertEqual(
-            build["output"], "target/android-tv/Jetfin-TV-1.0.14-arm64-v8a-unsigned.apk"
+            build["output"], "target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk"
         )
         commands = "\n".join([*build["prebuild"], *build["build"]])
         self.assertIn('--ndk "$$NDK$$"', build["build"][-1])
@@ -328,15 +328,21 @@ class MetadataAndValidatorTests(unittest.TestCase):
             for filename in ("build.py", "AndroidManifest.xml"):
                 shutil.copyfile(ROOT / "packaging/android-tv" / filename, android / filename)
             shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.15"\n', "utf-8")
+            # Keep the fixture ahead of the pinned release when the draft is refreshed.
+            prefix, patch = validate.DRAFT_VERSION.rsplit(".", 1)
+            next_version = f"{prefix}.{int(patch) + 1}"
+            next_code = validate.expected_version_code(next_version)
+            (root / "Cargo.toml").write_text(
+                f'[workspace.package]\nversion = "{next_version}"\n', "utf-8"
+            )
             self.assertEqual(validate.check_repo_cross_references(root), [])
 
             paths = [fdroid / "org.jetfin.tv.yml", fdroid / "recipes/proposed-build-metadata.yml"]
             original = paths[0].read_text("utf-8")
             for field, value in (
                 ("Disabled", False), ("disable", None), ("commit", "a" * 40),
-                ("CurrentVersion", "1.0.15"), ("CurrentVersionCode", 1000015),
-                ("versionName", "1.0.15"), ("versionCode", 1000015),
+                ("CurrentVersion", next_version), ("CurrentVersionCode", next_code),
+                ("versionName", next_version), ("versionCode", next_code),
                 ("output", "wrong.apk"), ("Builds", [{}, {}]),
             ):
                 with self.subTest(field=field):

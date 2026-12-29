@@ -1,6 +1,6 @@
 pkgbase = jetfin-bin
 	pkgdesc = Browse and play movies, shows and music from your Jellyfin server
-	pkgver = 1.0.14
+	pkgver = 1.0.15
 	pkgrel = 1
 	url = https://github.com/Archerkattri/jetfin
 	arch = x86_64
@@ -9,7 +9,7 @@ pkgbase = jetfin-bin
 	depends = hicolor-icon-theme
 	depends = glibc
 	options = !strip
-	source_x86_64 = kattri-1.0.14-linux-x64.AppImage::https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage
-	sha256sums_x86_64 = 990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb
+	source_x86_64 = kattri-1.0.15-linux-x64.AppImage::https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage
+	sha256sums_x86_64 = a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb
 
 pkgname = jetfin-bin

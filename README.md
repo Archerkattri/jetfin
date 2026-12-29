@@ -16,10 +16,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk"><img src="https://img.shields.io/badge/Download-Android%20TV%20(ARM64%20APK)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV ARM64 APK"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk"><img src="https://img.shields.io/badge/Download-Android%20TV%20(ARM64%20APK)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV ARM64 APK"></a>
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
   &middot; <a href="https://github.com/Archerkattri/jetfin/releases">Releases</a>
 </p>
 
-**[Download Jetfin 1.0.14](#install)** for Windows, macOS, Linux and Android TV. **[1.0.15 is in development](CHANGELOG.md#1015---unreleased)** with Surprise Me, cast information during playback, and lower sign-in memory on Linux and macOS. The showcase previews this build.
+**[Download Jetfin 1.0.15](#install)** for Windows, macOS, Linux and Android TV. [This release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15) adds Surprise Me, cast details during playback and lower sign-in memory use on Linux and macOS.
 
 <p align="center">
   <img src="assets/screenshots/home.jpg" alt="Jetfin Home screen with rotating hero banner and synced ambient backdrop">
@@ -197,11 +197,11 @@ scoop install jetfin/jetfin
 brew install --cask archerkattri/jetfin/jetfin
 ```
 
-### Direct Downloads (`v1.0.14`, latest stable release)
+### Direct Downloads (`v1.0.15`, latest stable release)
 
-Every release asset includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
+Each installer, APK and portable archive includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
-> **Updating from 1.0.12 or 1.0.13?** Those versions lack the in-app update button. Download and run the `v1.0.14` installer below once; `v1.0.14` restores the banner **Update now** button and **Settings → General → Updates** check/install flow. `rust-main` (for the next release) also adds **Settings → About → Updates → Check for updates**.
+> **Updating from 1.0.12 or 1.0.13?** Run a 1.0.15 installer once to restore in-app updates. You can then use **Update now** in the banner or check for updates under **Settings → General → Updates** or **Settings → About → Updates**.
 >
 > Or run the one-time Windows updater from PowerShell — it downloads the latest MSI, verifies its SHA-256, and launches the installer:
 > ```powershell
@@ -211,13 +211,13 @@ Every release asset includes a matching `.sha256` sidecar file for verification.
 
 | Platform | Packages |
 | --- | --- |
-| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-x64-portable.zip) |
-| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-arm64-portable.zip) |
-| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-universal.msi) |
-| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-macos-universal.dmg) |
-| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri_1.0.14-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/JellyfinKattri-1.0.14-linux.run) |
-| **Android TV / Fire OS (ARM64)** | [Signed APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk.sha256) |
-| **Android TV / Fire OS (Universal ARM64 + ARMv7)** | [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk.sha256) |
+| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64-portable.zip) |
+| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64-portable.zip) |
+| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-universal.msi) |
+| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg) &middot; [Installer (.pkg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15.pkg) |
+| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri_1.0.15-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-linux.run) |
+| **Android TV / Fire OS (ARM64)** | [Signed APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk.sha256) |
+| **Android TV / Fire OS (Universal ARM64 + ARMv7)** | [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk.sha256) |
 
 <a id="channels"></a>
 ### Stores and availability
@@ -229,7 +229,7 @@ Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jet
 | [Scoop](https://github.com/Archerkattri/scoop-jetfin) · Windows | **Available** in our bucket for x64 and ARM64. |
 | [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) · macOS | **Available** in our tap for Apple Silicon and Intel. |
 | [AppImageHub](https://appimage.github.io/Jetfin/) · Linux | **Listed**. Download the x64 AppImage from GitHub. |
-| Flatpak · Linux | **Direct download**. Run `flatpak install --user ./kattri-1.0.14-linux-x64.flatpak` from your download folder. No Flathub listing. |
+| Flatpak · Linux | **Direct download**. Run `flatpak install --user ./kattri-1.0.15-linux-x64.flatpak` from your download folder. No Flathub listing. |
 | Android TV and Fire OS | **Direct download**. Use the signed APK above or track releases with Obtainium. |
 | [Chocolatey](https://community.chocolatey.org/packages/jetfin/1.0.14) · Windows | Awaiting moderation. Use the MSI or Scoop while the package is under review. |
 | [WinGet](https://github.com/microsoft/winget-pkgs/pull/518287) · Windows | Submission open for `Archerkattri.Jetfin`. |
@@ -243,7 +243,7 @@ Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jet
 
 ### TV Platforms
 
-- **Android TV / Fire TV (sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.14-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-arm64-v8a.apk) (owner-signed `arm64-v8a`, API 28+, target API 34; SHA-256 `6b4a9f21c7a603e89688ae2ad5dba2c359b5b321a939529765d2e7b512262fd2`) or the [`Jetfin-TV-1.0.14-universal.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/Jetfin-TV-1.0.14-universal.apk) (owner-signed `arm64-v8a` + `armeabi-v7a` for 32-bit Fire TV hardware; SHA-256 `7749b4d4b2dee11a39d6a655fa2f8749b060a6c9589a711cd6606f3db484438f`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` (or `^Jetfin-TV-[0-9.]+-universal\.apk$` on 32-bit devices). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
+- **Android TV / Fire TV (sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.15-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) (owner-signed `arm64-v8a`, API 28+, target API 34; SHA-256 `3352ea9a67804c4d11b090fa49d722ef929f1386a8e2f8044631f7dce94e07b8`) or the [`Jetfin-TV-1.0.15-universal.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) (owner-signed `arm64-v8a` + `armeabi-v7a` for 32-bit Fire TV hardware; SHA-256 `24d016ef0267e2d706ac33909653d31f263578ac85059db8ce88700914842e4d`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` (or `^Jetfin-TV-[0-9.]+-universal\.apk$` on 32-bit devices). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
 - **Roku:** [experimental channel](packaging/roku/README.md) (SceneGraph/BrightScript sideload only; Roku does not support native Rust).
 - **Samsung TV (Tizen):** unsupported (retail Tizen restricts third-party apps to Web `.wgt` / .NET `.tpk`).
 
@@ -251,7 +251,7 @@ Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jet
 
 ## Build from source
 
-The desktop and Android TV downloads above come from `v1.0.14` (desktop builds at `f0bf1f7`; Android TV ARM64/universal APKs rebuilt at `734b49d`, December 26, 2026). Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
+The desktop and Android TV downloads come from [`v1.0.15`](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15) at [`d235dd6`](https://github.com/Archerkattri/jetfin/commit/d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08). Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo test --workspace --locked

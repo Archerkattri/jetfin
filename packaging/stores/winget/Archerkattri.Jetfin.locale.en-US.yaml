@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: Archerkattri.Jetfin
-PackageVersion: 1.0.14
+PackageVersion: 1.0.15
 PackageLocale: en-US
 Publisher: Archerkattri
 PublisherUrl: https://github.com/Archerkattri
@@ -17,6 +17,6 @@ Tags:
   - streaming
   - rust
   - mpv
-ReleaseNotesUrl: https://github.com/Archerkattri/jetfin/releases/tag/v1.0.14
+ReleaseNotesUrl: https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

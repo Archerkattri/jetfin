@@ -280,13 +280,10 @@ been run through an actual APK build here.
 `packaging/fdroid/org.jetfin.tv.yml` and `proposed-build-metadata.yml` are
 parsed-equal disabled drafts for fdroiddata `metadata/org.jetfin.tv.yml`, with
 the source prebuild/build commands above and `--signing unsigned` output
-`target/android-tv/Jetfin-TV-1.0.14-arm64-v8a-unsigned.apk`. They are
+`target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk`. They are
 **not linted or built** with fdroidserver. Remaining items before enabling or
 submitting:
 
-- `Builds.commit` is still the explicit placeholder: it must be the full
-  40-char SHA of the commit that adds these recipe files (the `v1.0.14` tag
-  commit is `f0bf1f7ff3880285098dc444de90621255838079` but predates them).
 - No Linux/buildserver proof exists for source-building libmpv/FFmpeg/
   libplacebo/dav1d, compiling the verifier AAR with real `kotlinc`/`android.jar`,
   vendoring Cargo crates, or producing/signing the unsigned APK. The current

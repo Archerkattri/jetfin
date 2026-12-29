@@ -1,6 +1,6 @@
 # Maintainer: Archerkattri <https://github.com/Archerkattri>
 pkgname=jetfin-bin
-pkgver=1.0.14
+pkgver=1.0.15
 pkgrel=1
 pkgdesc="Browse and play movies, shows and music from your Jellyfin server"
 arch=('x86_64')
@@ -13,7 +13,7 @@ source_x86_64=(
   "${_appimage}::https://github.com/Archerkattri/jetfin/releases/download/v${pkgver}/${_appimage}"
 )
 sha256sums_x86_64=(
-  '990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb'
+  'a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb'
 )
 
 prepare() {

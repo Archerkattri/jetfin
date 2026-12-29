@@ -67,9 +67,9 @@
   </screenshots>
 
   <releases>
-    <release version="1.0.15" type="development" date="2026-12-27">
+    <release version="1.0.15" date="2026-12-29">
       <description>
-        <p>Pick a movie with Surprise Me, see cast details during playback and use less memory at sign-in. Keep update progress visible during installation.</p>
+        <p>Pick a movie with Surprise Me, see cast details during playback and use less memory at sign-in on Linux and macOS. Keep update progress visible during installation.</p>
       </description>
     </release>
     <release version="1.0.14" date="2026-12-26">

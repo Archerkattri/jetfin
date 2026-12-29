@@ -9,14 +9,13 @@
 schema_version = 1
 
 [release]
-version = "1.0.14"
-appimage_name = "kattri-1.0.14-linux-x64.AppImage"
-appimage_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.14/kattri-1.0.14-linux-x64.AppImage"
-appimage_sha256 = "990f1885e8292e84f6e29850968a0482877c4434753f931d53cf72aeeedf4ddb"
-appimage_size = 30685688
-# v1.0.14 tag object resolves to this commit. The tag does not contain these
-# new recipe files; F-Droid's Builds.commit must name the commit that adds them.
-tag_commit = "f0bf1f7ff3880285098dc444de90621255838079"
+version = "1.0.15"
+appimage_name = "kattri-1.0.15-linux-x64.AppImage"
+appimage_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage"
+appimage_sha256 = "a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb"
+appimage_size = 30779896
+# Release tag and Android source revision.
+tag_commit = "d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08"
 
 [android_build]
 package_id = "org.jetfin.tv"

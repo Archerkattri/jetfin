@@ -4,7 +4,7 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.15 - unreleased
+## 1.0.15 - 2026-12-29 UTC ([release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15))
 
 ### Browsing and playback
 

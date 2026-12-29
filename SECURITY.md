@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.0.14` (latest release) | Yes |
-| `< 1.0.14` | No &mdash; please upgrade |
+| `1.0.15` (latest release) | Yes |
+| `< 1.0.15` | No &mdash; please upgrade |
 
 ## Reporting a Vulnerability
 
