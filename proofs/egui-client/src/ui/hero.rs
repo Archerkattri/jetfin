@@ -30,6 +30,7 @@ struct HeroLayout {
     overview_size: f32,
     button_top: f32,
     play_rect: Rect,
+    restart_rect: Option<Rect>,
     info_rect: Option<Rect>,
     rtl: bool,
 }
@@ -37,17 +38,17 @@ struct HeroLayout {
 impl HeroLayout {
     #[cfg(test)]
     fn new(rect: Rect, show_more_info: bool) -> Self {
-        Self::with_direction(rect, show_more_info, direction::is_rtl())
+        Self::with_direction(rect, show_more_info, false, direction::is_rtl())
     }
 
-    fn with_direction(rect: Rect, show_more_info: bool, rtl: bool) -> Self {
+    fn with_direction(rect: Rect, show_more_info: bool, show_restart: bool, rtl: bool) -> Self {
         let side_pad = SIDE_PAD.min(rect.width().max(0.0) * 0.06);
         let content_width = (rect.width() - 2.0 * side_pad).max(0.0);
-        let gap = if show_more_info { BUTTON_GAP } else { 0.0 };
-        let desired_width = PLAY_W + if show_more_info { INFO_W + gap } else { 0.0 };
+        let secondary_count = u8::from(show_more_info) + u8::from(show_restart);
+        let desired_width = PLAY_W + f32::from(secondary_count) * (INFO_W + BUTTON_GAP);
         let button_scale = (content_width / desired_width).clamp(0.0, 1.0);
         let play_width = PLAY_W * button_scale;
-        let button_gap = gap * button_scale;
+        let button_gap = BUTTON_GAP * button_scale;
         let button_height = BUTTON_H.min(rect.height().max(0.0));
         let button_top = rect.bottom() - side_pad - button_height;
         let play_left = if rtl {
@@ -59,18 +60,20 @@ impl HeroLayout {
             Pos2::new(play_left, button_top),
             Vec2::new(play_width, button_height),
         );
-        let info_rect = show_more_info.then(|| {
+        let after = |previous: Rect| {
             let info_width = INFO_W * button_scale;
             let info_left = if rtl {
-                play_rect.left() - button_gap - info_width
+                previous.left() - button_gap - info_width
             } else {
-                play_rect.right() + button_gap
+                previous.right() + button_gap
             };
             Rect::from_min_size(
                 Pos2::new(info_left, button_top),
                 Vec2::new(info_width, button_height),
             )
-        });
+        };
+        let restart_rect = show_restart.then(|| after(play_rect));
+        let info_rect = show_more_info.then(|| after(restart_rect.unwrap_or(play_rect)));
         let text_width = content_width.min(TEXT_MAX_W);
         let text_scale = (text_width / TEXT_MAX_W).clamp(0.75, 1.0);
 
@@ -86,6 +89,7 @@ impl HeroLayout {
             overview_size: 18.0 * text_scale,
             button_top,
             play_rect,
+            restart_rect,
             info_rect,
             rtl,
         }
@@ -95,6 +99,7 @@ impl HeroLayout {
 /// The item shown by the banner. `id` drives the change detection and placeholder colours.
 pub struct HeroItem<'a> {
     pub playable: bool,
+    pub resumable: bool,
     pub id: &'a str,
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
@@ -137,6 +142,7 @@ impl Default for HeroOptions {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeroResponse {
     pub play: bool,
+    pub start_over: bool,
     pub info: bool,
     pub jump_to: Option<usize>,
 }
@@ -276,7 +282,12 @@ impl HeroBanner {
         paint_scrim(&painter, rect, alpha, palette.background, rtl);
 
         // Text block, laid out upward from the buttons.
-        let layout = HeroLayout::with_direction(rect, item.playable && opts.show_more_info, rtl);
+        let layout = HeroLayout::with_direction(
+            rect,
+            item.playable && opts.show_more_info,
+            item.playable && item.resumable,
+            rtl,
+        );
         let block_bottom = layout.button_top - 18.0;
         let overview = item.overview.map(str::trim).filter(|text| !text.is_empty());
 
@@ -384,16 +395,19 @@ impl HeroBanner {
         }
 
         let play_fg = theme::readable_on(palette.accent);
-        let primary_label = if item.playable {
+        let primary_label = if layout.restart_rect.is_some() {
+            ids::PLAYBACK_BUTTON_RESUME
+        } else if item.playable {
             ids::PLAYBACK_BUTTON_PLAY
         } else {
             ids::HERO_BUTTON_MORE_INFO
         };
+        let label_size = (layout.play_rect.width() * 0.15).clamp(13.0, 18.0);
         let primary = ui.put(
             layout.play_rect,
             egui::Button::new(
                 RichText::new(ui_text(primary_label))
-                    .size(18.0)
+                    .size(label_size)
                     .strong()
                     .color(play_fg),
             )
@@ -402,8 +416,7 @@ impl HeroBanner {
             .corner_radius(egui::CornerRadius::same((BUTTON_H / 2.0) as u8))
             .min_size(layout.play_rect.size()),
         );
-        let mut info = false;
-        if let Some(info_rect) = layout.info_rect {
+        let mut secondary = |info_rect: Rect, label| {
             let (info_fill, info_stroke) = if palette.background.r() > 128 {
                 (
                     Color32::from_black_alpha(128),
@@ -412,21 +425,26 @@ impl HeroBanner {
             } else {
                 (Color32::WHITE.gamma_multiply(46.0 / 255.0), Stroke::NONE)
             };
-            info = ui
-                .put(
-                    info_rect,
-                    egui::Button::new(
-                        RichText::new(ui_text(ids::HERO_BUTTON_MORE_INFO))
-                            .size(18.0)
-                            .color(hero_text),
-                    )
-                    .fill(info_fill)
-                    .stroke(info_stroke)
-                    .corner_radius(egui::CornerRadius::same((BUTTON_H / 2.0) as u8))
-                    .min_size(info_rect.size()),
+            ui.put(
+                info_rect,
+                egui::Button::new(
+                    RichText::new(ui_text(label))
+                        .size(label_size)
+                        .color(hero_text),
                 )
-                .clicked();
-        }
+                .fill(info_fill)
+                .stroke(info_stroke)
+                .corner_radius(egui::CornerRadius::same((BUTTON_H / 2.0) as u8))
+                .min_size(info_rect.size()),
+            )
+            .clicked()
+        };
+        let start_over = layout
+            .restart_rect
+            .is_some_and(|rect| secondary(rect, ids::PLAYBACK_BUTTON_START_OVER));
+        let info = layout
+            .info_rect
+            .is_some_and(|rect| secondary(rect, ids::HERO_BUTTON_MORE_INFO));
 
         let mut jump_to = None;
         if opts.slide_count > 1 {
@@ -509,6 +527,7 @@ impl HeroBanner {
 
         HeroResponse {
             play: item.playable && primary.clicked(),
+            start_over,
             info: info || (!item.playable && primary.clicked()),
             jump_to,
         }
@@ -666,6 +685,7 @@ mod tests {
             HeroResponse::default(),
             HeroResponse {
                 play: false,
+                start_over: false,
                 info: false,
                 jump_to: None,
             }
@@ -700,10 +720,34 @@ mod tests {
     }
 
     #[test]
+    fn restart_sits_between_resume_and_details_in_both_directions() {
+        for width in [320.0, 960.0] {
+            for rtl in [false, true] {
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0));
+                let layout = HeroLayout::with_direction(rect, true, true, rtl);
+                let mut buttons = [
+                    layout.play_rect,
+                    layout.restart_rect.unwrap(),
+                    layout.info_rect.unwrap(),
+                ];
+                if rtl {
+                    buttons.reverse();
+                }
+                assert!(buttons.iter().all(|button| rect.contains_rect(*button)));
+                assert!(
+                    buttons
+                        .windows(2)
+                        .all(|pair| pair[0].right() < pair[1].left())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rtl_layout_mirrors_text_and_buttons() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 360.0));
-        let ltr = HeroLayout::with_direction(rect, true, false);
-        let rtl = HeroLayout::with_direction(rect, true, true);
+        let ltr = HeroLayout::with_direction(rect, true, false, false);
+        let rtl = HeroLayout::with_direction(rect, true, false, true);
         assert_eq!(ltr.halign, Align::LEFT);
         assert_eq!(rtl.halign, Align::RIGHT);
         assert!((ltr.anchor - (rect.left() + 40.0)).abs() < 1e-3);
@@ -749,6 +793,7 @@ mod tests {
             let item = HeroItem {
                 id: "item",
                 playable,
+                resumable: false,
                 title: "Fixture",
                 subtitle: None,
                 overview: None,
@@ -795,6 +840,7 @@ mod tests {
         let item = HeroItem {
             id: "hero-item",
             playable: true,
+            resumable: false,
             title: "Hero Title",
             subtitle: Some("A subtitle"),
             overview: Some("An overview that sits over the dark text scrim."),
@@ -836,6 +882,7 @@ mod tests {
         let item = HeroItem {
             id: "hero-item",
             playable: true,
+            resumable: false,
             title: "Hero",
             subtitle: None,
             overview: None,

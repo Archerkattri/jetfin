@@ -1,0 +1,3 @@
+# Skip historical sources in default ripgrep searches.
+/roku/
+/tizen-tv/

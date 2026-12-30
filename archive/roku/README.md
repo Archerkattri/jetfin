@@ -10,7 +10,7 @@ From the repository root, with PowerShell and Python 3.11 or later installed:
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging/roku/package_roku.ps1
 ```
 
-The script writes `packaging/roku/dist/jetfin-roku-1.0.15.zip` and `jetfin-roku-1.0.15.zip.sha256`. The ZIP has fixed metadata and file order. It contains the manifest, channel source, components and artwork at its root. The script checks asset references, PNG structure and dimensions, XML component/interface/callback wiring, any bundled JSON, BrightScript block and procedure structure (a static check, not Roku's compiler), and the archive CRCs.
+The script writes `jetfin-roku-<version>.zip` and its `.sha256` file to `packaging/roku/dist/`. Dev builds keep the full workspace version in the filename and use its numeric part in the Roku manifest. The ZIP has fixed metadata and file order. It contains the manifest, channel source, components and artwork at its root. The script checks asset references, PNG structure and dimensions, XML component/interface/callback wiring, any bundled JSON, BrightScript block and procedure structure (a static check, not Roku's compiler), and the archive CRCs.
 
 The PNGs are checked in. To regenerate them, use Python with Pillow 10.1 or later and run `python packaging/roku/build_art.py`.
 

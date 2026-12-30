@@ -3,9 +3,21 @@ sub startPlayback(resume as boolean)
     m.focusBeforePlayback = m.focusArea
     m.playbackFinished = false
     m.startTicks = 0&
-    if resume then m.startTicks = itemTicks(m.item)
+    if resume then m.startTicks = detailResumeTicks()
     requestPlayback(false)
 end sub
+
+' A short watch can be below the server's threshold. Keep the last stop on
+' this detail page even if the post-playback refresh returns the old value.
+function detailResumeTicks() as longinteger
+    ticks = itemTicks(m.item)
+    if m.page.stopItemId = m.item.Id and isNumber(m.page.stopTicks) then ticks = m.page.stopTicks
+    if ticks <= 0 then return 0&
+    if isNumber(m.item.RunTimeTicks)
+        if ticks >= m.item.RunTimeTicks then return 0&
+    end if
+    return ticks
+end function
 
 sub tuneLiveChannel(channelId as string)
     if channelId = "" or m.busy or m.video.visible then return
@@ -502,6 +514,14 @@ sub endPlayback(message as string, capturePosition = true as boolean)
     liveStreamId = ""
     isLive = m.attempt.live = true
     if isLive then liveStreamId = textOrEmpty(m.attempt.liveStreamId)
+    if not isLive and m.attempt.started and m.page.kind = "detail" and m.item <> invalid
+        if m.attempt.itemId = m.item.Id and (capturePosition or m.playbackFinished)
+            m.page.stopItemId = m.item.Id
+            m.page.stopTicks = m.attempt.position
+            if m.playbackFinished then m.page.stopTicks = 0&
+            updateDetailActions()
+        end if
+    end if
     m.attempt = invalid
     m.progressTimer.control = "stop"
     m.video.control = "stop"

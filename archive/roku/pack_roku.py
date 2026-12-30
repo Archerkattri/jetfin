@@ -328,9 +328,11 @@ def validate(files):
     version = ".".join(manifest.get(k, "") for k in ("major_version", "minor_version", "build_version"))
     check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "Invalid manifest version")
     workspace = tomllib.loads((ROOT.parents[1] / "Cargo.toml").read_text("utf-8"))
-    check(version == workspace["workspace"]["package"]["version"],
-          f"manifest version {version} must match workspace version "
-          f"{workspace['workspace']['package']['version']}")
+    # Roku's three numeric fields cannot encode the dev suffix. Keep it on
+    # the archive so a nightly cannot overwrite the stable ZIP.
+    release = workspace["workspace"]["package"]["version"]
+    check(re.fullmatch(re.escape(version) + r"(?:-dev\.[1-9][0-9]*)?", release),
+          f"manifest version {version} must match workspace version {release}")
     for key in ("major_version", "minor_version", "build_version"):
         check(manifest.get(key, "").isdigit(), f"manifest {key} must be digits")
     check(manifest.get("splash_min_time", "0").isdigit(), "manifest splash_min_time must be digits")
@@ -401,7 +403,7 @@ def validate(files):
     print(f"Validated manifest, {len(pngs)} PNGs, {counts['xml']} XML, "
           f"{counts['json']} JSON, {counts['brs']} BrightScript files "
           f"({len(set().union(*[v[0] for v in brightscript.values()]))} procedures, block/callback checks)")
-    return version
+    return release
 
 
 def suffix_is_text(path):

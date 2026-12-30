@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "egui-gl-host-proof"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "directories",
  "egui",
@@ -3041,7 +3041,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jellyfin-api"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "network-interface",
  "reqwest",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "jellyfin-egui-client"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "base64",
  "directories",
@@ -3293,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-bench"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "criterion",
  "jellyfin-api",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-client-core"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "isolang",
  "jellyfin-api",
@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-downloads"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "jellyfin-api",
  "kattri-client-core",
@@ -3336,15 +3336,15 @@ dependencies = [
 
 [[package]]
 name = "kattri-guard"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 
 [[package]]
 name = "kattri-i18n"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 
 [[package]]
 name = "kattri-input"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "gilrs",
  "serde_json",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-logging"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "jellyfin-api",
  "kattri-guard",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-parental"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "argon2",
  "getrandom 0.3.4",
@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-platform"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-player"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-plugin-host"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "kattri-guard",
  "kattri-plugins",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-plugins"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "kattri-client-core",
  "kattri-guard",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-settings"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "kattri-guard",
  "serde",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-torrent-stream"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "axum",
  "futures-util",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-updater"
-version = "1.0.16-dev.1"
+version = "1.0.16-dev.2"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -8156,9 +8156,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.1"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -8184,9 +8184,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

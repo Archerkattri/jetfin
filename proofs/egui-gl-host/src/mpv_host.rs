@@ -218,7 +218,8 @@ fn queue_stream_buffer(session: &MpvSession, direct_file_bytes: Option<i64>) {
     queue_validated(
         session,
         "stream-buffer-size",
-        kattri_client_core::cache::stream_buffer_option(direct_file_bytes).map(|option| vec![option]),
+        kattri_client_core::cache::stream_buffer_option(direct_file_bytes)
+            .map(|option| vec![option]),
     );
 }
 
@@ -1003,6 +1004,8 @@ impl RememberedAudioState {
 /// Per-item state for segment skip (M2-08) and remembered tracks (M2-10). Reset on each load.
 #[derive(Default)]
 struct ItemPlaybackState {
+    /// mpv may clear time-pos between accepting Stop and sending EndFile.
+    stopped_position_ticks: Option<i64>,
     /// The item whose segments the skipper holds. Segments for any other item are dropped.
     segment_item_id: Option<String>,
     segment_skipper: SegmentSkipper,
@@ -1650,6 +1653,7 @@ impl<'session> MpvHost<'session> {
         &mut self,
         local_media: Result<Option<String>, String>,
         generation: Option<u64>,
+        resume_ticks: Option<i64>,
         relay: Option<RelayHandle>,
         video: &VideoSettings,
         subtitles: &SubtitleSettings,
@@ -1668,7 +1672,8 @@ impl<'session> MpvHost<'session> {
                 }
                 queue_hwdec(session, video.decode_mode);
                 queue_stream_buffer(session, None);
-                if let Err(error) = queue_start_time(session, None) {
+                let resume_seconds = resume_position_seconds(resume_ticks);
+                if let Err(error) = queue_start_time(session, resume_seconds) {
                     self.status = error.into();
                     return Err(error);
                 }
@@ -1682,7 +1687,7 @@ impl<'session> MpvHost<'session> {
                             command_id: command.get(),
                             generation,
                             relay,
-                            resume_seconds: None,
+                            resume_seconds,
                             post_load_paused: None,
                             item: ItemPlaybackState::default(),
                             report_metadata: None,
@@ -2091,11 +2096,12 @@ impl<'session> MpvHost<'session> {
                         generation: self.active_generation.take(),
                         was_loaded: self.file_loaded,
                         command_submission_failed: false,
-                        position_ticks: self
-                            .file_loaded
-                            .then(|| self.playback_position_ticks())
-                            .flatten()
-                            .map(JellyfinTicks::as_ticks),
+                        position_ticks: self.item.stopped_position_ticks.take().or_else(|| {
+                            self.file_loaded
+                                .then(|| self.playback_position_ticks())
+                                .flatten()
+                                .map(JellyfinTicks::as_ticks)
+                        }),
                         item_id: self
                             .report_metadata
                             .as_ref()
@@ -2745,6 +2751,10 @@ impl<'session> MpvHost<'session> {
         }
         let result = session.stop_playback().map(|_| ());
         if result.is_ok() {
+            if self.file_loaded && self.item.stopped_position_ticks.is_none() {
+                self.item.stopped_position_ticks =
+                    self.playback_position_ticks().map(JellyfinTicks::as_ticks);
+            }
             self.file_loading = false;
             self.first_frame_rendered = false;
             self.stop_playback_report(false);
@@ -3994,17 +4004,20 @@ impl<'session> MpvHost<'session> {
         &self,
         predicted: Option<kattri_client_core::playback_plan::PlaybackMethod>,
     ) -> Option<kattri_client_core::playback_plan::PlaybackVerification> {
-        let actual = self.report_metadata.as_ref().map(|meta| match meta.play_method {
-            jellyfin_api::PlayMethod::DirectPlay => {
-                kattri_client_core::playback_plan::PlaybackMethod::DirectPlay
-            }
-            jellyfin_api::PlayMethod::DirectStream => {
-                kattri_client_core::playback_plan::PlaybackMethod::DirectStream
-            }
-            jellyfin_api::PlayMethod::Transcode => {
-                kattri_client_core::playback_plan::PlaybackMethod::Transcode
-            }
-        });
+        let actual = self
+            .report_metadata
+            .as_ref()
+            .map(|meta| match meta.play_method {
+                jellyfin_api::PlayMethod::DirectPlay => {
+                    kattri_client_core::playback_plan::PlaybackMethod::DirectPlay
+                }
+                jellyfin_api::PlayMethod::DirectStream => {
+                    kattri_client_core::playback_plan::PlaybackMethod::DirectStream
+                }
+                jellyfin_api::PlayMethod::Transcode => {
+                    kattri_client_core::playback_plan::PlaybackMethod::Transcode
+                }
+            });
         let hwdec = self
             .media_info
             .snapshot()
@@ -4595,7 +4608,12 @@ fn track_candidates(
         .tracks()
         .iter()
         .filter(|track| track.kind == kind)
-        .map(|track| (TrackSelection::Track(track.id), track_language_from_mpv(track)))
+        .map(|track| {
+            (
+                TrackSelection::Track(track.id),
+                track_language_from_mpv(track),
+            )
+        })
         .collect()
 }
 

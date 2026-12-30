@@ -29,6 +29,7 @@ const SIGN_OUT_HINT: &str = "Sign out to play this download";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadAction {
     Play,
+    StartOver,
     Verify,
     Pause,
     Resume,
@@ -70,6 +71,7 @@ pub struct DownloadIntent {
 /// One job as the page shows it. Borrowed from the caller; no URL is carried here.
 pub(crate) struct DownloadRow<'a> {
     pub id: &'a str,
+    pub resume_ticks: Option<i64>,
     pub title: &'a str,
     /// The saved server and user of the download.
     pub server_id: &'a str,
@@ -180,7 +182,7 @@ pub(crate) fn apply_action(
 ) -> Result<(), DownloadTransitionError> {
     match action {
         // Play and Verify inspect the file without changing the job.
-        DownloadAction::Play | DownloadAction::Verify => Ok(()),
+        DownloadAction::Play | DownloadAction::StartOver | DownloadAction::Verify => Ok(()),
         DownloadAction::Pause => job.pause(),
         DownloadAction::Resume => match job.snapshot().state {
             DownloadState::Queued => Ok(()),
@@ -393,11 +395,15 @@ pub(crate) fn show(
                         }
                     });
                     ui.add_space(theme::SPACE_SM);
+                    let playable = controls.play && hint.is_none();
+                    let label = match row.resume_ticks.filter(|_| playable) {
+                        Some(ticks) => super::primary_play_label(Some(ticks)),
+                        None => ui_text(ids::DOWNLOADS_BUTTON_PLAY).to_owned(),
+                    };
                     if ui
                         .add_enabled(
-                            controls.play && hint.is_none(),
-                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PLAY))
-                                .corner_radius(control_radius),
+                            playable,
+                            egui::Button::new(label).corner_radius(control_radius),
                         )
                         .clicked()
                     {
@@ -407,7 +413,18 @@ pub(crate) fn show(
                             owner: owner.clone(),
                         });
                     }
-                    if controls.play && hint.is_none() {
+                    if playable {
+                        if row.resume_ticks.is_some()
+                            && ui
+                                .button(ui_text(ids::PLAYBACK_BUTTON_START_OVER))
+                                .clicked()
+                        {
+                            intents.push(DownloadIntent {
+                                id: row.id.to_owned(),
+                                action: DownloadAction::StartOver,
+                                owner: owner.clone(),
+                            });
+                        }
                         let checking = matches!(row.verify_status, Some(VerifyStatus::Checking));
                         let verify_label = if checking {
                             ui_text(ids::DOWNLOADS_CHECKING)
@@ -428,13 +445,14 @@ pub(crate) fn show(
                             });
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            controls.pause,
-                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PAUSE))
-                                .corner_radius(control_radius),
-                        )
-                        .clicked()
+                    if !controls.play
+                        && ui
+                            .add_enabled(
+                                controls.pause,
+                                egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_PAUSE))
+                                    .corner_radius(control_radius),
+                            )
+                            .clicked()
                     {
                         intents.push(DownloadIntent {
                             id: row.id.to_owned(),
@@ -442,13 +460,14 @@ pub(crate) fn show(
                             owner: owner.clone(),
                         });
                     }
-                    if ui
-                        .add_enabled(
-                            controls.resume,
-                            egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_RESUME))
-                                .corner_radius(control_radius),
-                        )
-                        .clicked()
+                    if !controls.play
+                        && ui
+                            .add_enabled(
+                                controls.resume,
+                                egui::Button::new(ui_text(ids::DOWNLOADS_BUTTON_RESUME))
+                                    .corner_radius(control_radius),
+                            )
+                            .clicked()
                     {
                         intents.push(DownloadIntent {
                             id: row.id.to_owned(),
@@ -729,6 +748,7 @@ mod tests {
         let rows = [
             DownloadRow {
                 id: "1",
+                resume_ticks: None,
                 title: "A",
                 server_id: "s",
                 user_id: Some("u"),
@@ -741,6 +761,7 @@ mod tests {
             },
             DownloadRow {
                 id: "2",
+                resume_ticks: None,
                 title: "B",
                 server_id: "s",
                 user_id: Some("u"),

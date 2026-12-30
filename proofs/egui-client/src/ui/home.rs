@@ -348,6 +348,7 @@ pub enum HomeAction {
     Select(String),
     /// Start playing this item now (resuming where it was left).
     Play(String),
+    StartOver(String),
     /// Reload all three rows.
     Refresh,
     /// Reload one row after a failure.
@@ -615,6 +616,20 @@ impl HomeState {
             .iter_mut()
             .flat_map(|row| row.cards.iter_mut().map(|card| &mut card.media))
             .chain(self.collections.iter_mut().map(|card| &mut card.media))
+    }
+
+    pub(crate) fn update_position(&mut self, id: &str, ticks: i64) {
+        for card in self
+            .rows
+            .iter_mut()
+            .flat_map(|row| &mut row.cards)
+            .chain(&mut self.collections)
+        {
+            if card.media.id == id {
+                card.media.playback_position_ticks = Some(ticks);
+                card.progress = progress_fraction(None, Some(ticks), card.media.run_time_ticks);
+            }
+        }
     }
     /// Drops `item_id` from every row, after the server deleted it.
     pub fn remove_item(&mut self, item_id: &str) {
@@ -1519,6 +1534,7 @@ pub(super) fn show(
         let item = HeroItem {
             id: &card.media.id,
             playable: super::is_playable_item_type(card.media.remote_type.as_deref()),
+            resumable: card.media.resume_ticks().is_some(),
             title: hero_title,
             subtitle: hero_subtitle.as_deref(),
             overview,
@@ -1556,6 +1572,8 @@ pub(super) fn show(
         }
         if response.play {
             action = action.or_else(|| Some(HomeAction::Play(card.media.id.clone())));
+        } else if response.start_over {
+            action = action.or_else(|| Some(HomeAction::StartOver(card.media.id.clone())));
         } else if response.info {
             action = action.or_else(|| Some(HomeAction::Select(card.media.id.clone())));
         }

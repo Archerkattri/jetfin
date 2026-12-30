@@ -4454,7 +4454,7 @@ sub updateDetailActions()
         setActions(["Back"], ["back"], 386, 540, false, 0, 54, -1)
         return
     end if
-    if itemType <> "Audio" and itemType <> "MusicVideo" and itemTicks(m.item) > 0
+    if itemType <> "Audio" and itemType <> "MusicVideo" and detailResumeTicks() > 0
         labels.Push("Resume")
         ids.Push("resume")
         labels.Push("Start Over")
@@ -5192,6 +5192,7 @@ sub onApi(event as object)
     else if tag = "detail"
         showDetail(result.data)
     else if tag = "watched" or tag = "favorite"
+        if tag = "watched" then m.page.stopTicks = invalid
         fetch("detail", "/Items/" + urlEscape(m.item.Id), { userId: m.userId, fields: "Overview,Genres,People" })
     else if tag = "seasons"
         finishSeasons(result.data)

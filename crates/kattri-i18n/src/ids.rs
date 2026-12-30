@@ -208,6 +208,7 @@ pub const SERIES_STATUS_LOADING_EPISODES: &str = "series.status.loading_episodes
 pub const DETAIL_STATE_FAVORITE: &str = "detail.state.favorite";
 pub const DETAIL_STATE_PLAYED: &str = "detail.state.played";
 pub const PLAYBACK_BUTTON_PLAY: &str = "playback.button.play";
+pub const PLAYBACK_BUTTON_RESUME: &str = "playback.button.resume";
 pub const DETAIL_BUTTON_DOWNLOAD: &str = "detail.button.download";
 pub const DETAIL_BUTTON_THEME: &str = "detail.button.theme";
 pub const PLAYBACK_STATUS_REQUESTING: &str = "playback.status.requesting";
@@ -1308,6 +1309,7 @@ pub const ALL: &[&str] = &[
     DETAIL_STATE_FAVORITE,
     DETAIL_STATE_PLAYED,
     PLAYBACK_BUTTON_PLAY,
+    PLAYBACK_BUTTON_RESUME,
     ITEM_MENU_PLAY,
     ITEM_MENU_PLAY_FROM_START,
     ITEM_MENU_PLAY_ON,

@@ -48,8 +48,8 @@ X64_APPIMAGE="$2"
 ARM64_APPIMAGE="$3"
 OUT_DIR="$4"
 
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "error: version '$VERSION' is not X.Y.Z, for example 0.7.0" >&2
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "error: version '$VERSION' is not X.Y.Z or X.Y.Z-prerelease, for example 0.7.0" >&2
   exit 2
 fi
 if [[ "$(uname -s)" != "Linux" ]]; then

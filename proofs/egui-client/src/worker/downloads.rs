@@ -339,7 +339,7 @@ pub(crate) fn pause_running(manager: &DownloadManager) {
 /// id for this press; only Play echoes it back.
 pub(super) fn command_for_intent(intent: &DownloadIntent, request_id: u64) -> WorkerCommand {
     match intent.action {
-        DownloadAction::Play => WorkerCommand::DownloadPlay {
+        DownloadAction::Play | DownloadAction::StartOver => WorkerCommand::DownloadPlay {
             request_id,
             item_id: intent.id.clone(),
             row_owner: saved_owner(&intent.owner),

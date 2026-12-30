@@ -1,5 +1,6 @@
 mod fm19_handoff;
 mod music_queue;
+mod resume;
 
 use self::fm19_handoff::{EndOutcome, Handoff, HandoffNotice, LiveIdentity};
 use self::music_queue::MusicQueue;
@@ -1957,6 +1958,81 @@ mod auto_play_lifecycle_tests {
     }
 
     #[test]
+    fn short_play_resume_and_start_over_send_different_positions() {
+        for (start_over, explicit, expected) in [
+            (false, None, Some(72_500_000)),
+            (true, None, None),
+            (true, Some(900_000_000), Some(900_000_000)),
+        ] {
+            let mut app = ready_app();
+            app.poll_auto_play();
+            let generation = app.playback_start_generation();
+            app.playback_loaded(generation);
+            app.playback_start_loading = false;
+            app.on_playback_end(Some(generation), true, false, false);
+            app.record_video_stop(generation, Some(72_500_000), false);
+            app.record_video_stop(generation.wrapping_sub(1), Some(11), false);
+            app.play_item_at("movie".into(), start_over, explicit);
+            app.poll_auto_play();
+            let request = app.playback_recovery.as_ref().expect("second playback");
+            assert_eq!(request.start_time_ticks, expected);
+        }
+    }
+
+    #[test]
+    fn completing_a_video_clears_resume_even_if_the_last_sample_precedes_the_end() {
+        let mut app = ready_app();
+        app.poll_auto_play();
+        let generation = app.playback_start_generation();
+        app.record_video_stop(generation, Some(50_000_000), false);
+        app.record_video_stop(generation, None, false);
+        let selected = |app: &KattriApp| {
+            crate::ui::item_resume_ticks(app.browse.details.selected_details.as_ref().unwrap())
+        };
+        assert_eq!(selected(&app), Some(50_000_000));
+        app.record_video_stop(generation, Some(95_000_000), true);
+        assert_eq!(selected(&app), None);
+        let mut fresh = serde_json::from_value(serde_json::json!({
+            "Id":"movie","Name":"Fixture","Type":"Movie",
+            "UserData":{"PlaybackPositionTicks":375_000_000}
+        }))
+        .unwrap();
+        app.recent_stops.reconcile(&mut fresh);
+        assert_eq!(crate::ui::item_resume_ticks(&fresh), Some(375_000_000));
+        assert!(app.recent_stops.ticks("movie").is_none());
+    }
+
+    #[test]
+    fn episode_resume_survives_selection_and_cannot_leak_to_a_different_account() {
+        let mut app = ready_app();
+        app.poll_auto_play();
+        let generation = app.playback_start_generation();
+        app.record_video_stop(generation, Some(90_000_000), false);
+        let mut reloaded = serde_json::from_value(serde_json::json!({
+            "Id":"movie", "Name":"Fixture", "Type":"Movie",
+            "UserData":{"PlaybackPositionTicks":0, "IsFavorite":true}
+        }))
+        .unwrap();
+        app.recent_stops.reconcile(&mut reloaded);
+        assert_eq!(crate::ui::item_resume_ticks(&reloaded), Some(90_000_000));
+        assert_eq!(reloaded.user_data.unwrap().is_favorite, Some(true));
+        app.series.episodes.push(
+            serde_json::from_value(serde_json::json!({
+                "Id":"episode", "Name":"Episode", "Type":"Episode",
+                "UserData":{"PlaybackPositionTicks":55_000_000}
+            }))
+            .unwrap(),
+        );
+        app.play_item("episode".into(), false);
+        assert_eq!(
+            app.auto_play.pending().unwrap().requested_ticks,
+            Some(55_000_000)
+        );
+        app.clear_connection();
+        assert!(app.recent_stops.ticks("movie").is_none());
+    }
+
+    #[test]
     fn adjacent_episode_uses_the_same_named_playable_version_after_reordering() {
         let mut app = ready_app();
         let mut first = app.playback_info.as_ref().expect("options").media_sources[0].clone();
@@ -3458,6 +3534,7 @@ struct ActivePlayback {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalPlayback {
     pub item_id: String,
+    pub resume_ticks: Option<i64>,
     /// The saved server and user of the played download. The end is recorded under them.
     pub server_id: String,
     pub user_id: String,
@@ -3966,6 +4043,7 @@ pub struct KattriApp {
     track_lyrics_request_id: u64,
     /// The latest valid player position, tagged with the exact item that produced it.
     active_player_position: Option<(String, ActivePlayerPosition)>,
+    recent_stops: resume::RecentStops,
     /// Trailers and special features of the movie or series on screen.
     pub(crate) item_extras: Vec<BaseItemDto>,
     item_extras_request_id: u64,
@@ -5846,6 +5924,7 @@ impl KattriApp {
             track_lyrics: Vec::new(),
             track_lyrics_request_id: 0,
             active_player_position: None,
+            recent_stops: resume::RecentStops::default(),
             item_extras: Vec::new(),
             item_extras_request_id: 0,
             season_siblings: Vec::new(),
@@ -9433,6 +9512,7 @@ impl KattriApp {
     }
 
     fn begin_connection(&mut self, message: &str) -> u64 {
+        self.recent_stops = resume::RecentStops::default();
         self.browse_page_cache.set_scope(None);
         self.discovery_insights.set_scope(None);
         self.last_browse_ceiling = None;
@@ -12706,6 +12786,7 @@ impl KattriApp {
                 }
             }
             HomeAction::Play(item_id) => self.play_item(item_id, false),
+            HomeAction::StartOver(item_id) => self.play_item(item_id, true),
             HomeAction::Refresh => self.refresh_home(),
             HomeAction::Retry(kind) => self.request_home_row(kind),
             HomeAction::RetryCatalog(kind) => self.request_home_catalog(kind),
@@ -13166,7 +13247,10 @@ impl KattriApp {
         // Paging counts use the raw page length. Hidden items still advance the server offset.
         let page_size = page.items.len() as u32;
         self.surprise_me.record_dtos(&page.items);
-        let shown = crate::parental::shown_items(&page.items, ceiling);
+        let mut shown = crate::parental::shown_items(&page.items, ceiling);
+        for item in &mut shown {
+            self.recent_stops.apply(item);
+        }
         let page_start = requested_start;
         self.start_index = 0;
         if self.submitted_search.is_some() && self.search.browse_group.is_none() {
@@ -13743,6 +13827,9 @@ impl KattriApp {
             .collect::<Vec<_>>();
         let count = u32::try_from(shown.len()).unwrap_or(u32::MAX);
         self.items = shown;
+        for item in &mut self.items {
+            self.recent_stops.apply_card(item);
+        }
         self.total_record_count = Some(count);
         self.start_index = 0;
         self.browse.catalog_next_index = count;
@@ -13802,6 +13889,9 @@ impl KattriApp {
                     self.browse_page_cache.set_scope(Some(scope));
                     if let Some(hit) = self.browse_page_cache.get(&key, Instant::now()) {
                         self.items = hit.items.to_vec();
+                        for item in &mut self.items {
+                            self.recent_stops.apply_card(item);
+                        }
                         self.total_record_count = hit
                             .total_record_count
                             .and_then(|count| u32::try_from(count).ok());
@@ -15705,9 +15795,13 @@ impl KattriApp {
     /// playback options: the worker resolves the committed file locally.
     pub fn download_intent(&mut self, intent: &DownloadIntent) {
         self.downloads.clear_error();
-        // Only Play echoes a request id back; the other intents carry zero.
-        let request_id = if intent.action == DownloadAction::Play {
+        let request_id = if matches!(
+            intent.action,
+            DownloadAction::Play | DownloadAction::StartOver
+        ) {
             let request_id = self.allocate_request_id();
+            self.recent_stops.restart_download_request =
+                (intent.action == DownloadAction::StartOver).then_some(request_id);
             // The newest press is the only answer that may start playback.
             self.fm19_handoff.play_requested(request_id, &intent.id);
             // The download folder opens without a session: a saved download must stay
@@ -15777,8 +15871,21 @@ impl KattriApp {
             identity.as_ref(),
             Some((server_id.as_str(), user_id.as_str())),
         );
+        let resume_ticks = if self.recent_stops.restart_download_request.take() == Some(request_id)
+        {
+            None
+        } else {
+            self.download_resume_ticks(&item_id, &server_id, &user_id)
+                .map(|ticks| {
+                    crate::ui::resume_rewind_ticks(
+                        ticks,
+                        self.playback_settings().resume_rewind_seconds,
+                    )
+                })
+        };
         self.pending_local_playback = Some(LocalPlayback {
             item_id,
+            resume_ticks,
             server_id,
             user_id,
             path,
@@ -15946,7 +16053,38 @@ impl KattriApp {
     /// stream from `poll_auto_play` as soon as both the item record and the options have
     /// arrived. `start_over` ignores a saved resume position.
     pub(crate) fn play_item(&mut self, item_id: String, start_over: bool) {
-        self.play_item_at(item_id, start_over, None);
+        // Selecting an episode clears its season and Next Up records. Carry the
+        // position offered by the clicked card through that transition.
+        let offered =
+            if start_over || self.browse.details.selected_item_id.as_deref() == Some(&item_id) {
+                None
+            } else {
+                self.series
+                    .next_up
+                    .as_ref()
+                    .and_then(|next| next.episode.as_ref())
+                    .into_iter()
+                    .chain(&self.series.episodes)
+                    .chain(&self.live_tv_recordings)
+                    .find(|episode| episode.id == item_id)
+                    .and_then(crate::ui::item_resume_ticks)
+                    .or_else(|| {
+                        self.home
+                            .media()
+                            .chain(&self.items)
+                            .chain(&self.search.media.0)
+                            .chain(&self.similar.media)
+                            .filter(|item| item.id == item_id)
+                            .find_map(MediaItem::resume_ticks)
+                    })
+            };
+        let requested = offered.map(|ticks| {
+            crate::ui::resume_rewind_ticks(
+                ticks,
+                self.settings.settings().playback.resume_rewind_seconds,
+            )
+        });
+        self.play_item_at(item_id, start_over, requested);
     }
 
     /// Play an item, optionally at an explicit position. A remote "play now" request names the
@@ -15970,15 +16108,7 @@ impl KattriApp {
                             .selected_details
                             .as_ref()
                             .filter(|details| details.id == item_id)
-                            .and_then(|details| {
-                                details.user_data.as_ref().and_then(|user_data| {
-                                    crate::ui::resumable_position_ticks(
-                                        user_data.playback_position_ticks,
-                                        user_data.played,
-                                        details.run_time_ticks,
-                                    )
-                                })
-                            })
+                            .and_then(crate::ui::item_resume_ticks)
                             .unwrap_or(0)
                     }
                 });
@@ -16057,7 +16187,7 @@ impl KattriApp {
                         .iter()
                         .chain(self.home.media())
                         .find(|item| item.id == request.item_id)
-                        .is_some_and(|item| item.resumable == Some(false))
+                        .is_some_and(|item| item.playback_position_ticks == Some(0))
             });
         let details = match self.browse.details.selected_details.as_ref() {
             None if skip_details_wait => DetailsState::Loaded { resume_ticks: None },
@@ -16065,18 +16195,11 @@ impl KattriApp {
                 loading: self.browse.details.details_loading,
             },
             Some(details) => DetailsState::Loaded {
-                resume_ticks: details.user_data.as_ref().and_then(|user_data| {
-                    crate::ui::resumable_position_ticks(
-                        user_data.playback_position_ticks,
-                        user_data.played,
-                        details.run_time_ticks,
+                resume_ticks: crate::ui::item_resume_ticks(details).map(|ticks| {
+                    crate::ui::resume_rewind_ticks(
+                        ticks,
+                        self.settings.settings().playback.resume_rewind_seconds,
                     )
-                    .map(|ticks| {
-                        crate::ui::resume_rewind_ticks(
-                            ticks,
-                            self.settings.settings().playback.resume_rewind_seconds,
-                        )
-                    })
                 }),
             },
         };
@@ -17701,6 +17824,10 @@ impl KattriApp {
             self.active_local_playback = Some(playback);
             return false;
         }
+        if generation == self.playback_start_request_id {
+            self.recent_stops
+                .end_download(&playback, position_ticks, completed);
+        }
         let outcome =
             self.fm19_handoff
                 .play_ended(generation, position_ticks, completed, Instant::now());
@@ -18683,6 +18810,7 @@ impl KattriApp {
     }
 
     fn clear_connection(&mut self) {
+        self.recent_stops = resume::RecentStops::default();
         self.clear_xray();
         self.reset_ambient_artwork();
         // End the session generation: any in-flight result from it is now stale.
@@ -19135,12 +19263,15 @@ impl KattriApp {
                 WorkerEvent::HomeRowLoaded {
                     request_id,
                     row,
-                    items,
+                    mut items,
                     ..
                 } if self.home.is_pending(row, request_id) => {
                     self.record_network_success();
                     let ceiling = self.browse_rating_ceiling(ctx);
                     self.surprise_me.record_dtos(&items);
+                    for item in &mut items {
+                        self.recent_stops.apply(item);
+                    }
                     let cards = items
                         .into_iter()
                         .map(crate::ui::home::card_from_item)
@@ -19483,7 +19614,9 @@ impl KattriApp {
                         == Some(item.id.as_str()) =>
                 {
                     self.record_network_success();
-                    self.browse.details.selected_details = Some(*item);
+                    let mut item = *item;
+                    self.recent_stops.reconcile(&mut item);
+                    self.browse.details.selected_details = Some(item);
                     self.browse.details.details_loading = false;
                     self.browse.details.details_error = None;
                     self.request_detail_backdrop();
@@ -19590,6 +19723,9 @@ impl KattriApp {
                     self.series.episodes_loading = false;
                     self.series.episodes_error = None;
                     self.series.episodes = episodes;
+                    for episode in &mut self.series.episodes {
+                        self.recent_stops.apply(episode);
+                    }
                     self.request_episode_thumbnails();
                 }
                 WorkerEvent::SeriesEpisodesFailed {
@@ -19805,6 +19941,9 @@ impl KattriApp {
                         match result {
                             Ok((recordings, timers)) => {
                                 self.live_tv_recordings = recordings;
+                                for item in &mut self.live_tv_recordings {
+                                    self.recent_stops.apply(item);
+                                }
                                 self.live_tv_timers = timers;
                                 self.live_tv_recordings_state = RecordingsState::Loaded;
                             }
@@ -19908,6 +20047,9 @@ impl KattriApp {
                         && next_up.series_id == series_id
                     {
                         next_up.episode = episode.map(|episode| *episode);
+                        if let Some(episode) = &mut next_up.episode {
+                            self.recent_stops.apply(episode);
+                        }
                     }
                 }
                 WorkerEvent::AdjacentEpisodesLoaded {
@@ -20121,6 +20263,7 @@ impl KattriApp {
                     played,
                     user_data,
                 } if self.watched_request_matches(request_id, &item_id) => {
+                    self.recent_stops.forget(&item_id);
                     if let Some(state) = self.watched.as_mut() {
                         state.toggle.succeed(played);
                         state.error = None;
@@ -20367,6 +20510,7 @@ impl KattriApp {
                     ..
                 } => {
                     if self.menu_watched_pending.remove(&request_id).is_some() {
+                        self.recent_stops.forget(&item_id);
                         self.dispatch_linked_sync(UserDataKind::Watched, &item_id, played);
                     }
                 }
@@ -20384,6 +20528,7 @@ impl KattriApp {
                         && let Some(details) = self.browse.details.selected_details.as_mut()
                     {
                         details.user_data = Some(*user_data);
+                        self.recent_stops.apply(details);
                     }
                     if let Some(target) = queued_target {
                         let next_request_id = self.allocate_request_id();
@@ -25715,7 +25860,7 @@ mod artwork_cache_tests {
                 genres: Vec::new(),
                 played: false,
                 favorite: false,
-                resumable: None,
+                playback_position_ticks: None,
                 artwork_id: id.clone(),
                 backdrop_id: id.clone(),
                 id,
@@ -27932,6 +28077,46 @@ mod download_playback_tests {
         }
         assert!(matches!(&commands[1], WorkerCommand::DownloadPlay { .. }));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn download_resume_uses_only_its_saved_owner_and_start_over_bypasses_it() {
+        let ctx = Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let (worker, sender) = ApiWorker::with_event_sender_for_test();
+        app.worker = Some(worker);
+        app.downloads.opened = true;
+        let mut intent = play_intent("item-1");
+        for (action, expected) in [
+            (DownloadAction::Play, None),
+            (DownloadAction::Play, Some(80_000_000)),
+            (DownloadAction::StartOver, None),
+        ] {
+            intent.action = action;
+            app.download_intent(&intent);
+            let queued = commands(&mut app);
+            let [WorkerCommand::DownloadPlay { request_id, .. }] = queued.as_slice() else {
+                panic!("expected only a local playback request");
+            };
+            ready(&sender, *request_id, &intent.id, Path::new("fixture.mp4"));
+            run_events(&mut app, &ctx);
+            let local = app.take_local_playback().unwrap();
+            assert_eq!(local.resume_ticks, expected);
+            let eof = action == DownloadAction::StartOver;
+            assert!(app.on_local_playback_end(local.generation, Some(80_000_000), eof));
+            assert_eq!(
+                app.download_resume_ticks("item-1", "server-1", "user-1"),
+                (!eof).then_some(80_000_000)
+            );
+            assert_eq!(
+                app.download_resume_ticks("item-1", "server-1", "user-2"),
+                None
+            );
+            assert_eq!(
+                app.download_resume_ticks("item-1", "server-2", "user-1"),
+                None
+            );
+        }
     }
 
     #[test]

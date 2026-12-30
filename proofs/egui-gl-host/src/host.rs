@@ -201,6 +201,8 @@ struct GlHost<'session> {
     display_switch: display_switch::DisplaySwitch,
     // Pending window-geometry write. Moves and resizes restart it; it is polled from about_to_wait.
     geometry_save: window_hooks::SaveDebounce,
+    /// Fullscreen belongs to the player only until we return to browsing.
+    fullscreen_before_playback: Option<bool>,
     // Requested state is cached to avoid sending redundant window-level hints every frame.
     window_level_topmost: bool,
     window_theme: Option<Theme>,
@@ -360,6 +362,23 @@ fn dispatch_playback_event(
                 end.reason == mpv_render_proof::EndFileReason::Error,
                 end.command_submission_failed,
             );
+            // Stop may have already released the report metadata. The load generation
+            // still identifies the playing item, even with reporting disabled.
+            if result == BurnInReplacementEnd::None
+                && end.was_loaded
+                && !end.was_live
+                && let Some(generation) = end.generation
+                && matches!(
+                    end.reason,
+                    mpv_render_proof::EndFileReason::Stop | mpv_render_proof::EndFileReason::Eof
+                )
+            {
+                app.record_video_stop(
+                    generation,
+                    end.position_ticks,
+                    end.reason == mpv_render_proof::EndFileReason::Eof,
+                );
+            }
             Some((end, result))
         }
         mpv_host::PlaybackLifecycle::ReplacementLoadFailed { generation } => {
@@ -554,6 +573,7 @@ impl<'session> GlHost<'session> {
             local_media,
             None,
             None,
+            None,
             kattri_app.video_settings(),
             kattri_app.subtitle_settings(),
         ) {
@@ -643,6 +663,7 @@ impl<'session> GlHost<'session> {
             media_controls,
             display_switch: display_switch::DisplaySwitch::new(),
             geometry_save: window_hooks::SaveDebounce::new(window_hooks::SAVE_DEBOUNCE),
+            fullscreen_before_playback: None,
             window_level_topmost,
             window_theme,
             last_brand_display,
@@ -688,6 +709,17 @@ impl<'session> GlHost<'session> {
         if self.geometry_save.take_due(now) {
             self.save_window_geometry(event_loop);
         }
+    }
+
+    fn set_fullscreen(&mut self, enabled: bool) {
+        // Let the window system restore the pre-fullscreen placement, including
+        // maximization. The saved settings may be older than the last resize.
+        self.window
+            .set_fullscreen(enabled.then_some(winit::window::Fullscreen::Borderless(None)));
+        self.present.note_window_invalidated();
+        self.cursor_idle_since = Instant::now();
+        self.show_cursor();
+        self.window.request_redraw();
     }
 
     fn sync_window_level(&mut self) {
@@ -1133,6 +1165,7 @@ impl<'session> GlHost<'session> {
         if external_active {
             if let Some(external) = self.external_playback.as_mut() {
                 let actions = external.poll(self.osd_clock.elapsed());
+                external.record_stop(&actions, &mut self.kattri_app);
                 self.external_reports.push_actions(actions);
             }
         } else if self.external_playback.is_some() {
@@ -1141,6 +1174,7 @@ impl<'session> GlHost<'session> {
                     self.osd_clock.elapsed(),
                     external_player::ExternalEndReason::Stopped,
                 );
+                external.record_stop(&actions, &mut self.kattri_app);
                 self.external_reports.push_actions(actions);
             }
             self.external_playback.take();
@@ -1177,6 +1211,13 @@ impl<'session> GlHost<'session> {
                 quality_replacement_in_flight,
             );
         let theater = should_use_theater_view(renderer_available, player_surface_active);
+        if let Some(restore) = playback_fullscreen_transition(
+            &mut self.fullscreen_before_playback,
+            theater || pip_active,
+            self.window.fullscreen().is_some(),
+        ) {
+            self.set_fullscreen(restore);
+        }
         let (xray_position, xray_paused) = {
             let snapshot = self.mpv.controls_snapshot();
             (
@@ -2247,6 +2288,7 @@ impl<'session> GlHost<'session> {
                 let now = self.osd_clock.elapsed();
                 if let Some(external) = self.external_playback.as_mut() {
                     let actions = external.cancel(now);
+                    external.record_stop(&actions, &mut self.kattri_app);
                     self.external_reports.push_actions(actions);
                 }
                 self.external_playback.take();
@@ -2263,18 +2305,7 @@ impl<'session> GlHost<'session> {
                 let _ = self.pip.set_fullscreen_requested(true);
                 self.toggle_pip(event_loop);
             } else {
-                // Borderless fullscreen on the current monitor, the same mode the saved
-                // placement restores, so leaving fullscreen returns to the stored window rect.
-                let next = self
-                    .window
-                    .fullscreen()
-                    .is_none()
-                    .then_some(winit::window::Fullscreen::Borderless(None));
-                self.window.set_fullscreen(next);
-                self.present.note_window_invalidated();
-                self.cursor_idle_since = Instant::now();
-                self.show_cursor();
-                self.window.request_redraw();
+                self.set_fullscreen(self.window.fullscreen().is_none());
             }
         }
         self.sync_window_level();
@@ -2458,6 +2489,7 @@ impl<'session> GlHost<'session> {
                     if let Err(error) = self.mpv.load_local_media(
                         Ok(Some(path.to_owned())),
                         Some(local.generation),
+                        local.resume_ticks,
                         None,
                         video_settings,
                         subtitle_settings,
@@ -2486,6 +2518,7 @@ impl<'session> GlHost<'session> {
             if let Err(error) = self.mpv.load_local_media(
                 Ok(Some(relay_url)),
                 Some(ext.generation),
+                None,
                 Some(ext.relay),
                 video_settings,
                 subtitle_settings,
@@ -4635,6 +4668,21 @@ fn should_use_theater_view(renderer_available: bool, player_surface_active: bool
     renderer_available && player_surface_active
 }
 
+/// Capture once per visit, including loading and PiP. A change of stream while
+/// the player stays open must not overwrite the original window mode.
+fn playback_fullscreen_transition(
+    before: &mut Option<bool>,
+    in_player: bool,
+    fullscreen: bool,
+) -> Option<bool> {
+    if in_player {
+        before.get_or_insert(fullscreen);
+        None
+    } else {
+        before.take().filter(|original| *original != fullscreen)
+    }
+}
+
 /// A queued redraw can reach `render` after teardown removes the GL painter on X11.
 /// egui debug-asserts when a `TexturesDelta` is dropped with unapplied deltas, so
 /// discard them explicitly before ending the frame.
@@ -6098,6 +6146,25 @@ mod tests {
         assert_eq!((placement.x, placement.y), (-10, -20));
         assert_eq!((placement.width, placement.height), (1, 1));
         assert!(placement.always_on_top);
+    }
+
+    #[test]
+    fn returning_from_the_player_restores_only_its_own_fullscreen_change() {
+        use super::playback_fullscreen_transition as transition;
+        let mut before = None;
+        for original in [false, true] {
+            assert_eq!(transition(&mut before, false, original), None);
+            assert_eq!(transition(&mut before, true, original), None);
+            assert_eq!(transition(&mut before, true, !original), None);
+            assert_eq!(transition(&mut before, false, !original), Some(original));
+            assert_eq!(transition(&mut before, false, !original), None);
+
+            // A second playback with a manual toggle back needs no OS request.
+            assert_eq!(transition(&mut before, true, original), None);
+            assert_eq!(transition(&mut before, true, !original), None);
+            assert_eq!(transition(&mut before, false, original), None);
+            assert_eq!(before, None);
+        }
     }
 
     #[test]

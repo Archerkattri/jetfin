@@ -2886,9 +2886,9 @@ fn live_tv_recordings(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
         ui.label(RichText::new(ui_text(ids::LIVE_TV_EMPTY_RECORDINGS)).color(colors.muted));
     }
     for recording in &app.live_tv_recordings {
-        ui.horizontal(|ui| {
-            if ui.button(ui_text(ids::PLAYBACK_BUTTON_PLAY)).clicked() {
-                play = Some(recording.id.clone());
+        ui.horizontal_wrapped(|ui| {
+            if let Some(start_over) = compact_play_buttons(ui, item_resume_ticks(recording)) {
+                play = Some((recording.id.clone(), start_over));
             }
             ui.label(RichText::new(&recording.name).color(colors.text));
             if let Some(date) = recording.premiere_date.as_deref() {
@@ -2924,8 +2924,8 @@ fn live_tv_recordings(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
             ui.label(RichText::new(format!("{channel} {when} UTC")).color(colors.muted));
         });
     }
-    if let Some(item_id) = play {
-        app.play_item(item_id, false);
+    if let Some((item_id, start_over)) = play {
+        app.play_item(item_id, start_over);
     }
     if let Some(timer_id) = cancel {
         app.change_live_tv_timer(crate::worker::TimerChange::Cancel { timer_id });
@@ -2955,38 +2955,41 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
         _ => None,
     };
     let intents = {
-        let rows = app
-            .downloads
-            .rows
-            .iter()
-            .map(|row| downloads::DownloadRow {
-                id: &row.item_id,
-                title: app.downloads.title(&row.item_id),
-                server_id: row.server_id.as_str(),
-                user_id: row.user_id.as_deref(),
-                job: &row.job,
-                running: row.running,
-                notice: row.notice,
-                readiness: row.readiness,
-                verify_status: app.downloads.verify_outcome(&row.item_id).map(|outcome| {
-                    match outcome {
-                        crate::worker::downloads::VerifyOutcome::Checking => {
-                            downloads::VerifyStatus::Checking
+        let rows =
+            app.downloads
+                .rows
+                .iter()
+                .map(|row| downloads::DownloadRow {
+                    id: &row.item_id,
+                    resume_ticks: row.user_id.as_deref().and_then(|user| {
+                        app.download_resume_ticks(&row.item_id, &row.server_id, user)
+                    }),
+                    title: app.downloads.title(&row.item_id),
+                    server_id: row.server_id.as_str(),
+                    user_id: row.user_id.as_deref(),
+                    job: &row.job,
+                    running: row.running,
+                    notice: row.notice,
+                    readiness: row.readiness,
+                    verify_status: app.downloads.verify_outcome(&row.item_id).map(|outcome| {
+                        match outcome {
+                            crate::worker::downloads::VerifyOutcome::Checking => {
+                                downloads::VerifyStatus::Checking
+                            }
+                            crate::worker::downloads::VerifyOutcome::Verified => {
+                                downloads::VerifyStatus::Verified
+                            }
+                            crate::worker::downloads::VerifyOutcome::Failed(message) => {
+                                downloads::VerifyStatus::Failed(message.as_str())
+                            }
                         }
-                        crate::worker::downloads::VerifyOutcome::Verified => {
-                            downloads::VerifyStatus::Verified
-                        }
-                        crate::worker::downloads::VerifyOutcome::Failed(message) => {
-                            downloads::VerifyStatus::Failed(message.as_str())
-                        }
-                    }
-                }),
-                failure: row
-                    .failure
-                    .as_ref()
-                    .map(crate::worker::downloads::failure_text),
-            })
-            .collect::<Vec<_>>();
+                    }),
+                    failure: row
+                        .failure
+                        .as_ref()
+                        .map(crate::worker::downloads::failure_text),
+                })
+                .collect::<Vec<_>>();
         downloads::show(ui, &rows, colors, session)
     };
     if let Some(message) = app.downloads.error.as_deref() {
@@ -5345,11 +5348,22 @@ fn details_panel(
                 }
                 if item.item_type.as_deref() == Some("Series") {
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if let Some(episode) = app.series_next_up_episode(&item.id)
-                            && series_next_up_button(ui, episode, colors).clicked()
-                        {
-                            episode_to_open = Some(episode.id.clone());
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(episode) = app.series_next_up_episode(&item.id) {
+                            let resumable = item_resume_ticks(episode).is_some();
+                            if series_next_up_button(ui, episode, colors, resumable).clicked() {
+                                episode_to_open = Some((episode.id.clone(), false));
+                            }
+                            if resumable
+                                && ui
+                                    .add(hero_secondary_button(
+                                        ui_text(ids::PLAYBACK_BUTTON_START_OVER),
+                                        130.0,
+                                    ))
+                                    .clicked()
+                            {
+                                episode_to_open = Some((episode.id.clone(), true));
+                            }
                         }
                         let shuffle = egui::Button::new(
                             RichText::new(ui_text(ids::SERIES_BUTTON_SHUFFLE)).size(16.0),
@@ -5409,7 +5423,9 @@ fn details_panel(
                                 {
                                     season_to_load = response.selected_season_id.clone();
                                 }
-                                episode_to_open = response.activated_episode_id.clone();
+                                if let Some(id) = response.activated_episode_id {
+                                    episode_to_open = Some((id, response.start_over));
+                                }
                                 episode_page_to_open = response.opened_episode_id.clone();
                             }
                         });
@@ -5558,9 +5574,8 @@ fn details_panel(
         app.select_series_season(season_id);
         ui.ctx().request_repaint();
     }
-    if let Some(episode_id) = episode_to_open {
-        // The play button plays the episode, resuming where it was left.
-        app.play_item(episode_id, false);
+    if let Some((episode_id, start_over)) = episode_to_open {
+        app.play_item(episode_id, start_over);
         ui.ctx().request_repaint();
     }
     if let Some(ticks) = requested_chapter_ticks
@@ -5643,23 +5658,14 @@ fn is_playable_item_type(item_type: Option<&str>) -> bool {
     )
 }
 
-/// The buttons on the details header: a white Play (or Resume) pill, Start over when there is a
-/// saved position, and Download.
 /// "Play S1:E3 · Title", or "Resume …" when the episode was left part way.
 fn series_next_up_button(
     ui: &mut egui::Ui,
     episode: &jellyfin_api::BaseItemDto,
     colors: Palette,
+    resumable: bool,
 ) -> egui::Response {
     let label = episode_display_label(episode);
-    let resumable = episode.user_data.as_ref().is_some_and(|user_data| {
-        resumable_position_ticks(
-            user_data.playback_position_ticks,
-            user_data.played,
-            episode.run_time_ticks,
-        )
-        .is_some()
-    });
     let text = ui_text_args(
         if resumable {
             ids::SERIES_BUTTON_RESUME_NEXT_UP
@@ -5836,6 +5842,30 @@ fn hero_secondary_button(label: &str, min_width: f32) -> egui::Button<'_> {
         .min_size(egui::vec2(min_width.min(110.0), 42.0))
 }
 
+fn primary_play_label(ticks: Option<i64>) -> String {
+    match ticks {
+        Some(ticks) => ui_text_args(
+            ids::PLAYBACK_BUTTON_RESUME_AT,
+            &[("position", &format_resume_position(ticks))],
+        ),
+        None => ui_text(ids::PLAYBACK_BUTTON_PLAY).to_owned(),
+    }
+}
+
+/// Returns whether the viewer explicitly chose to start from the beginning.
+fn compact_play_buttons(ui: &mut egui::Ui, ticks: Option<i64>) -> Option<bool> {
+    let play = ui.button(primary_play_label(ticks));
+    if ticks.is_some()
+        && ui
+            .button(ui_text(ids::PLAYBACK_BUTTON_START_OVER))
+            .clicked()
+    {
+        Some(true)
+    } else {
+        play.clicked().then_some(false)
+    }
+}
+
 fn detail_play_buttons(
     ui: &mut egui::Ui,
     app: &KattriApp,
@@ -5853,13 +5883,7 @@ fn detail_play_buttons(
         item.item_type.as_deref(),
         Some("Movie" | "Episode" | "Video")
     );
-    let resume_ticks = item.user_data.as_ref().and_then(|user_data| {
-        resumable_position_ticks(
-            user_data.playback_position_ticks,
-            user_data.played,
-            item.run_time_ticks,
-        )
-    });
+    let resume_ticks = item_resume_ticks(item);
     let busy = app.playback_busy();
     let watched = app.watched_view();
     let favorite = app.favorite_view();
@@ -5870,15 +5894,8 @@ fn detail_play_buttons(
         }
         ui.horizontal_wrapped(|ui| {
             if playable {
-                let primary_label = match resume_ticks {
-                    Some(ticks) => ui_text_args(
-                        ids::PLAYBACK_BUTTON_RESUME_AT,
-                        &[("position", &format_resume_position(ticks))],
-                    ),
-                    None => ui_text(ids::PLAYBACK_BUTTON_PLAY).to_owned(),
-                };
                 let primary = egui::Button::new(
-                    RichText::new(primary_label)
+                    RichText::new(primary_play_label(resume_ticks))
                         .size(16.0)
                         .strong()
                         .color(colors.background),
@@ -6174,6 +6191,76 @@ mod detail_error_panel_tests {
     }
 
     #[test]
+    fn returning_from_a_short_play_offers_resume_and_start_over_on_the_same_row() {
+        let ctx = egui::Context::default();
+        let mut app = super::KattriApp::new_for_test(ctx.clone());
+        app.browse.details.selected_item_id = Some("movie".into());
+        app.browse.details.selected_details = Some(
+            serde_json::from_value(serde_json::json!({
+                "Id":"movie", "Name":"Fixture", "Type":"Movie", "RunTimeTicks":36_000_000_000_i64,
+                "UserData":{"Played":false,"PlaybackPositionTicks":0}
+            }))
+            .unwrap(),
+        );
+        let draw = |app: &super::KattriApp, events| {
+            let mut request = super::PlayButtonRequest::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::detail_play_buttons(
+                        ui,
+                        app,
+                        app.browse.details.selected_details.as_ref().unwrap(),
+                        crate::theme::palette(),
+                        &mut request,
+                        &mut None,
+                        &mut None,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            (output, request.start_over)
+        };
+        let (initial, _) = draw(&app, vec![]);
+        assert!(text_shape(&initial, "Play").is_some());
+        assert!(text_shape(&initial, "Start over").is_none());
+        app.start_server_playback(0, jellyfin_api::PlayMethod::DirectPlay, None);
+        let generation = app.playback_start_generation();
+        app.playback_start_opening();
+        app.playback_loaded(generation);
+        app.on_playback_end(Some(generation), true, false, false);
+        app.record_video_stop(generation, Some(72_500_000), false);
+        let (returned, _) = draw(&app, vec![]);
+        let center = |text| {
+            let shape = text_shape(&returned, text).unwrap_or_else(|| panic!("missing {text}"));
+            shape.pos + shape.galley.rect.size() / 2.0
+        };
+        let resume = center("Resume at 00:00:07");
+        let restart = center("Start over");
+        assert!(restart.x > resume.x && (restart.y - resume.y).abs() < 4.0);
+        assert!(text_shape(&returned, "Play").is_none());
+        for (pos, start_over) in [(resume, false), (restart, true)] {
+            let click = |pressed| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            draw(&app, click(true));
+            assert_eq!(draw(&app, click(false)).1, Some(start_over));
+        }
+    }
+
+    #[test]
     fn detail_remote_select_starts_the_focused_movie() {
         let ctx = egui::Context::default();
         let app = super::KattriApp::new_for_test(ctx.clone());
@@ -6296,6 +6383,15 @@ mod detail_error_panel_tests {
             "inline preparing spinner status should be removed"
         );
     }
+}
+
+pub(crate) fn item_resume_ticks(item: &jellyfin_api::BaseItemDto) -> Option<i64> {
+    let data = item.user_data.as_ref()?;
+    resumable_position_ticks(
+        data.playback_position_ticks,
+        data.played,
+        item.run_time_ticks,
+    )
 }
 
 pub(crate) fn resumable_position_ticks(

@@ -314,6 +314,14 @@ jobs:
           # The rpm carries a stripped binary; the release profile keeps debug info.
           strip -o target/kattri-stripped target/release/jellyfin-kattri
           grep -v '^#' packaging/linux/rpm/generate-rpm.toml >> proofs/egui-gl-host/Cargo.toml
+          # RPM forbids '-' in Version; normalize SemVer pre-releases (1.0.16-dev.1 -> 1.0.16~dev.1)
+          # while building so cargo-generate-rpm succeeds and orders pre-releases before stable.
+          WORKSPACE_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          RPM_VERSION="${WORKSPACE_VERSION//-/\~}"
+          if [[ "$RPM_VERSION" != "$WORKSPACE_VERSION" ]]; then
+            sed -i "s/^version = \"${WORKSPACE_VERSION}\"$/version = \"${RPM_VERSION}\"/" Cargo.toml
+            trap 'sed -i "s/^version = \"${RPM_VERSION}\"$/version = \"${WORKSPACE_VERSION}\"/" Cargo.toml' EXIT
+          fi
           cargo generate-rpm -p proofs/egui-gl-host
           mv target/generate-rpm/kattri-*.rpm dist/linux/
 

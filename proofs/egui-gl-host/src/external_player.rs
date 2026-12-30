@@ -290,6 +290,7 @@ fn ipc_progress_after_spawn(
 
 /// One running external player plus its report session.
 pub(crate) struct ExternalPlayback {
+    generation: u64,
     child: Option<Child>,
     relay: Option<RelayHandle>,
     ipc: Option<IpcProgress>,
@@ -370,6 +371,7 @@ impl ExternalPlayback {
             _ => (None, None),
         };
         Ok(Self {
+            generation: session_generation,
             child: Some(child),
             relay: None,
             ipc,
@@ -395,6 +397,19 @@ impl ExternalPlayback {
     /// Whether position/completion reports can arrive for this player.
     pub(crate) fn progress_supported(&self) -> bool {
         self.report.is_some()
+    }
+
+    /// Consume the IPC stop once, before network delivery can be delayed or retried.
+    pub(crate) fn record_stop(
+        &self,
+        actions: &[PlaybackReportAction],
+        app: &mut jellyfin_egui_client::KattriApp,
+    ) {
+        for action in actions {
+            if let PlaybackReportAction::Stopped(stop) = action && !stop.failed {
+                app.record_video_stop(self.generation, stop.position_ticks.map(|t| t.as_ticks()), false);
+            }
+        }
     }
 
     pub(crate) fn running(&mut self) -> bool {

@@ -740,9 +740,9 @@ This inventory is generated from the locked dependency graph. The license texts 
 | zmij | 1.0.23 | MIT |
 | zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
-| zvariant | 5.15.1 | MIT |
+| zvariant | 5.15.2 | MIT |
 | zvariant_derive | 5.15.1 | MIT |
-| zvariant_utils | 4.2.0 | MIT |
+| zvariant_utils | 4.2.1 | MIT |
 
 ## libmpv
 

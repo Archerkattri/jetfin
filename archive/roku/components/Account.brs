@@ -301,7 +301,7 @@ end function
 
 function authHeader() as string
     header = "MediaBrowser Client=" + Chr(34) + "Jetfin" + Chr(34) + ", Device=" + Chr(34) + "Roku" + Chr(34)
-    header = header + ", DeviceId=" + Chr(34) + m.deviceId + Chr(34) + ", Version=" + Chr(34) + "1.0.15" + Chr(34)
+    header = header + ", DeviceId=" + Chr(34) + m.deviceId + Chr(34) + ", Version=" + Chr(34) + "1.0.16-dev.1" + Chr(34)
     if m.token <> "" then header = header + ", Token=" + Chr(34) + m.token + Chr(34)
     return header
 end function

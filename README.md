@@ -242,15 +242,13 @@ Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jet
 | [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) · Fire TV | Last reported in review. Public availability unconfirmed. |
 | [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) | Local packaging recipes only. Snap and Nix builds were checked in CI. |
 | [F-Droid](packaging/fdroid/README.md) · Google Play TV | Offline build recipe in progress for F-Droid. No Play Store release. |
-| [Roku](packaging/roku/README.md) | Experimental sideload build. Physical-device testing and store certification pending. |
-| [Samsung Tizen](packaging/tizen-tv/README.md) | Archived feasibility probe. No Jetfin app available. |
-
 
 ### TV Platforms
 
 - **Android TV / Fire TV (sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.15-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) (owner-signed `arm64-v8a`, API 28+, target API 34; SHA-256 `3352ea9a67804c4d11b090fa49d722ef929f1386a8e2f8044631f7dce94e07b8`) or the [`Jetfin-TV-1.0.15-universal.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) (owner-signed `arm64-v8a` + `armeabi-v7a` for 32-bit Fire TV hardware; SHA-256 `24d016ef0267e2d706ac33909653d31f263578ac85059db8ce88700914842e4d`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` (or `^Jetfin-TV-[0-9.]+-universal\.apk$` on 32-bit devices). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
-- **Roku:** [experimental channel](packaging/roku/README.md) (SceneGraph/BrightScript sideload only; Roku does not support native Rust).
-- **Samsung TV (Tizen):** unsupported (retail Tizen restricts third-party apps to Web `.wgt` / .NET `.tpk`).
+
+Jetfin development is limited to platforms that run the shared Rust client.
+The Roku channel and Samsung Tizen probe are [archived](archive/README.md).
 
 ---
 

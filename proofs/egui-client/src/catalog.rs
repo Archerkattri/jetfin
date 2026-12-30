@@ -87,7 +87,7 @@ pub struct MediaItem {
     pub played: bool,
     pub favorite: bool,
     /// Missing user data must not be interpreted as a confirmed zero position.
-    pub resumable: Option<bool>,
+    pub playback_position_ticks: Option<i64>,
     /// Release year, rating and runtime, when the server sent them. They are part of the
     /// default item payload, so listing pages get them without asking for extra fields.
     pub production_year: Option<i32>,
@@ -97,6 +97,14 @@ pub struct MediaItem {
 }
 
 impl MediaItem {
+    pub(crate) fn resume_ticks(&self) -> Option<i64> {
+        crate::ui::resumable_position_ticks(
+            self.playback_position_ticks,
+            Some(self.played),
+            self.run_time_ticks,
+        )
+    }
+
     pub fn from_api(item: BaseItemDto) -> Self {
         let kind = MediaKind::from_server_type(item.item_type.as_deref());
         let artwork = placeholder_artwork(&item.id);
@@ -127,17 +135,16 @@ impl MediaItem {
         let user_data = item.user_data.as_ref();
         let played = user_data.and_then(|data| data.played).unwrap_or(false);
         let favorite = user_data.and_then(|data| data.is_favorite).unwrap_or(false);
-        let resumable = user_data
+        let playback_position_ticks = user_data
             .and_then(|data| data.playback_position_ticks)
-            .filter(|ticks| *ticks >= 0)
-            .map(|ticks| ticks > 0);
+            .filter(|ticks| *ticks >= 0);
         Self {
             series_id: item.series_id.clone(),
             series_name: item.series_name.clone(),
             genres: item.genres.unwrap_or_default(),
             played,
             favorite,
-            resumable,
+            playback_position_ticks,
             production_year: item.production_year,
             official_rating: item
                 .official_rating
@@ -266,14 +273,17 @@ mod tests {
                 "Id":"m","Name":"Movie","Type":"Movie",
                 "UserData":{"PlaybackPositionTicks":position}
             }));
-            assert_eq!(movie.resumable == Some(false), position == Some(0));
             assert_eq!(
-                movie.resumable == Some(true),
+                movie.playback_position_ticks == Some(0),
+                position == Some(0)
+            );
+            assert_eq!(
+                movie.resume_ticks().is_some(),
                 position.is_some_and(|p| p > 0)
             );
         }
         assert_eq!(
-            item(serde_json::json!({"Id":"m","Name":"Movie"})).resumable,
+            item(serde_json::json!({"Id":"m","Name":"Movie"})).playback_position_ticks,
             None
         );
     }

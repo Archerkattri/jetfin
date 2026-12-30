@@ -79,7 +79,7 @@ pub(crate) fn entries(item: &MediaItem) -> Vec<ItemMenuAction> {
         ];
     }
     let mut entries = vec![ItemMenuAction::Play];
-    if item.resumable == Some(true) {
+    if item.resume_ticks().is_some() {
         entries.push(ItemMenuAction::PlayFromStart);
     }
     entries.push(ItemMenuAction::PlayOn);
@@ -360,7 +360,12 @@ fn show(ui: &mut egui::Ui, item: &MediaItem, extra: &[ItemMenuAction]) {
     });
     menu_separator(ui);
     for action in menu_entries(item, extra) {
-        if menu_row(ui, label(action)).clicked() {
+        let text = if action == ItemMenuAction::Play && item.resume_ticks().is_some() {
+            ui_text(ids::PLAYBACK_BUTTON_RESUME)
+        } else {
+            label(action)
+        };
+        if menu_row(ui, text).clicked() {
             choose(ui, item, action, None);
             ui.close();
         }

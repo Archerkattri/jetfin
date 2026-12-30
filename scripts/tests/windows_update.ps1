@@ -78,6 +78,9 @@ try {
         }
     }
     Write-Output "PASS $cases Windows updater fixture cases"
+    # Negative fixture cases invoke the helper with non-zero exit codes; reset so callers
+    # (such as GitHub Actions' PowerShell step wrapper) do not see the last simulated error.
+    $global:LASTEXITCODE = 0
 } finally {
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
     if ((Test-Path -LiteralPath $fixture) -and

@@ -42,7 +42,8 @@ device-id
 !/packaging/fdroid/recipes/README.md
 !/packaging/snap/README.md
 !/packaging/stores/nix/README.md
-!/packaging/tizen-tv/README.md
+!/archive/README.md
+!/archive/tizen-tv/README.md
 !/README.md
 !/CHANGELOG.md
 !/PRIVACY.md

@@ -24,6 +24,7 @@ pub struct SeriesPresentationResponse {
     pub selected_season_id: Option<String>,
     /// The episode whose play button was pressed.
     pub activated_episode_id: Option<String>,
+    pub start_over: bool,
     /// The episode whose title was pressed, to open its page.
     pub opened_episode_id: Option<String>,
     /// The next bounded episode page requested by the viewer.
@@ -106,6 +107,7 @@ impl SeriesPresentation {
             .iter()
             .find(|season| self.selected_season_id.as_deref() == Some(season.id.as_str()));
         let mut activated_episode_id = None;
+        let mut start_over = false;
         let mut opened_episode_id = None;
         let mut requested_page_start_index = None;
         if let Some(season) = selected_season {
@@ -139,8 +141,9 @@ impl SeriesPresentation {
                         thumbnails.get(&episode.id),
                         self.hide_unwatched_spoilers,
                     ) {
-                        Some(EpisodeRowAction::Play) => {
+                        Some(EpisodeRowAction::Play { from_start }) => {
                             activated_episode_id = Some(episode.id.clone());
+                            start_over = from_start;
                         }
                         Some(EpisodeRowAction::Open) => {
                             opened_episode_id = Some(episode.id.clone());
@@ -175,6 +178,7 @@ impl SeriesPresentation {
         SeriesPresentationResponse {
             selected_season_id: self.selected_season_id.clone(),
             activated_episode_id,
+            start_over,
             opened_episode_id,
             requested_page_start_index,
         }
@@ -248,7 +252,7 @@ fn next_page_start_index(start_index: u32, episode_count: usize) -> Option<u32> 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EpisodeRowAction {
-    Play,
+    Play { from_start: bool },
     Open,
 }
 
@@ -271,6 +275,7 @@ fn episode_row(
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 let mut action = None;
+                let resume_ticks = super::item_resume_ticks(episode);
                 ui.horizontal(|ui| {
                     // The still is the play target, the way a media row reads at a glance.
                     let (rect, response) =
@@ -279,7 +284,11 @@ fn episode_row(
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             true,
-                            ui_text(ids::SERIES_EPISODE_PLAY),
+                            ui_text(if resume_ticks.is_some() {
+                                ids::PLAYBACK_BUTTON_RESUME
+                            } else {
+                                ids::SERIES_EPISODE_PLAY
+                            }),
                         )
                     });
                     match thumbnail {
@@ -326,7 +335,7 @@ fn episode_row(
                         Color32::WHITE,
                     );
                     if response.clicked() {
-                        action = Some(EpisodeRowAction::Play);
+                        action = Some(EpisodeRowAction::Play { from_start: false });
                     }
 
                     ui.add_space(4.0);
@@ -368,7 +377,7 @@ fn episode_row(
                                     ui.add(
                                         ProgressBar::new(progress)
                                             .desired_width(96.0)
-                                            .desired_height(6.0)
+                                            .desired_height(ui.spacing().interact_size.y)
                                             .show_percentage(),
                                     );
                                 } else if is_played(episode) {
@@ -399,6 +408,15 @@ fn episode_row(
                             };
                             text = text.size(12.5).color(colors.muted);
                             ui.add(egui::Label::new(text).truncate());
+                        }
+                        if resume_ticks.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(from_start) =
+                                    super::compact_play_buttons(ui, resume_ticks)
+                                {
+                                    action = Some(EpisodeRowAction::Play { from_start });
+                                }
+                            });
                         }
                     });
                 });
@@ -616,6 +634,24 @@ mod tests {
         });
         output.textures_delta.clear();
         assert_eq!(component.selected_season_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn partial_episode_offers_both_actions_even_below_one_percent() {
+        let episode = serde_json::from_value(json!({
+            "Id":"episode", "Name":"Pilot", "Type":"Episode",
+            "RunTimeTicks":45 * TICKS_PER_MINUTE,
+            "UserData":{"PlaybackPositionTicks":35_000_000}
+        }))
+        .unwrap();
+        let context = egui::Context::default();
+        let mut output = context.run_ui(RawInput::default(), |ui| {
+            super::episode_row(ui, &episode, None, false);
+        });
+        output.textures_delta.clear();
+        let labels = text_shapes(&output);
+        assert!(labels.iter().any(|label| label == "Resume at 00:00:03"));
+        assert!(labels.iter().any(|label| label == "Start over"));
     }
 
     #[test]
