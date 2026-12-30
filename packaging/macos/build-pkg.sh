@@ -59,10 +59,12 @@ INSTALL_LOCATION="/Applications"
 IDENTIFIER="org.kattri.JellyfinKattri"
 PKG_NAME="JellyfinKattri-$VERSION.pkg"
 
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "error: version '$VERSION' is not a plain numeric version such as 0.8.0" >&2
+if ! [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "error: version '$VERSION' is not a valid SemVer version such as 0.8.0 or 0.8.0-dev.1" >&2
   exit 2
 fi
+# pkgbuild/productbuild require numeric X.Y.Z; keep the full SemVer string in the filename.
+PKG_VERSION="${BASH_REMATCH[1]}"
 if [[ ! -d "$APP_PATH" ]]; then
   echo "error: '$APP_PATH' is not a directory; pass the .app bundle built by build-app.sh" >&2
   exit 1
@@ -129,7 +131,7 @@ echo "==> pkgbuild (install location $INSTALL_LOCATION)"
 pkgbuild \
   --root "$PAYLOAD_ROOT" \
   --identifier "$IDENTIFIER" \
-  --version "$VERSION" \
+  --version "$PKG_VERSION" \
   --install-location "$INSTALL_LOCATION" \
   --scripts "$SCRIPTS_DIR" \
   "$COMPONENT_PKG"
@@ -142,7 +144,7 @@ echo "==> productbuild $OUT"
 productbuild \
   --package "$COMPONENT_PKG" \
   --identifier "$IDENTIFIER" \
-  --version "$VERSION" \
+  --version "$PKG_VERSION" \
   "$OUT"
 
 if [[ ! -s "$OUT" ]]; then

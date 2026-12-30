@@ -35,7 +35,7 @@ objc2-foundation = { version = "=0.3.2", features = ["NSDictionary", "NSObject",
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
 # zbus is shared with the credential backend; keep its async-io runtime selection.
-zbus = { version = "=5.19.1", default-features = false, features = ["async-io"] }
+zbus = { version = "=5.19.2", default-features = false, features = ["async-io"] }
 async-channel = "=2.5.0"
 async-executor = "=1.14.1"
 async-io = "=2.6.0"

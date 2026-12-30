@@ -1,60 +1,64 @@
 <p align="center">
-  <img src="packaging/linux/icons/kattri.svg" width="96" height="96" alt="Jetfin logo">
+  <img src="packaging/linux/icons/kattri.svg" width="88" height="88" alt="Jetfin logo">
 </p>
 
 <h1 align="center">Jetfin</h1>
 
 <p align="center">
   <strong>Native Rust desktop &amp; TV client for Jellyfin.</strong><br>
-  No WebView. Hardware-accelerated <code>libmpv</code> playback.
+  Zero WebView. Hardware-accelerated <code>libmpv</code> playback. Built for speed.
 </p>
 
 <p align="center">
   <a href="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml"><img src="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License: GPL-3.0-only"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi"><img src="https://img.shields.io/badge/Download-Windows%20(x64)-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg"><img src="https://img.shields.io/badge/Download-macOS%20(Universal)-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage"><img src="https://img.shields.io/badge/Download-Linux%20(AppImage)-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk"><img src="https://img.shields.io/badge/Download-Android%20TV%20(ARM64%20APK)-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV ARM64 APK"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi"><img src="https://img.shields.io/badge/Windows-x64%20MSI-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows x64"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg"><img src="https://img.shields.io/badge/macOS-Universal%20DMG-111111?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Universal"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage"><img src="https://img.shields.io/badge/Linux-x64%20AppImage-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux AppImage"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk"><img src="https://img.shields.io/badge/Android%20TV-ARM64%20APK-3DDC84?style=for-the-badge&logo=android&logoColor=black" alt="Android TV ARM64 APK"></a>
 </p>
 
 <p align="center">
-  <a href="#install">All installers</a>
-  &middot; <a href="#channels">Stores and availability</a>
-  &middot; <a href="#tour">Screenshot tour</a>
+  <a href="#install">Stable</a>
+  &middot; <a href="#nightly">Dev / Nightly</a>
+  &middot; <a href="#channels">Stores</a>
+  &middot; <a href="#tour">Screenshots</a>
   &middot; <a href="#benchmarks">Benchmarks</a>
-  &middot; <a href="#showcase">Watch the showcase</a>
-  &middot; <a href="https://github.com/Archerkattri/jetfin/releases">Releases</a>
+  &middot; <a href="#showcase">80s Showcase</a>
+  &middot; <a href="https://github.com/Archerkattri/jetfin/releases">All Releases</a>
 </p>
-
-**[Download Jetfin 1.0.15](#install)** for Windows, macOS, Linux and Android TV. [This release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15) adds Surprise Me, cast details during playback and lower sign-in memory use on Linux and macOS.
 
 <p align="center">
   <img src="assets/screenshots/home.jpg" alt="Jetfin Home screen with rotating hero banner and synced ambient backdrop">
 </p>
 
+<p align="center">
+  <strong>Latest stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15"><code>v1.0.15</code></a> (Surprise Me, cast details, lower Linux/macOS sign-in memory) &middot;
+  <strong>Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2"><code>v1.0.16-dev.2</code></a> (release channels, instant Resume, fullscreen restore, 115 locales)
+</p>
+
 ---
 
 <a id="showcase"></a>
-## Jetfin in 80 seconds
+## Jetfin in 80 Seconds
 
-[Watch the 80-second showcase](assets/benchmark/jetfin-showcase.mp4?raw=true) for a tour of search, Surprise Me, Watch Together and player controls. The film uses Jetfin’s native interface with a fictional library. The [benchmarks](#benchmarks) start at 1:00 for launch time, 1:05 for idle memory and 1:10 for the December Windows comparison.
+[Watch the showcase](assets/benchmark/jetfin-showcase.mp4?raw=true) &mdash; search, Surprise Me, Watch Together, and player controls in Jetfin's native UI (fictional library). Benchmarks start at `1:00` (launch), `1:05` (idle memory), and `1:10` (December Windows comparison).
 
-## Why Jetfin
+## Highlights
 
-| Feature | What you get |
+| | |
 | --- | --- |
-| **Pure native UI** | Written in Rust with `egui` + OpenGL. Zero browser engine, zero Electron, zero WebView. |
-| **Synced ambient backdrop** | Home hero and ambient glow rotate in lockstep, follow mouse hover and TV D-pad focus across browse rows, and stay calm on settings and utility pages. |
-| **`libmpv` playback** | Hardware decoding policy, audio/subtitle track memory, subtitle styling, intro/credit skip, and a loopback relay so `libmpv` never sees your Jellyfin token. |
-| **Complete Jellyfin workflow** | Home hero, Movies, Series, Music queue, Collections, Playlists, Live TV guide, Watch Together (SyncPlay), Devices, Requests &amp; Manage, offline Downloads, and Search. |
-| **Desktop &amp; 10-foot TV** | Standard, Large, and TV interface sizes with full keyboard, mouse, and gamepad/D-pad navigation, plus Light, Dark, Warm Dark, and custom color themes. |
-| **Security first** | Zeroized secrets, redacted logs, remote HTTP refused unless explicitly opted in, and OS-isolated credential handling. |
+| **Pure native Rust** | Built with `egui` + OpenGL. No Electron, no Chromium, no WebView. |
+| **`libmpv` playback** | Hardware decoding, track memory, subtitle styling, intro/credit skip, and a loopback relay that keeps your Jellyfin token out of `libmpv`. |
+| **Synced ambient UI** | Hero and ambient glow rotate in lockstep and follow hover or D-pad focus across browse rows. |
+| **Full Jellyfin suite** | Movies, Series, Music queue, Collections, Playlists, Live TV guide, Watch Together (SyncPlay), Devices, Requests &amp; Manage, Downloads, and Search. |
+| **Desktop &amp; 10-foot TV** | Standard, Large, and TV scale with keyboard, mouse, and gamepad/D-pad controls plus Light, Dark, Warm Dark, and custom themes. |
+| **Security first** | Zeroized secrets, redacted logs, remote plain HTTP refused unless opted in, OS credential store. |
 
 ---
 
@@ -118,63 +122,43 @@
 <a id="benchmarks"></a>
 ## Benchmarks
 
-### Jetfin vs. Jellyfin Desktop
+[![Launch and memory comparisons against Jellyfin Desktop and Jellyfin Media Player](assets/benchmark/jetfin-vs-desktop.gif)](assets/benchmark/jetfin-vs-desktop.mp4)
 
-[![Animated launch and memory comparisons with Jellyfin Desktop on Windows and Linux and Jellyfin Media Player on macOS](assets/benchmark/jetfin-vs-desktop.gif)](assets/benchmark/jetfin-vs-desktop.mp4)
+**Windows x64 · Dec 27, 2026** (first window &amp; idle memory; not media start time; 5 runs after 1 warmup, 50 ms polling; Jetfin `0f58e00f` isolated profiles, Jellyfin Desktop `980c376c` reported video init warnings):
 
-**Windows x64 · December 27, 2026**. These figures measure the first window and idle memory. They do not measure how long a movie takes to start.
-
-| Metric | Jetfin test build | Jellyfin Desktop |
-|---|---:|---:|
-| First window handle | 77.8 ms | 2,224.3 ms |
-| Working set after 20 s | 118.0 MiB | 342.5 MiB |
-| Private memory after 20 s | 90.8 MiB | 289.2 MiB |
-
-Five measured launches per client followed one warmup. The harness polled every 50 ms and sampled the process tree. The optimized Jetfin build (`0f58e00f`) used isolated profiles. Jellyfin Desktop (`980c376c`) reported video initialization warnings. These conditions limit the comparison to this run.
+| Metric | Jetfin | Jellyfin Desktop |
+| --- | ---: | ---: |
+| First window handle | **77.8 ms** | 2,224.3 ms |
+| Working set (after 20 s) | **118.0 MiB** | 342.5 MiB |
+| Private memory (after 20 s) | **90.8 MiB** | 289.2 MiB |
 
 <details>
-<summary>November 2026 cross-platform comparisons shown in the video</summary>
+<summary>More benchmarks (Nov 2026 cross-platform, 1.0.15 sign-in, micro-benchmarks)</summary>
 
-Five measured runs followed one warmup. Windows and Linux used Jellyfin Desktop 2.0.0-dev. macOS used Jellyfin Media Player 1.12.0 with a different readiness signal. These measurements predate 1.0.15.
+**Nov 2026 cross-platform** (5 runs after 1 warmup; pre-1.0.15; Windows/Linux vs. Jellyfin Desktop 2.0.0-dev, macOS vs. Jellyfin Media Player 1.12.0 with a different readiness signal):
 
 | Platform | Metric | Jetfin | Official Jellyfin |
 | --- | --- | ---: | ---: |
-| **Windows x64** | Launch to first window | **57.4 ms** (`1` proc) | 5,418.5 ms (`2` procs) |
-| **Windows x64** | Idle memory (WS / Private) | **238.4 / 214.6 MiB** | 440.2 / 364.9 MiB |
-| **Linux x64** | Launch to first window | **39.2 ms** (`1` proc) | 577.5 ms (`8` procs) |
-| **Linux x64** | Idle RSS | **230.3 MiB** | 641.7 MiB |
-| **macOS ARM64** | Launch readiness | **73.5 ms** (`1` proc) | 721.2 ms (`2` procs) |
-| **macOS ARM64** | Idle RSS | **63.9 MiB** | 206.0 MiB |
+| **Windows x64** | Launch / Idle WS · Private | **57.4 ms** (`1` proc) / **238.4 · 214.6 MiB** | 5,418.5 ms (`2` procs) / 440.2 · 364.9 MiB |
+| **Linux x64** | Launch / Idle RSS | **39.2 ms** (`1` proc) / **230.3 MiB** | 577.5 ms (`8` procs) / 641.7 MiB |
+| **macOS ARM64** | Launch / Idle RSS | **73.5 ms** (`1` proc) / **63.9 MiB** | 721.2 ms (`2` procs) / 206.0 MiB |
 
-</details>
+**Jetfin 1.0.15 sign-in** (Dec 28, 2026; median after 1 warmup, disposable profiles; Linux release audio off, macOS universal native Apple Silicon, Windows debug with deferred player startup &amp; overlapping packaging checks; Linux video RSS stayed ~265 MiB, 265.3 → 265.0 MiB, window 305.3 → 315.9 ms):
 
-### Jetfin 1.0.15 sign-in measurements
-
-On December 28, 2026, the Linux build opened its window **55.3 ms sooner** and used **107.1 MiB less memory** at sign-in. On the Mac, memory fell by 5.7 MiB and launch time was nearly unchanged. Windows showed no clear gain between optimization passes.
-
-| Platform | Runs per build | First visible window, earlier → later | Memory at sign-in, earlier → later |
-|---|---:|---:|---:|
+| Platform | Runs | First visible window | Memory at sign-in |
+| --- | ---: | ---: | ---: |
 | Linux x64 · RTX 4060 | 8 | 295.2 → **240.0 ms** | 244.7 → **137.6 MiB** RSS |
 | macOS · Apple M3 | 5 | 180.2 → **180.3 ms** | 82.4 → **76.7 MiB** RSS |
-| Windows x64 · debug | 5 | 126.2 → **128.2 ms** | 113.7 → **115.0 MiB** working set |
+| Windows x64 · debug | 5 | 126.2 → **128.2 ms** | 113.7 → **115.0 MiB** WS |
 
-Each value is a median after one warmup per build with disposable profiles. Linux compared the initial and optimized release builds with audio disabled. macOS compared the previous package with the universal app running natively on Apple Silicon. Both Windows debug builds already deferred player startup. Packaging checks overlapped the first measured Windows launches.
-
-Compare builds within each row. Window visibility can precede readiness for input. These samples predate the seek-preview cache and decoder refactor. In three separate Linux video launches per build, median RSS stayed near 265 MiB (265.3 → 265.0 MiB) and the window appeared in 305.3 → 315.9 ms.
-
-<details>
-<summary>Artwork, audio filters and seek previews</summary>
-
-These tests isolate individual operations. Allocation counts describe calls to the allocator, so they do not predict the app's total memory use.
+**Isolated operations** (allocator calls do not predict total RSS; seek preview counts retained pixels under a 64 MiB budget; 3 server samples matched across 14,080,000 pixels):
 
 | Operation | Earlier | Later |
 | --- | ---: | ---: |
-| Draw a Windows row with 9 of 1,000 posters visible | 7,065 allocations/frame | 68 allocations/frame |
-| Find artwork for 9 of 1,000 loaded items on Linux | 2,077 allocations/call | 39 allocations/call |
-| Recheck unchanged equalizer settings on Linux | 31 allocations/call | 0 allocations/call |
-| Keep 3,200 × 1,800 seek previews after visiting four sheets | 87.89 MiB | 43.95 MiB |
-
-The row test used 100 measured frames after 10 warmups. The Linux release harness alternated six pairs. The preview figure counts retained pixel data only. A 64 MiB budget now fits two sheets of that size, so revisiting a distant scene may require a new fetch. Three real-server samples matched the original decoder across 14,080,000 pixels.
+| Draw Windows row (9 of 1,000 posters visible, 100 frames) | 7,065 allocs/frame | **68 allocs/frame** |
+| Find artwork (9 of 1,000 loaded items, Linux, 6 pairs) | 2,077 allocs/call | **39 allocs/call** |
+| Recheck unchanged equalizer settings (Linux) | 31 allocs/call | **0 allocs/call** |
+| Retain 3,200×1,800 seek previews (4 sheets) | 87.89 MiB | **43.95 MiB** |
 
 </details>
 
@@ -183,102 +167,101 @@ The row test used 100 measured frames after 10 warmups. The Linux release harnes
 <a id="install"></a>
 ## Install
 
-### Install with a package manager
-
-**Windows (Scoop)** &mdash; dedicated bucket [`Archerkattri/scoop-jetfin`](https://github.com/Archerkattri/scoop-jetfin) (x64 &amp; ARM64):
+### Package Managers
 
 ```powershell
+# Windows — Scoop (x64 & ARM64, v1.0.15)
 scoop bucket add jetfin https://github.com/Archerkattri/scoop-jetfin
 scoop install jetfin/jetfin
+
+# Windows — Chocolatey (v1.0.14 approved; v1.0.15 pending moderation)
+choco install jetfin
 ```
 
-**macOS (Homebrew Cask)** &mdash; dedicated tap [`Archerkattri/homebrew-jetfin`](https://github.com/Archerkattri/homebrew-jetfin) (universal):
-
 ```sh
+# macOS — Homebrew Cask (Universal, v1.0.15)
 brew install --cask archerkattri/jetfin/jetfin
 ```
 
-### Direct Downloads (`v1.0.15`, latest stable release)
+### Stable Downloads (`v1.0.15`)
 
-Each installer, APK and portable archive includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
+Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (SmartScreen warning expected); macOS DMGs are **ad-hoc signed** (not notarized).
 
-> **Stable vs. Dev / Nightly release channels:**
-> - **Stable** (default): tested releases published as GitHub **Latest** (for example `v1.0.15`). Stable installs never offer pre-release builds automatically.
-> - **Dev / Nightly** (opt-in): early pre-release builds marked **Pre-release** on [GitHub Releases](https://github.com/Archerkattri/jetfin/releases) (for example `v1.0.16-dev.1`). Switch anytime in **Settings → General → Updates → Release channel** (`Stable` or `Dev / Nightly`), or pass `-Channel nightly` to `scripts/update-jetfin.ps1`.
->
-> **Updating from 1.0.12 or 1.0.13?** Run a 1.0.15 installer once to restore in-app updates. You can then use **Update now** in the banner or check for updates under **Settings → General → Updates** or **Settings → About → Updates**.
->
-> Or run the one-time Windows updater from PowerShell — it downloads the latest MSI, verifies its SHA-256, and launches the installer:
+| Platform | Downloads |
+| --- | --- |
+| **Windows x64** | [MSI](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64-portable.zip) |
+| **Windows ARM64** | [MSI](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64-portable.zip) |
+| **Windows Universal** | [MSI (x64 + ARM64)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-universal.msi) |
+| **macOS Universal** | [DMG](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg) &middot; [PKG](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15.pkg) |
+| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri_1.0.15-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-linux.run) |
+| **Android TV / Fire OS** | [ARM64 APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) ([SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk.sha256)) &middot; [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) ([SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk.sha256)) |
+
+> **Updating from 1.0.12 or 1.0.13?** Install `1.0.15` once to restore in-app updates (**Update now** banner or **Settings → General / About → Updates**), or run:
 > ```powershell
 > Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Archerkattri/jetfin/rust-main/scripts/update-jetfin.ps1" -OutFile "$env:TEMP\update-jetfin.ps1"
 > powershell -ExecutionPolicy Bypass -File "$env:TEMP\update-jetfin.ps1"
 > ```
 
-| Platform | Packages |
+<a id="nightly"></a>
+### Dev / Nightly Downloads (`v1.0.16-dev.2`, pre-release)
+
+Stable is the default channel and never offers pre-releases automatically. To test early builds, switch **Settings → General → Updates → Release channel** to **Dev / Nightly**, pass `-Channel nightly` to `scripts/update-jetfin.ps1`, or download from the [latest pre-release page](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2).
+
+| Platform | Pre-release Builds |
 | --- | --- |
-| **Windows x64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-x64-portable.zip) |
-| **Windows ARM64** | [Installer (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64.msi) &middot; [Portable (.zip)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-arm64-portable.zip) |
-| **Windows Universal** | [Universal (.msi)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-universal.msi) |
-| **macOS (Universal)** | [Disk Image (.dmg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-macos-universal.dmg) &middot; [Installer (.pkg)](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15.pkg) |
-| **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri_1.0.15-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-linux.run) |
-| **Android TV / Fire OS (ARM64)** | [Signed APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk.sha256) |
-| **Android TV / Fire OS (Universal ARM64 + ARMv7)** | [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) &middot; [SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk.sha256) |
+| **All pre-releases** | [GitHub Pre-release `v1.0.16-dev.2`](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2) *(installers attached after CI builds finish)* |
+| **Windows (CLI updater)** | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\update-jetfin.ps1" -Channel nightly` |
+| **Android TV / Fire OS** | Stable-only for owner-signed production APKs; see [packaging/android-tv/README.md](packaging/android-tv/README.md) |
 
 <a id="channels"></a>
-### Stores and availability
+### Stores &amp; Availability
 
-Checked December 28, 2026. [GitHub Releases](https://github.com/Archerkattri/jetfin/releases/latest) is the source for stable downloads and SHA-256 checksums. Store reviews run independently.
+*Checked Dec 30, 2026.* [GitHub Releases](https://github.com/Archerkattri/jetfin/releases/latest) is the canonical source for stable downloads and checksums.
 
-| Where to get Jetfin | Availability |
+| Channel | Status |
 | --- | --- |
-| [Scoop](https://github.com/Archerkattri/scoop-jetfin) · Windows | **Available** in our bucket for x64 and ARM64. |
-| [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) · macOS | **Available** in our tap for Apple Silicon and Intel. |
-| [AppImageHub](https://appimage.github.io/Jetfin/) · Linux | **Listed**. Download the x64 AppImage from GitHub. |
-| Flatpak · Linux | **Direct download**. Run `flatpak install --user ./kattri-1.0.15-linux-x64.flatpak` from your download folder. No Flathub listing. |
-| Android TV and Fire OS | **Direct download**. Use the signed APK above or track releases with Obtainium. |
-| [Chocolatey](https://community.chocolatey.org/packages/jetfin/1.0.14) · Windows | Awaiting moderation. Use the MSI or Scoop while the package is under review. |
-| [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) · Windows | Submission open for `Archerkattri.Jetfin` `1.0.15`. |
-| [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) · Android TV | Inclusion request open. |
-| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) · Fire TV | Last reported in review. Public availability unconfirmed. |
-| [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) | Local packaging recipes only. Snap and Nix builds were checked in CI. |
-| [F-Droid](packaging/fdroid/README.md) · Google Play TV | Offline build recipe in progress for F-Droid. No Play Store release. |
+| [Scoop](https://github.com/Archerkattri/scoop-jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.15`) |
+| [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) (macOS Universal) | **Available** (`1.0.15`) |
+| [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.14` approved; [`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15) submitted, pending moderation) |
+| [AppImageHub](https://appimage.github.io/Jetfin/) (Linux x64) | **Listed** (links to GitHub AppImage) |
+| Flatpak (Linux x64) | **Direct download** (`flatpak install --user ./kattri-1.0.15-linux-x64.flatpak`); no Flathub listing |
+| Android TV / Fire OS | **Direct download** or **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
+| [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) (Windows) | **PR open** (`Archerkattri.Jetfin` `1.0.15`) |
+| [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) (Android TV) | **Inclusion request open** |
+| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) (Fire TV) | **In review** (public availability unconfirmed) |
+| [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) · [F-Droid](packaging/fdroid/README.md) | **Recipes only** (Snap/Nix checked in CI; F-Droid offline recipe WIP; no Play Store release) |
 
-### TV Platforms
+<details>
+<summary>Android TV / Fire TV details &amp; checksums</summary>
 
-- **Android TV / Fire TV (sideload):** runs the same native Rust/`egui` client and `libmpv` playback engine with 10-foot zoom, on-screen TV keyboard, and D-pad focus navigation. Download [`Jetfin-TV-1.0.15-arm64-v8a.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) (owner-signed `arm64-v8a`, API 28+, target API 34; SHA-256 `3352ea9a67804c4d11b090fa49d722ef929f1386a8e2f8044631f7dce94e07b8`) or the [`Jetfin-TV-1.0.15-universal.apk`](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) (owner-signed `arm64-v8a` + `armeabi-v7a` for 32-bit Fire TV hardware; SHA-256 `24d016ef0267e2d706ac33909653d31f263578ac85059db8ce88700914842e4d`). For automatic updates via **Obtainium**, add `https://github.com/Archerkattri/jetfin` with asset filter `^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` (or `^Jetfin-TV-[0-9.]+-universal\.apk$` on 32-bit devices). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
+Runs the shared Rust/`egui` client + `libmpv` with 10-foot zoom, on-screen TV keyboard, and D-pad navigation (API 28+, target API 34). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
 
-Jetfin development is limited to platforms that run the shared Rust client.
-The Roku channel and Samsung Tizen probe are [archived](archive/README.md).
+- **ARM64 (`arm64-v8a`):** SHA-256 `3352ea9a67804c4d11b090fa49d722ef929f1386a8e2f8044631f7dce94e07b8`
+- **Universal (`arm64-v8a` + `armeabi-v7a`):** SHA-256 `24d016ef0267e2d706ac33909653d31f263578ac85059db8ce88700914842e4d`
+
+Active development covers Rust-native targets only. Roku and Samsung Tizen are [archived](archive/README.md).
+
+</details>
 
 ---
 
-## Build from source
+## Build from Source
 
-The desktop and Android TV downloads come from [`v1.0.15`](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15) at [`d235dd6`](https://github.com/Archerkattri/jetfin/commit/d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08). Build with Rust 1.99.1 as pinned in `rust-toolchain.toml`.
+Stable `v1.0.15` was built from [`d235dd6`](https://github.com/Archerkattri/jetfin/commit/d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08) with Rust `1.99.1` (`rust-toolchain.toml`).
 
 ```sh
 cargo test --workspace --locked
 cargo run -p egui-gl-host-proof --bin jellyfin-kattri
 ```
 
-For a quick local pass, run `python scripts/test_changed.py --dry-run` to preview
-the Cargo command, then omit `--dry-run` to run it. The default compares staged,
-unstaged and untracked files with HEAD. Use `--base origin/rust-main` to include
-branch changes. Only Rust edits under package `src/` and `tests/` select individual
-packages. Other changes or an empty diff select the full workspace. This fast pass
-does not cover downstream packages. Keep the full workspace gate before merging.
+For quick iteration, run `python scripts/test_changed.py` (`--dry-run` to preview, `--base origin/rust-main` for branch diffs); keep the full workspace gate before merging.
 
 ---
 
-## Screenshot Artwork Attribution
+## Artwork Attribution &amp; License
 
-Product screenshots are captured against a disposable local loopback showcase server using public Creative Commons and Public Domain cinema artwork — no private server data is used:
+Screenshots use a disposable local showcase server with CC-BY / Public Domain films (no private server data):
+*Sintel*, *Cosmos Laundromat*, *Tears of Steel*, *Big Buck Bunny*, *Spring*, *Sprite Fright* (&copy; Blender Foundation / Blender Studio, CC-BY);
+*Metropolis* (1927), *Night of the Living Dead* (1968), *The General* (1926), *Nosferatu* (1922), *Charade* (1963) (Public Domain).
 
-- *Sintel*, *Cosmos Laundromat*, *Tears of Steel*, *Big Buck Bunny*, *Spring*, and *Sprite Fright* &copy; Blender Foundation / Blender Studio (CC-BY).
-- *Metropolis* (1927), *Night of the Living Dead* (1968), *The General* (1926), *Nosferatu* (1922), and *Charade* (1963) &mdash; Public Domain.
-
-## Privacy, Security &amp; License
-
-- [Privacy Policy](PRIVACY.md)
-- [Security Policy](SECURITY.md)
-- `GPL-3.0-only` &mdash; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Jetfin is an independent client and is not affiliated with the Jellyfin project.
+[Privacy Policy](PRIVACY.md) &middot; [Security Policy](SECURITY.md) &middot; `GPL-3.0-only` ([LICENSE](LICENSE), [NOTICE](NOTICE)). Independent client, not affiliated with the Jellyfin project.
