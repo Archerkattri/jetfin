@@ -174,7 +174,7 @@
 scoop bucket add jetfin https://github.com/Archerkattri/scoop-jetfin
 scoop install jetfin/jetfin
 
-# Windows — Chocolatey (v1.0.14 approved; v1.0.15 pending moderation)
+# Windows — Chocolatey (x64 & ARM64, v1.0.15)
 choco install jetfin
 ```
 
@@ -203,15 +203,11 @@ Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (Smar
 > ```
 
 <a id="nightly"></a>
-### Dev / Nightly Downloads (`v1.0.16-dev.2`, pre-release)
+### Dev / Nightly Downloads
 
-Stable is the default channel and never offers pre-releases automatically. To test early builds, switch **Settings → General → Updates → Release channel** to **Dev / Nightly**, pass `-Channel nightly` to `scripts/update-jetfin.ps1`, or download from the [latest pre-release page](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2).
+[**v1.0.16-dev.2**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2) is available as [source code](https://github.com/Archerkattri/jetfin/archive/refs/tags/v1.0.16-dev.2.zip) only. For ready-to-install builds, use [Stable](#install).
 
-| Platform | Pre-release Builds |
-| --- | --- |
-| **All pre-releases** | [GitHub Pre-release `v1.0.16-dev.2`](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2) *(installers attached after CI builds finish)* |
-| **Windows (CLI updater)** | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\update-jetfin.ps1" -Channel nightly` |
-| **Android TV / Fire OS** | Stable-only for owner-signed production APKs; see [packaging/android-tv/README.md](packaging/android-tv/README.md) |
+Stable is the default. Starting with `1.0.16-dev.1`, choose **Settings → General → Updates → Release channel → Dev / Nightly** to see pre-releases. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
 
 <a id="channels"></a>
 ### Stores &amp; Availability
@@ -222,7 +218,7 @@ Stable is the default channel and never offers pre-releases automatically. To te
 | --- | --- |
 | [Scoop](https://github.com/Archerkattri/scoop-jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.15`) |
 | [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) (macOS Universal) | **Available** (`1.0.15`) |
-| [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.14` approved; [`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15) submitted, pending moderation) |
+| [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Approved** ([`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15)) |
 | [AppImageHub](https://appimage.github.io/Jetfin/) (Linux x64) | **Listed** (links to GitHub AppImage) |
 | Flatpak (Linux x64) | **Direct download** (`flatpak install --user ./kattri-1.0.15-linux-x64.flatpak`); no Flathub listing |
 | Android TV / Fire OS | **Direct download** or **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
