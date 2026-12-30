@@ -68,6 +68,7 @@ pub mod subtitles;
 pub mod sync_fanout;
 pub mod syncplay;
 pub mod syncplay_membership;
+pub mod timed_text;
 pub mod volume;
 pub mod window_state;
 

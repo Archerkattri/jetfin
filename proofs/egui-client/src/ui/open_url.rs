@@ -59,10 +59,6 @@ struct DialogAction {
 /// AccessKit pass, but the widgets themselves are unchanged.
 fn dialog_body(ui: &mut egui::Ui, open: &mut OpenUrlState) -> DialogAction {
     let mut action = DialogAction::default();
-    // At a high interface scale the viewport shrinks in points; cap the field row to the
-    // screen so the dialog stays usable instead of running off the edge.
-    let available = (ui.ctx().content_rect().width() - 24.0).max(240.0);
-    ui.set_min_width(420.0_f32.min(available));
     ui.label(ui_text(ids::OPEN_URL_NOTE));
     ui.add_space(8.0);
     let field = ui.add(
@@ -84,16 +80,28 @@ fn dialog_body(ui: &mut egui::Ui, open: &mut OpenUrlState) -> DialogAction {
     if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
         action.submit = true;
     }
+    let colors = crate::theme::active_palette();
     if let Some(error) = open.error {
         ui.add_space(6.0);
-        ui.label(RichText::new(error.to_string()).color(crate::theme::active_palette().danger));
+        ui.label(RichText::new(error.to_string()).color(colors.danger));
     }
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
-        if ui.button(ui_text(ids::OPEN_URL_PLAY)).clicked() {
+        if ui
+            .add(super::dialog::primary(ui_text(ids::OPEN_URL_PLAY)))
+            .clicked()
+        {
             action.submit = true;
         }
-        if ui.button(ui_text(ids::OPEN_URL_CANCEL)).clicked() {
+        if ui
+            .add(
+                egui::Button::new(ui_text(ids::OPEN_URL_CANCEL))
+                    .fill(colors.inset())
+                    .stroke(colors.rim())
+                    .corner_radius(crate::theme::corner_radius(crate::theme::RADIUS_CONTROL)),
+            )
+            .clicked()
+        {
             action.cancelled = true;
         }
     });
@@ -106,15 +114,18 @@ pub(crate) fn show(ctx: &Context, state: &mut Option<OpenUrlState>) -> Option<St
     let open = state.as_mut()?;
     let mut accepted = None;
     let mut action = DialogAction::default();
-    egui::Window::new(ui_text(ids::OPEN_URL_TITLE))
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .collapsible(false)
-        .resizable(false)
-        .show(ctx, |ui| {
+    let visible = super::dialog::show(
+        ctx,
+        "open-stream-address",
+        ui_text(ids::OPEN_URL_TITLE),
+        440.0,
+        |ui| {
             action = dialog_body(ui, open);
-        });
-    if ctx.input(|input| input.key_pressed(Key::Escape)) {
-        action.cancelled = true;
+        },
+    );
+    if !visible {
+        *state = None;
+        return None;
     }
     if action.submit
         && let Ok(url) = open.submit()

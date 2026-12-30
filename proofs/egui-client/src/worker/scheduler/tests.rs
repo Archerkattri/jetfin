@@ -1113,6 +1113,7 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
         (
             18,
             WorkerCommand::GetAdjacentEpisodes {
+                canon: false,
                 request_id: 18,
                 epoch,
                 series_id: "series".into(),
@@ -1155,6 +1156,7 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
         (
             23,
             WorkerCommand::GetSeriesNextUp {
+                canon: false,
                 request_id: 23,
                 series_id: "series".into(),
             },
@@ -1282,6 +1284,23 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
             },
         ),
         (
+            TRANSCRIPT_KEY,
+            WorkerCommand::ReadTranscript {
+                request_id: 45,
+                epoch,
+                item_id: "source".into(),
+                stream: jellyfin_api::ItemSubtitleStream {
+                    media_source_id: "ms".into(),
+                    index: 2,
+                    codec: "srt".into(),
+                    language: Some("en".into()),
+                    title: None,
+                    is_external: true,
+                    is_text: true,
+                },
+            },
+        ),
+        (
             MEDIA_REQUESTS_READ_KEY,
             WorkerCommand::MediaRequests {
                 command: MediaRequestsCommand::LoadDiscover {
@@ -1403,6 +1422,7 @@ fn command_name(command: &WorkerCommand) -> &'static str {
         WorkerCommand::ListSeasonSiblings { .. } => "ListSeasonSiblings",
         WorkerCommand::ListExtras { .. } => "ListExtras",
         WorkerCommand::GetLyrics { .. } => "GetLyrics",
+        WorkerCommand::ReadTranscript { .. } => "ReadTranscript",
         WorkerCommand::ListMediaSegments { .. } => "ListMediaSegments",
         WorkerCommand::GetSeriesNextUp { .. } => "GetSeriesNextUp",
         WorkerCommand::ListGenres { .. } => "ListGenres",

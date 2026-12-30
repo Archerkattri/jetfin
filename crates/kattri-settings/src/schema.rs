@@ -1715,6 +1715,8 @@ pub struct PlaybackSettings {
     pub resume_rewind_seconds: u32,
     /// When an episode ends, start the next episode of the series.
     pub auto_play_next_episode: bool,
+    /// Skip explicitly tagged filler in series navigation, leaving manual playback available.
+    pub anime_canon_mode: bool,
     /// Legacy `video.external_player`: hand video off to an external player.
     pub external_player: bool,
     /// Which external program to start. `Custom` requires a path.
@@ -1743,14 +1745,15 @@ impl Default for PlaybackSettings {
             cache_mb: 32,
             demuxer_backbuffer_mb: 32,
             demuxer_readahead_secs: 5,
-            skip_intro: false,
-            skip_outro: false,
-            show_extra_skip_buttons: false,
+            skip_intro: true,
+            skip_outro: true,
+            show_extra_skip_buttons: true,
             auto_skip_intro: false,
             auto_skip_outro: false,
             outro_delay_ms: 0,
             resume_rewind_seconds: 0,
             auto_play_next_episode: true,
+            anime_canon_mode: false,
             external_player: false,
             external_player_kind: ExternalPlayerKind::Mpv,
             external_player_path: None,

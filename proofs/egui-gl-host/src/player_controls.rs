@@ -98,6 +98,8 @@ pub struct PlayerControlsView<'a> {
     pub aspect_label: &'a str,
     /// Whether the current source permits seeking.
     pub seek_enabled: bool,
+    /// The theater hosts its own persistent skip pill outside the fading toolbar.
+    pub floating_skip: bool,
     /// Whether there is a loaded item the Stop control can stop.
     pub stop_enabled: bool,
     /// Whether Previous has somewhere to go: the music queue, or an earlier episode.
@@ -820,6 +822,8 @@ pub enum TopChromeAction {
     None,
     /// Leave the video, as the old Back pill did.
     Back,
+    Dialogue,
+    ManualSkip(Duration),
     /// Open or toggle the compact media-info overlay.
     MediaInfo,
 }
@@ -941,14 +945,16 @@ pub fn draw_pip_overlay(
 /// Draw the top overlay: a back chevron, the title block, and the compact Media info action. The
 /// host paints [`paint_top_scrim`] behind this, and the whole row hides with the bottom controls.
 pub fn draw_top_chrome_outcome(ui: &mut egui::Ui, view: TopChromeView<'_>) -> TopChromeOutcome {
-    draw_top_chrome_with_chapters(ui, view, &[], Duration::ZERO)
+    draw_top_chrome_with_chapters(ui, view, &[], Duration::ZERO, None, false)
 }
 
 pub fn draw_top_chrome_with_chapters(
     ui: &mut egui::Ui,
     view: TopChromeView<'_>,
-    _chapters: &[ChapterChoice],
-    _position: Duration,
+    chapters: &[ChapterChoice],
+    position: Duration,
+    duration: Option<Duration>,
+    dialogue_available: bool,
 ) -> TopChromeOutcome {
     let _ = view.media_info_open;
     let opacity = view.opacity.clamp(0.0, 1.0);
@@ -973,7 +979,13 @@ pub fn draw_top_chrome_with_chapters(
                     }
                     ui.add_space(10.0);
                     let right_reserve = if view.show_media_info {
-                        ICON_BUTTON + 10.0
+                        ICON_BUTTON
+                            + 10.0
+                            + if duration.is_some() {
+                                if dialogue_available { 185.0 } else { 65.0 }
+                            } else {
+                                0.0
+                            }
                     } else {
                         0.0
                     };
@@ -1037,6 +1049,40 @@ pub fn draw_top_chrome_with_chapters(
                             media_info_rect = media_info.rect;
                             if media_info.clicked() {
                                 action = TopChromeAction::MediaInfo;
+                            }
+                            if let Some(duration) = duration {
+                                ui.scope(|ui| {
+                                    ui.set_opacity(opacity);
+                                    ui.menu_button("Skip", |ui| {
+                                        ui.label("Manual jumps");
+                                        if let Some(next) = chapters
+                                            .iter()
+                                            .find(|c| c.time > position && c.time < duration)
+                                            && ui.button("Next chapter").clicked()
+                                        {
+                                            action = TopChromeAction::ManualSkip(next.time);
+                                            ui.close();
+                                        }
+                                        for (label, target) in manual_skips(position, duration) {
+                                            if target > position
+                                                && target < duration
+                                                && ui.button(label).clicked()
+                                            {
+                                                action = TopChromeAction::ManualSkip(target);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                                if dialogue_available
+                                    && overlay_button_styled(ui, "Dialogue", false, true, opacity)
+                                        .on_hover_text(
+                                            "Search dialogue or start an interactive story",
+                                        )
+                                        .clicked()
+                                {
+                                    action = TopChromeAction::Dialogue;
+                                }
                             }
                         });
                     }
@@ -1332,9 +1378,11 @@ fn draw_controls(
                 decision.seek_to_ticks,
             )));
         } else {
-            offered = controls
-                .skipper
-                .button(position, duration, &controls.settings);
+            if !view.floating_skip {
+                offered = controls
+                    .skipper
+                    .button(position, duration, &controls.settings);
+            }
             undo_skip = controls.skipper.auto_skip_undo(position);
         }
     }
@@ -2819,7 +2867,7 @@ pub(crate) fn overlay_button_styled(
 
 /// A white pill for the skip action. It is the only filled label on the row, and it is the one
 /// action that must never be missed.
-fn labeled_button(
+pub(super) fn labeled_button(
     ui: &mut egui::Ui,
     label: &str,
     accessible_name: &str,
@@ -3178,10 +3226,31 @@ fn focus_ring_with_color(
     }
 }
 
-fn skip_label(kind: SegmentKind) -> &'static str {
+fn manual_skips(position: Duration, duration: Duration) -> [(&'static str, Duration); 4] {
+    [
+        (
+            "Recap  +30 s",
+            position.saturating_add(Duration::from_secs(30)),
+        ),
+        (
+            "Intro  +90 s",
+            position.saturating_add(Duration::from_secs(90)),
+        ),
+        (
+            "Outro  +60 s",
+            position.saturating_add(Duration::from_secs(60)),
+        ),
+        (
+            "Credits  ·  Jump to end",
+            duration.saturating_sub(Duration::from_millis(500)),
+        ),
+    ]
+}
+
+pub(crate) fn skip_label(kind: SegmentKind) -> &'static str {
     match kind {
         SegmentKind::Intro => "Skip intro",
-        SegmentKind::Outro => "Skip outro",
+        SegmentKind::Outro => "Skip outro / credits",
         SegmentKind::Recap => "Skip recap",
         SegmentKind::Preview => "Skip preview",
         SegmentKind::Commercial => "Skip ad",
@@ -3455,6 +3524,7 @@ mod tests {
             speed_enabled: true,
             aspect_label: "Normal",
             seek_enabled: true,
+            floating_skip: false,
             stop_enabled: true,
             seek_step_seconds: 10,
             previous_track_enabled: true,
@@ -4974,6 +5044,7 @@ mod tests {
     #[test]
     fn playback_settings_map_to_the_skip_model() {
         let playback = PlaybackSettings {
+            skip_intro: false,
             skip_outro: true,
             auto_skip_outro: true,
             outro_delay_ms: 5_000,
@@ -4984,11 +5055,12 @@ mod tests {
         assert!(settings.auto_skips(SegmentKind::Outro));
         assert!(!settings.shows_button(SegmentKind::Intro));
         assert_eq!(settings.outro_delay_ms(), 5_000);
-        assert!(
-            !skip_settings(&PlaybackSettings::default())
-                .expect("defaults are valid")
-                .fetch_needed()
-        );
+        let defaults = skip_settings(&PlaybackSettings::default()).expect("defaults are valid");
+        assert!(defaults.shows_button(SegmentKind::Intro));
+        assert!(defaults.shows_button(SegmentKind::Outro));
+        assert!(defaults.fetch_needed());
+        assert!(!defaults.auto_skips(SegmentKind::Intro));
+        assert!(!defaults.auto_skips(SegmentKind::Outro));
 
         let too_late = PlaybackSettings {
             outro_delay_ms: 60_001,

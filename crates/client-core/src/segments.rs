@@ -334,6 +334,10 @@ impl SegmentSkipper {
         self.item_id.as_deref()
     }
 
+    pub fn has_kind(&self, kind: SegmentKind) -> bool {
+        self.segments.iter().any(|s| s.kind == kind)
+    }
+
     /// Start of the final server-marked outro that begins before playback ends.
     pub fn final_outro_start(&self, duration_ticks: u64) -> Option<u64> {
         self.segments

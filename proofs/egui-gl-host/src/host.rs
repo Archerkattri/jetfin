@@ -70,6 +70,7 @@ mod media_info_panel;
 mod mpv_host;
 mod os_media_controls;
 mod player_controls;
+mod skip_overlay;
 use launch_intent::parse_host_args;
 mod player_icons;
 mod report_handoff;
@@ -1265,7 +1266,10 @@ impl<'session> GlHost<'session> {
         // control, such as a button in the player details panel, keeps them working.
         let typing = self.egui.text_edit_focused();
         let popup_open = egui::Popup::is_any_open(&self.egui);
-        let shortcuts_enabled = playback_shortcuts_enabled(typing, popup_open);
+        let shortcuts_enabled =
+            playback_shortcuts_enabled(typing, popup_open)
+            && !self.kattri_app.dialogue_open()
+            && !self.kattri_app.subtitle_search_open();
         let playback_keys = if shortcuts_enabled {
             mpv_host::playback_key_actions(&input.events)
         } else {
@@ -1516,6 +1520,32 @@ impl<'session> GlHost<'session> {
         let subtitle_track_options = chrome_present
             .then(|| self.mpv.track_menu_options(TrackMenuKind::Subtitle))
             .flatten();
+        let chapter_skip = controls_duration.and_then(|duration| {
+            let embedded = skip_overlay::chapter(
+                controls_snapshot
+                    .chapters
+                    .iter()
+                    .map(|c| (c.time, c.title.as_str())),
+                controls_position,
+                duration,
+            );
+            embedded.or_else(|| {
+                let id = playing_item_id.as_deref()?;
+                skip_overlay::chapter(
+                    self.kattri_app
+                        .cached_playback_chapters(id)
+                        .iter()
+                        .filter_map(|c| {
+                            Some((
+                                Duration::from_nanos(c.start_position_ticks?.checked_mul(100)?),
+                                c.name.as_deref().unwrap_or(""),
+                            ))
+                        }),
+                    controls_position,
+                    duration,
+                )
+            })
+        });
         let controls_chapters = if chrome_present && controls_snapshot.chapters.is_empty() {
             let mut chapters: Vec<_> = self
                 .mpv
@@ -1606,9 +1636,13 @@ impl<'session> GlHost<'session> {
         // Off when no skip switch is on or the outro delay is invalid (M2-08). The per-show
         // override for the playing item is applied here, so the OSD and auto-skip agree; an
         // item the app does not know (a direct stream address) keeps the global model.
-        let skip_settings = match playing_item_id.as_deref() {
-            Some(item_id) => self.kattri_app.skip_settings_for_item(item_id),
-            None => player_controls::skip_settings(self.kattri_app.playback_settings()).ok(),
+        let skip_settings = if self.kattri_app.story_active() {
+            None
+        } else {
+            match playing_item_id.as_deref() {
+                Some(item_id) => self.kattri_app.skip_settings_for_item(item_id),
+                None => player_controls::skip_settings(self.kattri_app.playback_settings()).ok(),
+            }
         };
         let media_info = self.mpv.media_info_view();
         let secondary_choices = if chrome_present {
@@ -1775,6 +1809,10 @@ impl<'session> GlHost<'session> {
                 // Service the worker without laying out a hidden catalog, changing its focus,
                 // or running catalog actions against player input.
                 kattri_app.update_background(root.ctx());
+                // Resolve Escape against the layers that owned input at frame start.
+                // A dialog may close itself during drawing and must never expose the
+                // same keypress to playback or the next dialog underneath.
+                let dialog_open = kattri_app.dialogue_open() || kattri_app.subtitle_search_open();
                 kattri_app.show_subtitle_search(root.ctx());
                 let typing = root.egui_wants_keyboard_input();
                 let escape_pressed = root.input(|input| input.key_pressed(egui::Key::Escape));
@@ -1782,13 +1820,10 @@ impl<'session> GlHost<'session> {
                     root.ctx(),
                     escape_pressed,
                     typing,
-                    kattri_app.subtitle_search_open(),
+                    dialog_open,
                     mpv.media_info_open(),
                 ) {
-                    TheaterEscapeAction::ClosePopup => {}
-                    TheaterEscapeAction::CloseSubtitleSearch => {
-                        kattri_app.dismiss_subtitle_search();
-                    }
+                    TheaterEscapeAction::ClosePopup | TheaterEscapeAction::DialogOwnsEscape => {}
                     TheaterEscapeAction::CloseMediaInfo => mpv.close_media_info(),
                     TheaterEscapeAction::StopPlayback => {
                         if pip_active {
@@ -1971,7 +2006,7 @@ impl<'session> GlHost<'session> {
                             center_play_clicked,
                             popup_open_now || popup_was_open,
                             mpv.media_info_open(),
-                            kattri_app.subtitle_search_open(),
+                            kattri_app.subtitle_search_open() || kattri_app.dialogue_open(),
                         ) && mpv.has_video_track() == Some(true);
                         if video_clicked || center_play_clicked {
                             if mpv.live_stream_active() {
@@ -2020,6 +2055,10 @@ impl<'session> GlHost<'session> {
                                                 &[]
                                             },
                                             osd.position,
+                                            osd.duration.filter(|d| {
+                                                !d.is_zero() && !mpv.live_stream_active()
+                                            }),
+                                            playing_item_id.is_some(),
                                         );
                                     top_media_info_hot = top_outcome.media_info_hot;
                                     match top_outcome.action {
@@ -2028,6 +2067,14 @@ impl<'session> GlHost<'session> {
                                             if playback_preparing {
                                                 kattri_app.cancel_playback_preparation();
                                             }
+                                        }
+                                        player_controls::TopChromeAction::Dialogue => {
+                                            if let Some(id) = playing_item_id.as_deref() {
+                                                kattri_app.open_dialogue(id);
+                                            }
+                                        }
+                                        player_controls::TopChromeAction::ManualSkip(target) => {
+                                            mpv.seek_absolute(target)
                                         }
                                         player_controls::TopChromeAction::MediaInfo => {
                                             mpv.dispatch_playback_key(
@@ -2039,8 +2086,32 @@ impl<'session> GlHost<'session> {
                                     }
                                 });
                         }
-                        up_next_visible =
-                            up_next_card(ui.ctx(), mpv, kattri_app, &osd, backdrop_blur);
+                        up_next_visible = !kattri_app.story_active()
+                            && up_next_card(ui.ctx(), mpv, kattri_app, &osd, backdrop_blur);
+                        if !mpv.live_stream_active()
+                            && let Some(duration) = osd.duration.filter(|d| !d.is_zero())
+                        {
+                            if let Some(id) = playing_item_id.as_deref()
+                                && let Some(target) =
+                                    kattri_app.show_dialogue(ui.ctx(), id, osd.position, duration)
+                            {
+                                mpv.seek_absolute(target);
+                            }
+                            if !kattri_app.dialogue_open()
+                                && !kattri_app.story_active()
+                                && let Some(settings) = osd.skip_settings
+                            {
+                                skip_overlay::show(
+                                    ui.ctx(),
+                                    mpv,
+                                    kattri_app,
+                                    settings,
+                                    osd.position,
+                                    duration,
+                                    chapter_skip,
+                                );
+                            }
+                        }
                         let was_media_info_open = mpv.media_info_open();
                         if let Some(info) = &media_info {
                             let outcome = media_info_panel::show(
@@ -3834,6 +3905,7 @@ fn osd_controls(
             speed_enabled: !kattri_app.sync_play_speed_locked(),
             aspect_label: kattri_app.video_settings().aspect.label(),
             seek_enabled: true,
+            floating_skip: true,
             stop_enabled: osd.media_active,
             seek_step_seconds: osd.seek_step_seconds,
             previous_track_enabled: osd.previous_track_enabled,
@@ -4186,7 +4258,7 @@ fn osd_controls(
 enum TheaterEscapeAction {
     None,
     ClosePopup,
-    CloseSubtitleSearch,
+    DialogOwnsEscape,
     CloseMediaInfo,
     StopPlayback,
 }
@@ -4195,7 +4267,7 @@ fn theater_escape_action(
     ctx: &egui::Context,
     escape_pressed: bool,
     typing: bool,
-    subtitle_search_open: bool,
+    dialog_open: bool,
     media_info_open: bool,
 ) -> TheaterEscapeAction {
     if !escape_pressed {
@@ -4204,8 +4276,8 @@ fn theater_escape_action(
     if egui::Popup::is_any_open(ctx) {
         egui::Popup::close_all(ctx);
         TheaterEscapeAction::ClosePopup
-    } else if subtitle_search_open {
-        TheaterEscapeAction::CloseSubtitleSearch
+    } else if dialog_open {
+        TheaterEscapeAction::DialogOwnsEscape
     } else if typing {
         TheaterEscapeAction::None
     } else if media_info_open {
@@ -6002,7 +6074,7 @@ mod tests {
         assert!(!egui::Popup::is_any_open(&context));
         assert_eq!(
             theater_escape_action(&context, true, true, true, true),
-            TheaterEscapeAction::CloseSubtitleSearch
+            TheaterEscapeAction::DialogOwnsEscape
         );
         egui::Popup::open_id(&context, egui::Id::unique("player-settings-popup"));
         assert_eq!(
@@ -6038,6 +6110,20 @@ mod tests {
             theater_escape_action(&context, true, true, false, false),
             TheaterEscapeAction::None
         );
+    }
+
+    #[test]
+    fn a_dialog_always_prevents_escape_from_stopping_playback() {
+        for typing in [false,true] {
+            for info in [false,true] {
+                for popup in [false,true] {
+                    let ctx=egui::Context::default();
+                    if popup {egui::Popup::open_id(&ctx,egui::Id::unique("track-menu"));}
+                    let expected=if popup {TheaterEscapeAction::ClosePopup} else {TheaterEscapeAction::DialogOwnsEscape};
+                    assert_eq!(theater_escape_action(&ctx,true,typing,true,info),expected);
+                }
+            }
+        }
     }
 
     #[test]

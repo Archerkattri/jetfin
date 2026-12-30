@@ -1,0 +1,16 @@
+1
+00:00:02,000 --> 00:00:09,000
+[choice] Which path?
+Upper path => 00:00:10.000
+Lower path => 00:00:19.000
+
+2
+00:00:16,000 --> 00:00:18,000
+[choice] Reach the bridge
+Continue => 00:00:25.000
+
+3
+00:00:25,000 --> 00:00:27,000
+[choice] What next?
+Follow the river => 00:00:27.000
+Climb the hill => 00:00:29.000

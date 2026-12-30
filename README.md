@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml"><img src="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License: GPL-3.0-only"></a>
 </p>
 
@@ -39,7 +39,7 @@
 
 <p align="center">
   <strong>Latest stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15"><code>v1.0.15</code></a> (Surprise Me, cast details, lower Linux/macOS sign-in memory) &middot;
-  <strong>Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2"><code>v1.0.16-dev.2</code></a> (release channels, instant Resume, fullscreen restore, 115 locales)
+  <strong>Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><code>v1.0.16-dev.3</code></a> (UI polish, dialogue search, interactive stories, anime canon mode, intro/outro skip)
 </p>
 
 ---
@@ -205,7 +205,7 @@ Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (Smar
 <a id="nightly"></a>
 ### Dev / Nightly Downloads
 
-[**v1.0.16-dev.2**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.2) is available as [source code](https://github.com/Archerkattri/jetfin/archive/refs/tags/v1.0.16-dev.2.zip) only. For ready-to-install builds, use [Stable](#install).
+[**v1.0.16-dev.3**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3) adds dialog/UI polish, Escape-ownership fixes, dialogue search, opt-in interactive stories, anime canon mode, intro/outro skip buttons, and off-thread QA screenshot encoding. Pre-release installers are built by the tagged release workflow; [Stable](#install) remains `v1.0.15`.
 
 Stable is the default. Starting with `1.0.16-dev.1`, choose **Settings → General → Updates → Release channel → Dev / Nightly** to see pre-releases. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
 
@@ -224,7 +224,7 @@ Stable is the default. Starting with `1.0.16-dev.1`, choose **Settings → Gener
 | Android TV / Fire OS | **Direct download** or **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
 | [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) (Windows) | **PR open** (`Archerkattri.Jetfin` `1.0.15`) |
 | [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) (Android TV) | **Inclusion request open** |
-| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) (Fire TV) | **In review** (public availability unconfirmed) |
+| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) (Fire TV) | **Paused / not pursuing** (`1.0.14` rejected for demo credentials + category; sideload APK/Obtainium works) |
 | [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) · [F-Droid](packaging/fdroid/README.md) | **Recipes only** (Snap/Nix checked in CI; F-Droid offline recipe WIP; no Play Store release) |
 
 <details>

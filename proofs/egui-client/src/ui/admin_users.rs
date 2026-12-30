@@ -715,70 +715,80 @@ fn draw_create_dialog(
 ) {
     let mut submit = false;
     let mut cancel = false;
-    let modal = egui::Modal::new(egui::Id::unique("admin-users-create")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.heading("Create a user");
-        ui.add_space(4.0);
-        ui.label(RichText::new("Set a name and an initial password.").color(colors.muted));
+    let modal = egui::Modal::new(egui::Id::unique("admin-users-create"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(colors.dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new("Create a user")
+                    .size(20.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new("Set a name and an initial password.").color(colors.muted));
 
-        ui.add_space(12.0);
-        ui.label("User name");
-        let name = ui.add(
-            egui::TextEdit::singleline(&mut state.create_name)
-                .id(egui::Id::unique("admin-user-create-name"))
-                .char_limit(MAX_USER_NAME_BYTES)
-                .hint_text("Name shown on the server"),
-        );
-        name.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "User name"));
-        if name.changed() {
-            state.create_error = None;
-        }
-
-        ui.add_space(8.0);
-        ui.label("Password");
-        let password = ui.add(
-            egui::TextEdit::singleline(&mut *state.create_password)
-                .id(egui::Id::unique("admin-user-create-password"))
-                .password(true)
-                .char_limit(MAX_PASSWORD_BYTES)
-                .hint_text("Initial password"),
-        );
-        password.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Password".to_owned())
-        });
-
-        if let Some(error) = state.create_error {
-            ui.add_space(6.0);
-            ui.colored_label(colors.danger, error);
-        }
-
-        let name_valid = validate_user_name(&state.create_name).is_ok();
-        let password_valid =
-            !state.create_password.is_empty() && state.create_password.len() <= MAX_PASSWORD_BYTES;
-        if !state.create_name.is_empty()
-            && let Err(error) = validate_user_name(&state.create_name)
-        {
-            ui.colored_label(colors.danger, error.message());
-        }
-        if state.create_password.len() > MAX_PASSWORD_BYTES {
-            ui.colored_label(colors.danger, "Passwords must be 4,096 bytes or fewer.");
-        }
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                cancel = true;
+            ui.add_space(12.0);
+            ui.label("User name");
+            let name = ui.add(
+                egui::TextEdit::singleline(&mut state.create_name)
+                    .id(egui::Id::unique("admin-user-create-name"))
+                    .char_limit(MAX_USER_NAME_BYTES)
+                    .hint_text("Name shown on the server"),
+            );
+            name.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "User name")
+            });
+            if name.changed() {
+                state.create_error = None;
             }
-            if ui
-                .add_enabled(
-                    !busy && name_valid && password_valid,
-                    egui::Button::new("Create user"),
-                )
-                .clicked()
+
+            ui.add_space(8.0);
+            ui.label("Password");
+            let password = ui.add(
+                egui::TextEdit::singleline(&mut *state.create_password)
+                    .id(egui::Id::unique("admin-user-create-password"))
+                    .password(true)
+                    .char_limit(MAX_PASSWORD_BYTES)
+                    .hint_text("Initial password"),
+            );
+            password.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Password".to_owned())
+            });
+
+            if let Some(error) = state.create_error {
+                ui.add_space(6.0);
+                ui.colored_label(colors.danger, error);
+            }
+
+            let name_valid = validate_user_name(&state.create_name).is_ok();
+            let password_valid = !state.create_password.is_empty()
+                && state.create_password.len() <= MAX_PASSWORD_BYTES;
+            if !state.create_name.is_empty()
+                && let Err(error) = validate_user_name(&state.create_name)
             {
-                submit = true;
+                ui.colored_label(colors.danger, error.message());
             }
+            if state.create_password.len() > MAX_PASSWORD_BYTES {
+                ui.colored_label(colors.danger, "Passwords must be 4,096 bytes or fewer.");
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(
+                        !busy && name_valid && password_valid,
+                        egui::Button::new("Create user"),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+            });
         });
-    });
 
     if submit {
         if let Some(action) = state.submit_create() {
@@ -801,48 +811,56 @@ fn draw_rename_dialog(
     let Some(draft) = state.rename.as_mut() else {
         return;
     };
-    let modal = egui::Modal::new(egui::Id::unique("admin-users-rename")).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.heading("Rename user");
-        ui.label(RichText::new(&draft.current_name).color(colors.muted));
-        ui.add_space(10.0);
-        ui.label("New user name");
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut draft.name)
-                .id(egui::Id::unique("admin-user-rename-name"))
-                .char_limit(MAX_USER_NAME_BYTES)
-                .hint_text("User name"),
-        );
-        field.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "New user name")
-        });
-        if field.changed() {
-            draft.error = None;
-        }
-        if let Some(error) = draft.error {
-            ui.colored_label(colors.danger, error);
-        }
-        if !draft.name.is_empty()
-            && let Err(error) = validate_user_name(&draft.name)
-        {
-            ui.colored_label(colors.danger, error.message());
-        }
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                cancel = true;
+    let modal = egui::Modal::new(egui::Id::unique("admin-users-rename"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(colors.dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("Rename user")
+                    .size(20.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.label(RichText::new(&draft.current_name).color(colors.muted));
+            ui.add_space(10.0);
+            ui.label("New user name");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut draft.name)
+                    .id(egui::Id::unique("admin-user-rename-name"))
+                    .char_limit(MAX_USER_NAME_BYTES)
+                    .hint_text("User name"),
+            );
+            field.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "New user name")
+            });
+            if field.changed() {
+                draft.error = None;
             }
-            if ui
-                .add_enabled(
-                    !busy && validate_user_name(&draft.name).is_ok(),
-                    egui::Button::new("Save name"),
-                )
-                .clicked()
+            if let Some(error) = draft.error {
+                ui.colored_label(colors.danger, error);
+            }
+            if !draft.name.is_empty()
+                && let Err(error) = validate_user_name(&draft.name)
             {
-                submit = true;
+                ui.colored_label(colors.danger, error.message());
             }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(
+                        !busy && validate_user_name(&draft.name).is_ok(),
+                        egui::Button::new("Save name"),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+            });
         });
-    });
 
     if submit {
         let Some(mut draft) = state.rename.take() else {
@@ -875,47 +893,55 @@ fn draw_policy_dialog(
     let Some(draft) = state.policy.as_mut() else {
         return;
     };
-    let modal = egui::Modal::new(egui::Id::unique("admin-users-policy")).show(ctx, |ui| {
-        ui.set_width(520.0);
-        ui.heading("Permissions");
-        ui.label(RichText::new(&draft.user_name).color(colors.muted));
-        ui.add_space(10.0);
-        policy_checkbox(
-            ui,
-            "Administrator access",
-            &mut draft.edited.is_administrator,
-        );
-        policy_checkbox(ui, "Account disabled", &mut draft.edited.is_disabled);
-        policy_checkbox(
-            ui,
-            "Media playback",
-            &mut draft.edited.enable_media_playback,
-        );
-        policy_checkbox(ui, "Remote access", &mut draft.edited.enable_remote_access);
-        policy_checkbox(ui, "Hidden from user lists", &mut draft.edited.is_hidden);
-        if needs_privilege_confirmation(&draft.changes()) {
-            ui.add_space(6.0);
-            ui.colored_label(
-                colors.warning,
-                "Administrator and disabled-status changes need a second confirmation.",
+    let modal = egui::Modal::new(egui::Id::unique("admin-users-policy"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(colors.dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                RichText::new("Permissions")
+                    .size(20.0)
+                    .strong()
+                    .color(colors.text),
             );
-        }
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                cancel = true;
+            ui.label(RichText::new(&draft.user_name).color(colors.muted));
+            ui.add_space(10.0);
+            policy_checkbox(
+                ui,
+                "Administrator access",
+                &mut draft.edited.is_administrator,
+            );
+            policy_checkbox(ui, "Account disabled", &mut draft.edited.is_disabled);
+            policy_checkbox(
+                ui,
+                "Media playback",
+                &mut draft.edited.enable_media_playback,
+            );
+            policy_checkbox(ui, "Remote access", &mut draft.edited.enable_remote_access);
+            policy_checkbox(ui, "Hidden from user lists", &mut draft.edited.is_hidden);
+            if needs_privilege_confirmation(&draft.changes()) {
+                ui.add_space(6.0);
+                ui.colored_label(
+                    colors.warning,
+                    "Administrator and disabled-status changes need a second confirmation.",
+                );
             }
-            if ui
-                .add_enabled(
-                    !busy && !policy_changes_empty(&draft.changes()),
-                    egui::Button::new("Save permissions"),
-                )
-                .clicked()
-            {
-                save = true;
-            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(
+                        !busy && !policy_changes_empty(&draft.changes()),
+                        egui::Button::new("Save permissions"),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+            });
         });
-    });
 
     if save {
         state.stage_policy_patch(actions);
@@ -951,48 +977,56 @@ fn draw_policy_confirmation(
     let Some(pending) = state.pending_policy.as_ref() else {
         return;
     };
-    let modal = egui::Modal::new(egui::Id::unique("admin-users-policy-confirm")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.heading("Confirm access change");
-        ui.label(format!(
-            "You are changing administrator or disabled status for {}.",
-            pending.user_name
-        ));
-        ui.add_space(8.0);
-        if let Some(value) = pending.changes.is_administrator {
+    let modal = egui::Modal::new(egui::Id::unique("admin-users-policy-confirm"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(colors.dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new("Confirm access change")
+                    .size(20.0)
+                    .strong()
+                    .color(colors.text),
+            );
             ui.label(format!(
-                "Administrator access: {}",
-                if value { "enabled" } else { "removed" }
+                "You are changing administrator or disabled status for {}.",
+                pending.user_name
             ));
-        }
-        if let Some(value) = pending.changes.is_disabled {
-            ui.label(format!(
-                "Account status: {}",
-                if value { "disabled" } else { "enabled" }
-            ));
-        }
-        ui.add_space(8.0);
-        ui.colored_label(
-            colors.warning,
-            "This may change who can sign in or manage the server.",
-        );
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if ui.button("Keep editing").clicked() {
-                canceled = true;
+            ui.add_space(8.0);
+            if let Some(value) = pending.changes.is_administrator {
+                ui.label(format!(
+                    "Administrator access: {}",
+                    if value { "enabled" } else { "removed" }
+                ));
             }
-            if ui
-                .add_enabled(
-                    !busy,
-                    egui::Button::new(RichText::new("Confirm change").color(colors.background))
-                        .fill(colors.danger),
-                )
-                .clicked()
-            {
-                confirmed = true;
+            if let Some(value) = pending.changes.is_disabled {
+                ui.label(format!(
+                    "Account status: {}",
+                    if value { "disabled" } else { "enabled" }
+                ));
             }
+            ui.add_space(8.0);
+            ui.colored_label(
+                colors.warning,
+                "This may change who can sign in or manage the server.",
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Keep editing").clicked() {
+                    canceled = true;
+                }
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("Confirm change").color(colors.background))
+                            .fill(colors.danger),
+                    )
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
         });
-    });
 
     if confirmed {
         state.resolve_policy_confirmation(true, actions);
@@ -1018,42 +1052,50 @@ fn draw_delete_dialog(
     let Some(draft) = state.delete.as_mut() else {
         return;
     };
-    let modal = egui::Modal::new(egui::Id::unique("admin-users-delete")).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.heading("Delete user");
-        ui.label(format!(
-            "This permanently removes the account for {}.",
-            draft.target_name
-        ));
-        ui.add_space(8.0);
-        ui.label(format!("Type {} to confirm.", draft.target_name));
-        let confirmation = ui.add(
-            egui::TextEdit::singleline(&mut draft.typed_name)
-                .id(egui::Id::unique("admin-user-delete-confirm-name"))
-                .char_limit(draft.target_name.chars().count().max(1))
-                .hint_text("Exact user name"),
-        );
-        confirmation.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Confirm user name")
+    let modal = egui::Modal::new(egui::Id::unique("admin-users-delete"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(colors.dialog_frame())
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new("Delete user")
+                    .size(20.0)
+                    .strong()
+                    .color(colors.danger),
+            );
+            ui.label(format!(
+                "This permanently removes the account for {}.",
+                draft.target_name
+            ));
+            ui.add_space(8.0);
+            ui.label(format!("Type {} to confirm.", draft.target_name));
+            let confirmation = ui.add(
+                egui::TextEdit::singleline(&mut draft.typed_name)
+                    .id(egui::Id::unique("admin-user-delete-confirm-name"))
+                    .char_limit(draft.target_name.chars().count().max(1))
+                    .hint_text("Exact user name"),
+            );
+            confirmation.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Confirm user name")
+            });
+            ui.add_space(12.0);
+            let ready = delete_confirmation_ready(snapshot, draft);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    canceled = true;
+                }
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new("Delete user").color(colors.background))
+                            .fill(colors.danger),
+                    )
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
         });
-        ui.add_space(12.0);
-        let ready = delete_confirmation_ready(snapshot, draft);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                canceled = true;
-            }
-            if ui
-                .add_enabled(
-                    ready,
-                    egui::Button::new(RichText::new("Delete user").color(colors.background))
-                        .fill(colors.danger),
-                )
-                .clicked()
-            {
-                confirmed = true;
-            }
-        });
-    });
 
     if confirmed {
         if let Some(action) = state.confirm_delete(snapshot) {

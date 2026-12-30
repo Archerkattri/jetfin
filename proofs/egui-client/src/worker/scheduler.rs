@@ -25,7 +25,8 @@ const STREAM_LAUNCH_KEY: usize = MEDIA_REQUESTS_READ_KEY + 1;
 const XRAY_SUPPORT_KEY: usize = STREAM_LAUNCH_KEY + 1;
 const XRAY_TIMELINE_KEY: usize = XRAY_SUPPORT_KEY + 1;
 const AVATAR_PACK_KEY: usize = XRAY_TIMELINE_KEY + 1;
-const READ_KEYS: usize = AVATAR_PACK_KEY + 1;
+const TRANSCRIPT_KEY: usize = AVATAR_PACK_KEY + 1;
+const READ_KEYS: usize = TRANSCRIPT_KEY + 1;
 /// One read key for every Requests list load. A newer load (or a service
 /// reconfiguration) supersedes queued and running older loads.
 const MEDIA_REQUESTS_READ_KEY: usize = 40;
@@ -349,6 +350,7 @@ impl WorkerCommand {
             Self::GetLyrics { .. } => Some(21),
             Self::CheckXRaySupport { .. } => Some(XRAY_SUPPORT_KEY),
             Self::LoadXRayTimeline { .. } => Some(XRAY_TIMELINE_KEY),
+            Self::ReadTranscript { .. } => Some(TRANSCRIPT_KEY),
             Self::ListMediaSegments { .. } => Some(22),
             Self::GetSeriesNextUp { .. } => Some(23),
             Self::ListGenres { .. } => Some(24),
@@ -1910,6 +1912,7 @@ mod photo_cancellation_tests {
                 item_id: "read-gate-theme".into(),
             },
             WorkerCommand::GetAdjacentEpisodes {
+                canon: false,
                 request_id: 11,
                 epoch,
                 series_id: "read-gate-adj".into(),

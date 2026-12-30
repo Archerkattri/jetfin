@@ -239,6 +239,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
                 "outro_delay_ms",
                 "resume_rewind_seconds",
                 "auto_play_next_episode",
+                "anime_canon_mode",
                 "external_player",
                 "external_player_kind",
                 "external_player_path",

@@ -1,3 +1,4 @@
+mod dialogue;
 mod fm19_handoff;
 mod music_queue;
 mod resume;
@@ -2463,6 +2464,10 @@ mod skip_override_tests {
         let mut app = KattriApp::new_for_test(egui::Context::default());
         app.worker = Some(ApiWorker::queued_for_test());
         app.settings = SettingsState::open(Some(&directory), Some("default"));
+        let playback = &mut app.settings.settings_mut().playback;
+        playback.skip_intro = false;
+        playback.skip_outro = false;
+        playback.show_extra_skip_buttons = false;
         app.server = Some(ServerIdentity {
             name: "Test server".into(),
             version: None,
@@ -3807,6 +3812,7 @@ impl Drop for KattriApp {
 }
 
 pub struct KattriApp {
+    dialogue: dialogue::Dialogue,
     pub(crate) worker: Option<ApiWorker>,
     xray_support: Option<bool>,
     xray_request: Option<u64>,
@@ -6046,6 +6052,7 @@ impl KattriApp {
             admin_users: AdminUsersData::default(),
             watched: None,
             favorite: None,
+            dialogue: Default::default(),
             media_segments_request: None,
             loaded_media_segments: None,
             pending_player_intents: Vec::new(),
@@ -6137,6 +6144,9 @@ impl KattriApp {
     /// The native host calls this each frame with whether libmpv has media loaded, so the idle
     /// screensaver never covers a video or audio player.
     pub fn set_media_playing(&mut self, playing: bool) {
+        if !playing && self.media_playing {
+            self.dialogue = Default::default();
+        }
         self.media_playing = playing;
     }
 
@@ -9521,6 +9531,7 @@ impl KattriApp {
         self.current_user_id = None;
         // A new connection attempt starts a new session generation; results from any earlier
         // generation are stale from this point on. The counter is monotonic across sign-outs.
+        self.dialogue = Default::default();
         self.session_epoch = self.session_epoch.next();
         self.quick_connect_approval = None;
         self.metadata_manager_open = false;
@@ -15433,7 +15444,11 @@ impl KattriApp {
             .as_ref()
             .is_some_and(|worker| {
                 worker
-                    .get_series_next_up(next_up_request_id, series_id.clone())
+                    .get_series_next_up(
+                        next_up_request_id,
+                        series_id.clone(),
+                        self.playback_settings().anime_canon_mode,
+                    )
                     .is_ok()
             })
             .then(|| SeriesNextUp {
@@ -16436,6 +16451,7 @@ impl KattriApp {
                     self.session_epoch,
                     series_id,
                     episode_id.clone(),
+                    self.playback_settings().anime_canon_mode,
                 )
                 .is_ok()
         });
@@ -18091,6 +18107,7 @@ impl KattriApp {
     }
 
     fn hand_over_playback(&mut self, item_id: String, mut playback: Box<PreparedPlayback>) {
+        self.dialogue = Default::default();
         let series_id = self.playing_series_id(&item_id).flatten();
         self.active_subtitle_title = Some(ActiveSubtitleTitle {
             item_id: item_id.clone(),
@@ -19978,6 +19995,10 @@ impl KattriApp {
                         && self.shuffle_series_id.is_some()
                     {
                         self.shuffle_series_id = None;
+                        let mut episodes = episodes;
+                        if self.playback_settings().anime_canon_mode {
+                            episodes.retain(|episode| !crate::worker::is_filler(&episode.name));
+                        }
                         if episodes.is_empty() {
                             self.show_toast("No episodes available to shuffle.".into());
                             continue;
@@ -21549,6 +21570,13 @@ impl KattriApp {
                         error: Some(message),
                     });
                 }
+                WorkerEvent::TranscriptLoaded {
+                    request_id,
+                    transcript,
+                    ..
+                } => {
+                    self.dialogue.receive(request_id, transcript);
+                }
                 WorkerEvent::MediaSegmentsLoaded {
                     request_id,
                     item_id,
@@ -22722,11 +22750,6 @@ impl KattriApp {
         self.subtitle_search.is_some()
     }
 
-    /// Close an open subtitle-search dialog without changing other app state.
-    pub fn dismiss_subtitle_search(&mut self) -> bool {
-        self.subtitle_search.take().is_some()
-    }
-
     /// Draws the subtitle search dialog while it is open. The player host calls this while a
     /// video fills the window, when the catalog is not drawn.
     pub fn show_subtitle_search(&mut self, ctx: &egui::Context) {
@@ -23245,17 +23268,24 @@ mod segment_request_tests {
 
     #[test]
     fn segments_are_requested_only_when_a_button_switch_is_on() {
-        assert!(!segments_needed(&PlaybackSettings::default()));
+        assert!(segments_needed(&PlaybackSettings::default()));
+        let off = PlaybackSettings {
+            skip_intro: false,
+            skip_outro: false,
+            show_extra_skip_buttons: false,
+            ..PlaybackSettings::default()
+        };
+        assert!(!segments_needed(&off));
 
         let intro = PlaybackSettings {
             skip_intro: true,
-            ..PlaybackSettings::default()
+            ..off.clone()
         };
         assert!(segments_needed(&intro));
 
         let outro = PlaybackSettings {
             skip_outro: true,
-            ..PlaybackSettings::default()
+            ..off.clone()
         };
         assert!(segments_needed(&outro));
 
@@ -23263,7 +23293,7 @@ mod segment_request_tests {
         let automatic_only = PlaybackSettings {
             auto_skip_intro: true,
             auto_skip_outro: true,
-            ..PlaybackSettings::default()
+            ..off
         };
         assert!(!segments_needed(&automatic_only));
 

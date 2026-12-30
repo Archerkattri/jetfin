@@ -42,6 +42,7 @@ fn populated() -> Settings {
         auto_skip_outro: true,
         outro_delay_ms: 30_000,
         resume_rewind_seconds: 10,
+        anime_canon_mode: true,
         auto_play_next_episode: false,
         external_player: true,
         external_player_kind: kattri_settings::ExternalPlayerKind::Custom,

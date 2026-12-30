@@ -495,7 +495,12 @@ impl DetailPanel {
         };
         let colors = crate::theme::active_palette();
         ui.add_space(18.0);
-        ui.heading("Scenes");
+        ui.label(
+            RichText::new("Scenes")
+                .size(20.0)
+                .strong()
+                .color(colors.text),
+        );
         ui.add_space(8.0);
         egui::ScrollArea::horizontal()
             .id_salt(("detail_chapters", &item.id))

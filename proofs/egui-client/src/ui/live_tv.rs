@@ -197,7 +197,13 @@ fn build_focus_targets(channels: &[LiveTvChannel]) -> Vec<LiveTvFocusTarget> {
 /// UTC remains the source for comparisons and slot boundaries; labels use OS local time.
 pub fn show(ui: &mut egui::Ui, input: LiveTvInput<'_>) -> LiveTvResponse {
     let mut output = LiveTvResponse::default();
-    ui.heading(ui_text(ids::LIVE_TV_HEADING_TITLE));
+    let colors = crate::theme::active_palette();
+    ui.label(
+        RichText::new(ui_text(ids::LIVE_TV_HEADING_TITLE))
+            .size(26.0)
+            .strong()
+            .color(colors.text),
+    );
 
     let state = channel_list_state(input.channels, input.endpoint_available);
     if state == ChannelListState::NotSetUp {

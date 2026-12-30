@@ -139,24 +139,13 @@ pub(crate) fn show(
     cultures: &[CultureDto],
 ) -> Option<SubtitleSearchAction> {
     let mut action = None;
-    let mut open = true;
-    let error_color = crate::theme::active_palette().danger;
-    egui::Window::new(ui_text_args(
+    let colors = crate::theme::active_palette();
+    let error_color = colors.danger;
+    let title = ui_text_args(
         ids::SUBTITLE_SEARCH_TITLE,
         &[("title", state.title.as_str())],
-    ))
-    .id(egui::Id::unique("kattri-subtitle-search"))
-    .open(&mut open)
-    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-    .collapsible(false)
-    .resizable(false)
-    .order(egui::Order::Foreground)
-    .show(ctx, |ui| {
-        // Keep the dialog inside the viewport at a high interface scale: points shrink as the
-        // scale grows, and a fixed 460 would otherwise be cut off on a small window.
-        let available = (ui.ctx().content_rect().width() - 24.0).max(240.0);
-        ui.set_min_width(460.0_f32.min(available));
-        ui.set_max_width(560.0_f32.min(available));
+    );
+    let open = super::dialog::show(ctx, "kattri-subtitle-search", &title, 520.0, |ui| {
         ui.horizontal(|ui| {
             ui.label(ui_text(ids::SUBTITLE_SEARCH_LANGUAGE));
             let selected = cultures
@@ -286,12 +275,6 @@ pub(crate) fn show(
             }
             None => {}
         }
-        ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button(ui_text(ids::SUBTITLE_SEARCH_CLOSE)).clicked() {
-                action = Some(SubtitleSearchAction::Close);
-            }
-        });
     });
     if !open {
         action = Some(SubtitleSearchAction::Close);
@@ -302,6 +285,32 @@ pub(crate) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_dismissing_search_cannot_also_stop_the_player() {
+        let ctx = Context::default();
+        let mut search = SubtitleSearch::new("item".into(), "Movie".into(), true, "eng".into());
+        for escape in [false, true] {
+            let mut input = egui::RawInput::default();
+            if escape {
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                let action = show(ui.ctx(), &mut search, &[]);
+                if escape {
+                    assert_eq!(action, Some(SubtitleSearchAction::Close));
+                    assert!(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     fn result(id: &str, provider: Option<&str>) -> RemoteSubtitleInfo {
         RemoteSubtitleInfo {

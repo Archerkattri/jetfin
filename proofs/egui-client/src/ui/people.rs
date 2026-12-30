@@ -163,7 +163,12 @@ pub fn draw(
     let mut action = PeopleAction::default();
 
     if section_is_visible(cast.len()) {
-        ui.heading(ui_text(ids::PERSON_HEADING_CAST));
+        ui.label(
+            RichText::new(ui_text(ids::PERSON_HEADING_CAST))
+                .size(20.0)
+                .strong()
+                .color(colors.text),
+        );
         ui.add_space(8.0);
         egui::ScrollArea::horizontal()
             .id_salt("item_detail_cast")
@@ -216,7 +221,12 @@ pub fn draw(
 
     if section_is_visible(similar.len()) {
         ui.add_space(16.0);
-        ui.heading(ui_text(ids::DETAIL_HEADING_SIMILAR));
+        ui.label(
+            RichText::new(ui_text(ids::DETAIL_HEADING_SIMILAR))
+                .size(20.0)
+                .strong()
+                .color(colors.text),
+        );
         ui.add_space(8.0);
         if similar_media.is_empty() {
             // Tests and early frames can draw the section without catalog entries.

@@ -582,60 +582,69 @@ impl MetadataEditor {
             EditorMode::Images => ids::METADATA_IMAGES_TITLE,
         };
         let heading = ui_text_args(heading_id, &[("title", self.title.as_str())]);
-        let modal = egui::Modal::new(egui::Id::unique("kattri-metadata-editor")).show(ctx, |ui| {
-            ui.set_width(ui.available_width().clamp(320.0, 720.0));
-            ui.heading(heading);
-            if self.busy {
+        let colors = crate::theme::active_palette();
+        let modal = egui::Modal::new(egui::Id::unique("kattri-metadata-editor"))
+            .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+            .frame(colors.dialog_frame())
+            .show(ctx, |ui| {
+                ui.set_width(ui.available_width().clamp(320.0, 720.0));
+                ui.label(
+                    egui::RichText::new(heading)
+                        .size(20.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                if self.busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(ui_text(ids::METADATA_LOADING));
+                    });
+                }
+                if let Some(error) = self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, ui_text(error));
+                }
+                ui.separator();
+                let max_height = (ui.ctx().content_rect().height() - 220.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match self.mode {
+                        EditorMode::Edit => self.edit_form(ui),
+                        EditorMode::Identify => self.identify_form(ui, &mut outcome),
+                        EditorMode::Images => self.images_form(ui, &mut outcome),
+                    });
+                ui.separator();
                 ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(ui_text(ids::METADATA_LOADING));
-                });
-            }
-            if let Some(error) = self.error {
-                ui.colored_label(ui.visuals().error_fg_color, ui_text(error));
-            }
-            ui.separator();
-            let max_height = (ui.ctx().content_rect().height() - 220.0).max(200.0);
-            egui::ScrollArea::vertical()
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| match self.mode {
-                    EditorMode::Edit => self.edit_form(ui),
-                    EditorMode::Identify => self.identify_form(ui, &mut outcome),
-                    EditorMode::Images => self.images_form(ui, &mut outcome),
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if self.mode == EditorMode::Edit
-                    && self.item.is_some()
-                    && ui
-                        .add_enabled(!self.busy, egui::Button::new(ui_text(ids::METADATA_SAVE)))
-                        .clicked()
-                {
-                    match self.draft.to_fields() {
-                        Ok(fields) => {
-                            if let Some(item) = self.item.clone() {
-                                self.busy = true;
-                                self.error = None;
-                                outcome.requests.push(EditorRequest::Op(MetadataOp::Save {
-                                    item: Box::new(item),
-                                    fields: Box::new(fields),
-                                }));
+                    if self.mode == EditorMode::Edit
+                        && self.item.is_some()
+                        && ui
+                            .add_enabled(!self.busy, egui::Button::new(ui_text(ids::METADATA_SAVE)))
+                            .clicked()
+                    {
+                        match self.draft.to_fields() {
+                            Ok(fields) => {
+                                if let Some(item) = self.item.clone() {
+                                    self.busy = true;
+                                    self.error = None;
+                                    outcome.requests.push(EditorRequest::Op(MetadataOp::Save {
+                                        item: Box::new(item),
+                                        fields: Box::new(fields),
+                                    }));
+                                }
                             }
+                            Err(message) => self.error = Some(message),
                         }
-                        Err(message) => self.error = Some(message),
                     }
-                }
-                let close_label = if self.mode == EditorMode::Edit {
-                    ids::METADATA_CANCEL
-                } else {
-                    ids::METADATA_CLOSE
-                };
-                if ui.button(ui_text(close_label)).clicked() {
-                    outcome.close = Some(None);
-                }
+                    let close_label = if self.mode == EditorMode::Edit {
+                        ids::METADATA_CANCEL
+                    } else {
+                        ids::METADATA_CLOSE
+                    };
+                    if ui.button(ui_text(close_label)).clicked() {
+                        outcome.close = Some(None);
+                    }
+                });
             });
-        });
         if modal.should_close() && outcome.close.is_none() && self.confirm_delete.is_none() {
             outcome.close = Some(None);
         }
@@ -1051,8 +1060,11 @@ impl MetadataEditor {
             return;
         };
         let mut choice = None;
-        let modal =
-            egui::Modal::new(egui::Id::unique("kattri-confirm-image-delete")).show(ctx, |ui| {
+        let colors = crate::theme::active_palette();
+        let modal = egui::Modal::new(egui::Id::unique("kattri-confirm-image-delete"))
+            .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+            .frame(colors.dialog_frame())
+            .show(ctx, |ui| {
                 ui.set_max_width(380.0);
                 ui.label(ui_text_args(
                     ids::METADATA_DELETE_IMAGE_CONFIRM,

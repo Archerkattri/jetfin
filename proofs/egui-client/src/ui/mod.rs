@@ -7,6 +7,7 @@ pub(crate) mod avatars;
 mod connect;
 pub(crate) mod detail;
 pub(crate) mod devices;
+pub(crate) mod dialog;
 pub(crate) mod direction;
 pub mod downloads;
 mod engine;
@@ -650,7 +651,12 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     {
         app.catalog_selection.clear();
     }
-    handle_shell_action(&ctx, app, &mut gamepad_actions);
+    // The active dialog owns Back, even when its focused field releases focus this frame.
+    if ctx.memory(|m| m.top_modal_layer().is_none())
+        && app.open_dialog() == crate::app::OpenDialog::None
+    {
+        handle_shell_action(&ctx, app, &mut gamepad_actions);
+    }
     if photos_viewer_was_open
         && (app.navigation.view != AppView::Library
             || app.navigation.page != Page::Photos
@@ -1085,101 +1091,113 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     colors.muted,
                 );
                 egui::Popup::menu(&pill_resp).show(|ui| {
-                    ui.set_min_width(220.0);
+                    ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(180.0, 260.0));
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    if let Some(name) = server_name {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(name).size(12.0).color(colors.muted));
+                    let menu_height = (ui.ctx().content_rect().height() - 100.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(menu_height)
+                        .max_height(menu_height)
+                        .show(ui, |ui| {
+                            if let Some(name) = server_name {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new(name).size(12.0).color(colors.muted));
+                                });
+                                item_menu::menu_separator(ui);
+                            }
+                            if app.can_switch_viewer(ui.ctx())
+                                && item_menu::menu_row(ui, "Switch viewer").clicked()
+                            {
+                                app.switch_viewer(ui.ctx());
+                                ui.close();
+                                return;
+                            }
+                            if item_menu::menu_row(ui, "Profiles & Servers").clicked() {
+                                profiles_servers::request_open(ui.ctx());
+                                app.navigate_to(Page::Settings);
+                                ui.close();
+                            }
+                            if item_menu::menu_row(ui, "Profile Avatar & Photo").clicked() {
+                                app.avatar_custom_path_input = match &current_avatar {
+                                    crate::saved_profiles::ProfileAvatar::CustomPath(path) => {
+                                        path.clone()
+                                    }
+                                    _ => String::new(),
+                                };
+                                app.avatar_picker_open = true;
+                                ui.close();
+                            }
+                            if item_menu::menu_row(ui, ui_text(ids::QUICK_CONNECT_APPROVAL_TITLE))
+                                .clicked()
+                            {
+                                app.quick_connect_authorizer_open = true;
+                                ui.close();
+                            }
+                            if item_menu::menu_row(ui, ui_text(ids::ACCOUNT_TITLE)).clicked() {
+                                app.open_account_preferences(None);
+                                ui.close();
+                            }
+                            // No Settings entry while Settings is already open: it would only navigate to
+                            // the page the viewer is looking at.
+                            if profile_menu_shows_settings(app.navigation.view, app.navigation.page)
+                                && item_menu::menu_row(ui, Page::Settings.label()).clicked()
+                            {
+                                app.navigate_to(Page::Settings);
+                                ui.close();
+                            }
+                            // The manager's own window replaces this entry while it is open.
+                            if app.user_is_admin
+                                && !app.metadata_manager_open
+                                && item_menu::menu_row(ui, ui_text(ids::METADATA_MANAGER)).clicked()
+                            {
+                                app.load_metadata_manager("", 0);
+                                ui.close();
+                            }
+                            if profile_menu_shows_dashboard(
+                                app.navigation.view,
+                                app.navigation.page,
+                                app.dashboard_enabled(),
+                            ) && item_menu::menu_row(ui, Page::Dashboard.label()).clicked()
+                            {
+                                app.navigate_to(Page::Dashboard);
+                                ui.close();
+                            }
+                            item_menu::menu_separator(ui);
+                            #[cfg(not(target_os = "android"))]
+                            {
+                                let tv_label = if app.tv_mode {
+                                    "Switch to Desktop Mode"
+                                } else {
+                                    "Switch to TV Mode"
+                                };
+                                if item_menu::menu_row(ui, tv_label).clicked() {
+                                    app.toggle_tv_mode();
+                                    ui.close();
+                                }
+                            }
+                            if item_menu::menu_row(ui, ui_text(ids::OPEN_URL_MENU)).clicked() {
+                                app.open_stream_address_dialog();
+                                ui.close();
+                            }
+                            if app.navigation.view == AppView::Home
+                                && item_menu::menu_row(ui, ui_text(ids::HOME_BUTTON_REFRESH))
+                                    .clicked()
+                            {
+                                app.apply_home_action(home::HomeAction::Refresh);
+                                ui.close();
+                            }
+                            if item_menu::menu_row(ui, "Switch profile").clicked() {
+                                app.switch_viewer(ui.ctx());
+                                ui.close();
+                            }
+                            if item_menu::menu_row(ui, ui_text(ids::ACCESS_NAV_DISCONNECT))
+                                .clicked()
+                            {
+                                app.disconnect();
+                                ui.close();
+                            }
                         });
-                        item_menu::menu_separator(ui);
-                    }
-                    if app.can_switch_viewer(ui.ctx())
-                        && item_menu::menu_row(ui, "Switch viewer").clicked()
-                    {
-                        app.switch_viewer(ui.ctx());
-                        ui.close();
-                        return;
-                    }
-                    if item_menu::menu_row(ui, "Profiles & Servers").clicked() {
-                        profiles_servers::request_open(ui.ctx());
-                        app.navigate_to(Page::Settings);
-                        ui.close();
-                    }
-                    if item_menu::menu_row(ui, "Profile Avatar & Photo").clicked() {
-                        app.avatar_custom_path_input = match &current_avatar {
-                            crate::saved_profiles::ProfileAvatar::CustomPath(path) => path.clone(),
-                            _ => String::new(),
-                        };
-                        app.avatar_picker_open = true;
-                        ui.close();
-                    }
-                    if item_menu::menu_row(ui, ui_text(ids::QUICK_CONNECT_APPROVAL_TITLE)).clicked()
-                    {
-                        app.quick_connect_authorizer_open = true;
-                        ui.close();
-                    }
-                    if item_menu::menu_row(ui, ui_text(ids::ACCOUNT_TITLE)).clicked() {
-                        app.open_account_preferences(None);
-                        ui.close();
-                    }
-                    // No Settings entry while Settings is already open: it would only navigate to
-                    // the page the viewer is looking at.
-                    if profile_menu_shows_settings(app.navigation.view, app.navigation.page)
-                        && item_menu::menu_row(ui, Page::Settings.label()).clicked()
-                    {
-                        app.navigate_to(Page::Settings);
-                        ui.close();
-                    }
-                    // The manager's own window replaces this entry while it is open.
-                    if app.user_is_admin
-                        && !app.metadata_manager_open
-                        && item_menu::menu_row(ui, ui_text(ids::METADATA_MANAGER)).clicked()
-                    {
-                        app.load_metadata_manager("", 0);
-                        ui.close();
-                    }
-                    if profile_menu_shows_dashboard(
-                        app.navigation.view,
-                        app.navigation.page,
-                        app.dashboard_enabled(),
-                    ) && item_menu::menu_row(ui, Page::Dashboard.label()).clicked()
-                    {
-                        app.navigate_to(Page::Dashboard);
-                        ui.close();
-                    }
-                    item_menu::menu_separator(ui);
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let tv_label = if app.tv_mode {
-                            "Switch to Desktop Mode"
-                        } else {
-                            "Switch to TV Mode"
-                        };
-                        if item_menu::menu_row(ui, tv_label).clicked() {
-                            app.toggle_tv_mode();
-                            ui.close();
-                        }
-                    }
-                    if item_menu::menu_row(ui, ui_text(ids::OPEN_URL_MENU)).clicked() {
-                        app.open_stream_address_dialog();
-                        ui.close();
-                    }
-                    if app.navigation.view == AppView::Home
-                        && item_menu::menu_row(ui, ui_text(ids::HOME_BUTTON_REFRESH)).clicked()
-                    {
-                        app.apply_home_action(home::HomeAction::Refresh);
-                        ui.close();
-                    }
-                    if item_menu::menu_row(ui, "Switch profile").clicked() {
-                        app.switch_viewer(ui.ctx());
-                        ui.close();
-                    }
-                    if item_menu::menu_row(ui, ui_text(ids::ACCESS_NAV_DISCONNECT)).clicked() {
-                        app.disconnect();
-                        ui.close();
-                    }
                 });
             }
             if connected {
@@ -1266,11 +1284,12 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
         account_preferences_window(ui.ctx(), app);
     }
     if connected && app.quick_connect_authorizer_open {
-        let mut open = true;
-        egui::Window::new(ui_text(ids::QUICK_CONNECT_APPROVAL_TITLE))
-            .open(&mut open)
-            .collapsible(false)
-            .show(ui.ctx(), |ui| {
+        let open = dialog::show(
+            ui.ctx(),
+            "quick-connect-authorize",
+            ui_text(ids::QUICK_CONNECT_APPROVAL_TITLE),
+            404.0,
+            |ui| {
                 ui.label(ui_text(ids::QUICK_CONNECT_APPROVAL_HELP));
                 let confirm = kattri_client_core::quick_connect_poll::PairingConfirmation {
                     server_name: app
@@ -1294,6 +1313,9 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     egui::TextEdit::singleline(&mut *app.quick_connect_approval_code)
                         .id(egui::Id::unique("quick-connect-approval-code"))
                         .char_limit(6)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .margin(egui::Margin::symmetric(12, 10))
                         .hint_text(ui_text(ids::QUICK_CONNECT_APPROVAL_CODE)),
                 );
                 code_resp.widget_info(|| {
@@ -1316,7 +1338,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     || ui
                         .add_enabled(
                             !pending && valid,
-                            egui::Button::new(ui_text(ids::QUICK_CONNECT_APPROVAL_SUBMIT)),
+                            dialog::primary(ui_text(ids::QUICK_CONNECT_APPROVAL_SUBMIT)),
                         )
                         .clicked()
                 {
@@ -1338,9 +1360,10 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     }
                     None => {}
                 }
-            });
+            },
+        );
         app.quick_connect_authorizer_open = open;
-        if !open {
+        if !app.quick_connect_authorizer_open {
             app.quick_connect_approval_code = Default::default();
         }
     }
@@ -1391,18 +1414,19 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
     let id = egui::Id::unique("metadata-manager-search");
     let (mut draft, mut submitted, mut requested_offset): (String, String, u32) =
         ctx.data(|data| data.get_temp(id)).unwrap_or_default();
-    let mut open = true;
     let mut load = None;
     let mut edit = None;
-    egui::Window::new(ui_text(ids::METADATA_MANAGER))
-        .open(&mut open)
-        .collapsible(false)
-        .default_width(540.0)
-        .show(ctx, |ui| {
+    let mut open = dialog::show(
+        ctx,
+        "metadata-manager",
+        ui_text(ids::METADATA_MANAGER),
+        540.0,
+        |ui| {
             ui.horizontal(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut draft)
                         .id(egui::Id::unique("metadata-manager-search-input"))
+                        .desired_width((ui.available_width() - 120.0).max(80.0))
                         .hint_text(ui_text(ids::METADATA_FIND))
                         .char_limit(128),
                 );
@@ -1413,7 +1437,9 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
                         ui_text(ids::METADATA_FIND),
                     )
                 });
-                if ui.button(ui_text(ids::METADATA_SEARCH)).clicked()
+                if ui
+                    .add(dialog::primary(ui_text(ids::METADATA_SEARCH)))
+                    .clicked()
                     || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 {
                     submitted.clone_from(&draft);
@@ -1458,6 +1484,7 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
                         ui.label(ui_text(ids::METADATA_EMPTY));
                     }
                     egui::ScrollArea::vertical()
+                        .min_scrolled_height(380.0)
                         .max_height(380.0)
                         .show(ui, |ui| {
                             for item in &page.items {
@@ -1509,7 +1536,8 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
                     });
                 }
             }
-        });
+        },
+    );
     if let Some(offset) = load {
         requested_offset = offset;
         app.load_metadata_manager(&submitted, offset);
@@ -1531,16 +1559,17 @@ fn metadata_manager_window(ctx: &egui::Context, app: &mut KattriApp) {
 /// Editable server-account preferences. Everything here lives on the Jellyfin user, so the form
 /// edits a local draft and Save patches only the changed fields through the API.
 fn account_preferences_window(ctx: &egui::Context, app: &mut KattriApp) {
+    let colors = crate::theme::active_palette();
     let id = egui::Id::unique("account-preferences-draft");
-    let mut open = true;
     let mut save = None;
-    egui::Window::new(ui_text(ids::ACCOUNT_TITLE))
-        .open(&mut open)
-        .collapsible(false)
-        .default_width(460.0)
-        .show(ctx, |ui| {
+    let open = dialog::show(
+        ctx,
+        "account-preferences",
+        ui_text(ids::ACCOUNT_TITLE),
+        460.0,
+        |ui| {
             if let Some(name) = app.user_name.as_deref() {
-                ui.heading(name);
+                ui.label(RichText::new(name).size(16.0).strong().color(colors.text));
             }
             ui.label(ui_text(ids::ACCOUNT_HELP));
             if app.account_preferences_saved {
@@ -1618,7 +1647,7 @@ fn account_preferences_window(ctx: &egui::Context, app: &mut KattriApp) {
                     ui.horizontal(|ui| {
                         let dirty = draft.differs_from(prefs);
                         if ui
-                            .add_enabled(dirty, egui::Button::new(ui_text(ids::ACCOUNT_SAVE)))
+                            .add_enabled(dirty, dialog::primary(ui_text(ids::ACCOUNT_SAVE)))
                             .on_hover_text(ui_text(ids::ACCOUNT_SAVE_HELP))
                             .clicked()
                         {
@@ -1637,10 +1666,14 @@ fn account_preferences_window(ctx: &egui::Context, app: &mut KattriApp) {
                 ctx.data_mut(|data| data.remove::<AccountDraft>(id));
                 app.open_account_preferences(None);
             }
-        });
+        },
+    );
     if let Some(preferences) = save {
         ctx.data_mut(|data| data.remove::<AccountDraft>(id));
         app.open_account_preferences(Some(preferences));
+    }
+    if !open {
+        ctx.data_mut(|data| data.remove::<AccountDraft>(id));
     }
     app.account_preferences_open = open;
 }
@@ -1924,7 +1957,6 @@ fn sign_in_form(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, error: 
 }
 
 fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palette) {
-    let mut open = app.avatar_picker_open;
     let username = app
         .user_name
         .as_deref()
@@ -1933,13 +1965,12 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
         .unwrap_or("Account")
         .to_owned();
     let server_url = app.server_url.trim().to_owned();
-    egui::Window::new("Profile Avatar & Photo")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
+    let open = dialog::show(
+        ctx,
+        "profile-avatar",
+        "Profile Avatar & Photo",
+        380.0,
+        |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 12.0);
             ui.label(
                 RichText::new("Choose an avatar icon")
@@ -1947,6 +1978,9 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                     .color(colors.text),
             );
             let current = app.saved_profiles.avatar_for(&server_url, &username);
+            let columns = ((ui.available_width() + 12.0) / 76.0)
+                .floor()
+                .clamp(1.0, 4.0) as usize;
             egui::Grid::new("avatar_preset_grid")
                 .spacing(egui::vec2(12.0, 12.0))
                 .show(ui, |ui| {
@@ -1955,7 +1989,10 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                         let (rect, resp) =
                             ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::click());
                         avatars::paint_avatar(ui.painter(), rect, &username, &avatar, None, 12.0);
-                        if current == avatar {
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, preset.name)
+                        });
+                        if current == avatar || resp.has_focus() {
                             ui.painter().rect_stroke(
                                 rect.expand(2.0),
                                 theme::corner_radius(theme::RADIUS_CARD),
@@ -1974,7 +2011,7 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                             app.saved_profiles
                                 .set_avatar(&server_url, &username, avatar);
                         }
-                        if idx % 4 == 3 {
+                        if (idx + 1).is_multiple_of(columns) {
                             ui.end_row();
                         }
                     }
@@ -2034,15 +2071,18 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                 }
             }
             if !paths.is_empty() {
-                const COLUMNS: usize = 5;
+                let columns = ((ui.available_width() + 10.0) / 74.0)
+                    .floor()
+                    .clamp(1.0, 5.0) as usize;
                 let mut decode_budget = 4usize;
                 egui::ScrollArea::vertical()
                     .id_salt(("avatar-pack", &pack_id))
+                    .min_scrolled_height(260.0)
                     .max_height(260.0)
-                    .show_rows(ui, 64.0, paths.len().div_ceil(COLUMNS), |ui, rows| {
+                    .show_rows(ui, 64.0, paths.len().div_ceil(columns), |ui, rows| {
                         for row in rows {
-                            let first = row * COLUMNS;
-                            let end = (first + COLUMNS).min(paths.len());
+                            let first = row * columns;
+                            let end = (first + columns).min(paths.len());
                             ui.horizontal(|ui| {
                                 for path in &paths[first..end] {
                                     let path_str = path.to_string_lossy();
@@ -2115,7 +2155,13 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                     .hint_text("C:\\path\\to\\avatar.png"),
             );
             ui.horizontal(|ui| {
-                if ui.button("Apply photo").clicked() {
+                if ui
+                    .add_enabled(
+                        !app.avatar_custom_path_input.trim().is_empty(),
+                        dialog::primary("Apply photo"),
+                    )
+                    .clicked()
+                {
                     let path = app.avatar_custom_path_input.trim().to_owned();
                     if !path.is_empty() {
                         app.avatar_cache.invalidate(&path);
@@ -2135,7 +2181,8 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                     );
                 }
             });
-        });
+        },
+    );
     app.avatar_picker_open = open;
 }
 
@@ -5176,7 +5223,12 @@ fn details_panel(
                 }
                 if !app.item_extras.is_empty() {
                     ui.add_space(14.0);
-                    ui.heading(ui_text(ids::DETAIL_EXTRAS));
+                    ui.label(
+                        RichText::new(ui_text(ids::DETAIL_EXTRAS))
+                            .size(20.0)
+                            .strong()
+                            .color(colors.text),
+                    );
                     egui::ScrollArea::horizontal()
                         .id_salt("detail_extras")
                         .auto_shrink([false, true])
@@ -5198,7 +5250,12 @@ fn details_panel(
                 }
                 if item.item_type.as_deref() == Some("Episode") && !app.season_siblings.is_empty() {
                     ui.add_space(16.0);
-                    ui.heading(ui_text(ids::DETAIL_MORE_FROM_SEASON));
+                    ui.label(
+                        RichText::new(ui_text(ids::DETAIL_MORE_FROM_SEASON))
+                            .size(20.0)
+                            .strong()
+                            .color(colors.text),
+                    );
                     ui.add_space(8.0);
                     egui::ScrollArea::horizontal()
                         .id_salt("detail_season_siblings")
@@ -5376,7 +5433,12 @@ fn details_panel(
                         }
                     });
                     ui.add_space(14.0);
-                    ui.heading(ui_text(ids::SERIES_HEADING_SEASONS));
+                    ui.label(
+                        RichText::new(ui_text(ids::SERIES_HEADING_SEASONS))
+                            .size(20.0)
+                            .strong()
+                            .color(colors.text),
+                    );
                     if app.series.seasons_loading {
                         ui.horizontal(|ui| {
                             ui.spinner();

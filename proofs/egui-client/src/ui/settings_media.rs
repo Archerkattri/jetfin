@@ -240,6 +240,13 @@ pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             &mut playback.auto_play_next_episode,
             ui_text(ids::SETTINGS_MEDIA_AUTO_PLAY_NEXT_EPISODE),
         );
+        ui.checkbox(&mut playback.anime_canon_mode, "Anime canon mode");
+        muted(
+            ui,
+            colors,
+            "Skip [F] and [Filler] in series navigation and shuffle. Mixed [C/F] episodes stay in the lineup.",
+            12.0,
+        );
         ui.checkbox(
             &mut playback.theme_media,
             ui_text(ids::SETTINGS_MEDIA_THEME_MEDIA),

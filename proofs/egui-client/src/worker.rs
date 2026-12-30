@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
 
 mod avatar_pack;
+mod canon;
+pub(crate) use canon::is_filler;
 mod body;
 mod clock_sampler;
 mod custom_backdrop;
@@ -39,7 +41,7 @@ use jellyfin_api::{
     AdminUser, AdminUserPolicyChanges, ApiError, BackdropImageError, BaseItemDto, BurnInSubtitle,
     ClientConfig, DeviceProfile, ErrorClass, GuideWindow, ItemFilter, ItemQuery, ItemSortBy,
     ItemSortOrder, ItemsResponse, JellyfinClient, JellyfinTicks, LiveTvChannelPage,
-    LiveTvProgramPage, MediaSegmentType, PlayMethod, PlaybackInfoRequest, PlaybackInfoResponse,
+    LiveTvProgramPage, PlayMethod, PlaybackInfoRequest, PlaybackInfoResponse,
     PlaybackRequestOverrides, PlaybackSourceRequestOptions, PlaylistEntry, PublicSystemInfo,
     QuickConnectRequest, QuickConnectStatus, Session, UserDto, UserItemDataDto, UserView,
     XRayTimeline,
@@ -572,6 +574,11 @@ impl RemoteControlAction {
 }
 
 pub enum WorkerEvent {
+    TranscriptLoaded {
+        request_id: u64,
+        epoch: Epoch,
+        transcript: kattri_client_core::timed_text::Transcript,
+    },
     SessionScoped {
         epoch: Epoch,
         event: Box<WorkerEvent>,
@@ -1538,6 +1545,7 @@ impl WorkerEvent {
             | Self::PlaylistItemsFailed { epoch, .. }
             | Self::XRaySupport { epoch, .. }
             | Self::XRayTimelineLoaded { epoch, .. }
+            | Self::TranscriptLoaded { epoch, .. }
             | Self::MediaSegmentsLoaded { epoch, .. }
             | Self::MediaSegmentsFailed { epoch, .. }
             | Self::AdjacentEpisodesLoaded { epoch, .. }
@@ -1732,6 +1740,12 @@ mod admin_user_command_tests {
 }
 
 pub(crate) enum WorkerCommand {
+    ReadTranscript {
+        request_id: u64,
+        epoch: Epoch,
+        item_id: String,
+        stream: jellyfin_api::ItemSubtitleStream,
+    },
     CheckServer {
         request_id: u64,
         server_url: String,
@@ -2014,12 +2028,14 @@ pub(crate) enum WorkerCommand {
         season_id: String,
     },
     GetAdjacentEpisodes {
+        canon: bool,
         request_id: u64,
         epoch: Epoch,
         series_id: String,
         episode_id: String,
     },
     GetSeriesNextUp {
+        canon: bool,
         request_id: u64,
         series_id: String,
     },
@@ -2878,6 +2894,21 @@ impl ApiWorker {
         })
     }
 
+    pub(crate) fn read_transcript(
+        &self,
+        request_id: u64,
+        epoch: Epoch,
+        item_id: String,
+        stream: jellyfin_api::ItemSubtitleStream,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::ReadTranscript {
+            request_id,
+            epoch,
+            item_id,
+            stream,
+        })
+    }
+
     pub(crate) fn list_media_segments(
         &self,
         request_id: u64,
@@ -3059,8 +3090,10 @@ impl ApiWorker {
         epoch: Epoch,
         series_id: String,
         episode_id: String,
+        canon: bool,
     ) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::GetAdjacentEpisodes {
+            canon,
             request_id,
             epoch,
             series_id,
@@ -3281,8 +3314,10 @@ impl ApiWorker {
         &self,
         request_id: u64,
         series_id: String,
+        canon: bool,
     ) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::GetSeriesNextUp {
+            canon,
             request_id,
             series_id,
         })
@@ -5987,26 +6022,28 @@ async fn execute_command(
                 )
                 .await;
             }
+            WorkerCommand::ReadTranscript{request_id,epoch,item_id,stream}=>{
+                let transcript=match (client.as_ref(),session.as_ref()){
+                    (Some(client),Some(session))=>{
+                        match tokio::time::timeout(PLAYBACK_EXTERNAL_SUBTITLE_TIMEOUT,
+                            client.subtitle_stream_file(session,&item_id,&stream)).await {
+                            Ok(Ok(bytes))=>kattri_client_core::timed_text::Transcript::parse(&bytes),
+                            _=>Default::default()
+                        }
+                    }
+                    _=>Default::default()
+                };
+                send_event(events,ctx,WorkerEvent::TranscriptLoaded{request_id,epoch,transcript}).await
+            }
             WorkerCommand::ListMediaSegments {
                 request_id,
                 epoch,
                 item_id,
             } => {
-                // Only intro and outro segments are used. The filter keeps the response small.
+                // Include provider extensions such as Credits. Unknown segment types are ignored.
                 let result = match (client.as_ref(), session.as_ref()) {
                     (Some(client), Some(session)) => {
-                        client
-                            .get_media_segments(
-                                session,
-                                &item_id,
-                                &[
-                                    MediaSegmentType::Intro,
-                                    MediaSegmentType::Outro,
-                                    MediaSegmentType::Recap,
-                                    MediaSegmentType::Preview,
-                                    MediaSegmentType::Commercial,
-                                ],
-                            )
+                        client.get_media_segments(session, &item_id, &[])
                             .await
                     }
                     _ => Err(ApiError::InvalidConfiguration),
@@ -6130,12 +6167,13 @@ async fn execute_command(
                 }
             }
             WorkerCommand::GetAdjacentEpisodes {
+                canon,
                 request_id,
                 epoch,
                 series_id,
                 episode_id,
             } => {
-                let adjacent = match (client.as_ref(), session.as_ref()) {
+                let mut adjacent = match (client.as_ref(), session.as_ref()) {
                     (Some(client), Some(session)) => client
                         .adjacent_episodes(session, &series_id, &episode_id)
                         .await
@@ -6145,6 +6183,10 @@ async fn execute_command(
                         }),
                     _ => jellyfin_api::AdjacentEpisodes::default(),
                 };
+                if canon && let (Some(client),Some(session)) = (client.as_ref(),session.as_ref()) {
+                    adjacent.next = canon::neighbor(client,session,&series_id,adjacent.next,true).await;
+                    adjacent.previous = canon::neighbor(client,session,&series_id,adjacent.previous,false).await;
+                }
                 send_event(
                     events,
                     ctx,
@@ -6708,6 +6750,7 @@ async fn execute_command(
                 .await
             }
             WorkerCommand::GetSeriesNextUp {
+                canon,
                 request_id,
                 series_id,
             } => {
@@ -6721,6 +6764,9 @@ async fn execute_command(
                         }),
                     _ => None,
                 };
+                let episode = if canon && let (Some(client), Some(session)) = (client.as_ref(),session.as_ref()) {
+                    canon::neighbor(client,session,&series_id,episode,true).await
+                } else { episode };
                 send_event(
                     events,
                     ctx,

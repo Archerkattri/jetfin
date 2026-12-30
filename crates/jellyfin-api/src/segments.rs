@@ -18,6 +18,7 @@ pub enum MediaSegmentType {
     Commercial,
     Preview,
     Recap,
+    #[serde(alias = "Credits")]
     Outro,
     Intro,
     #[default]
@@ -150,10 +151,15 @@ mod tests {
 
     #[test]
     fn unrecognized_segment_types_decode_as_unknown() {
-        let body =
-            r#"{"Items":[{"Id":"x","ItemId":"y","Type":"Credits","StartTicks":1,"EndTicks":2}]}"#;
+        let body = r#"{"Items":[{"Id":"x","ItemId":"y","Type":"Unrecognized","StartTicks":1,"EndTicks":2}]}"#;
         let response: MediaSegmentsResponse = serde_json::from_str(body).expect("valid fixture");
         assert_eq!(response.items[0].segment_type, MediaSegmentType::Unknown);
+    }
+
+    #[test]
+    fn credits_alias_is_an_outro() {
+        let response:MediaSegmentsResponse=serde_json::from_str(r#"{"Items":[{"Id":"end","ItemId":"item","Type":"Credits","StartTicks":12,"EndTicks":34}]}"#).unwrap();
+        assert_eq!(response.items[0].segment_type, MediaSegmentType::Outro);
     }
 
     #[test]

@@ -233,6 +233,17 @@ impl TvKeyboard {
                 let frame_response = egui::Frame::popup(ui.style())
                     .fill(colors.overlay_fill())
                     .stroke(colors.rim())
+                    .corner_radius(egui::CornerRadius::same(16))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 1,
+                        color: egui::Color32::from_black_alpha(if colors.panel.r() > 128 {
+                            44
+                        } else {
+                            112
+                        }),
+                    })
                     .inner_margin(egui::Margin::symmetric(FRAME_MARGIN_X, FRAME_MARGIN_Y))
                     .show(ui, |ui| {
                         // TV mode spacing raises interact_size.y to 36, which made every

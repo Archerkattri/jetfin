@@ -6,10 +6,12 @@ use kattri_settings::{Settings, SettingsError, load_from_str, to_toml_string};
 const LEGACY_KEY: &str = "skip_outro_delay_secs";
 
 #[test]
-fn skip_defaults_are_off_and_zero() {
+fn skip_buttons_default_on_without_automatic_seeks() {
     let playback = Settings::default().playback;
-    assert!(!playback.skip_intro);
-    assert!(!playback.skip_outro);
+    assert!(playback.skip_intro);
+    assert!(playback.skip_outro);
+    assert!(playback.show_extra_skip_buttons);
+    assert!(!playback.anime_canon_mode);
     assert!(!playback.auto_skip_intro);
     assert!(!playback.auto_skip_outro);
     assert_eq!(playback.outro_delay_ms, 0);
@@ -26,6 +28,7 @@ fn default_settings_round_trip_through_toml() {
 #[test]
 fn populated_skip_keys_round_trip_through_toml() {
     let mut settings = Settings::default();
+    settings.playback.anime_canon_mode = true;
     settings.playback.skip_intro = true;
     settings.playback.skip_outro = true;
     settings.playback.auto_skip_intro = true;
@@ -44,6 +47,7 @@ fn populated_skip_keys_round_trip_through_toml() {
 
     let reloaded = load_from_str(&text).expect("reload");
     assert_eq!(reloaded, settings);
+    assert!(reloaded.playback.anime_canon_mode);
     assert!(reloaded.playback.skip_intro);
     assert!(reloaded.playback.skip_outro);
     assert!(reloaded.playback.auto_skip_intro);

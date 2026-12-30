@@ -15,15 +15,16 @@
 //! GL context instead.
 
 use glow::HasContext;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static SHOT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ENCODING: AtomicBool = AtomicBool::new(false);
 static RAW_FRAME: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: Mutex<VecDeque<Vec<egui::Event>>> = Mutex::new(VecDeque::new());
-static TREE: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+static TREE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static LAST_VALUES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 fn debug_dir() -> Option<PathBuf> {
@@ -139,7 +140,7 @@ fn parse_command(line: &str, window: &winit::window::Window) {
             }
         }
         "shot" => SHOT_REQUESTED.store(true, Ordering::Relaxed),
-        "tree" => dump_tree(),
+        "tree" => TREE_REQUESTED.store(true, Ordering::Relaxed),
         "metrics" => match super::qa_metrics::dump() {
             Ok(()) => log("qa metrics: written"),
             Err(_) => log("qa metrics: write failed"),
@@ -184,48 +185,65 @@ pub fn inject(input: &mut egui::RawInput, window: &winit::window::Window, ctx: &
     }
 }
 
-/// Keeps the latest AccessKit node descriptions from each frame's output.
+/// egui emits a complete tree each pass. Merging passes keeps vanished buttons
+/// clickable in the harness and needlessly formats every frame during a soak.
 pub fn observe_tree(platform: &egui::PlatformOutput) {
+    if !TREE_REQUESTED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let Some(dir) = debug_dir() else { return };
     let Some(update) = platform.accesskit_update.as_ref() else {
         return;
     };
-    let mut tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
-    for (id, node) in &update.nodes {
-        let bounds = node
-            .bounds()
-            .map(|b| {
-                format!(
-                    "[{:.0},{:.0} {:.0}x{:.0}]",
-                    b.x0,
-                    b.y0,
-                    b.x1 - b.x0,
-                    b.y1 - b.y0
-                )
-            })
-            .unwrap_or_default();
-        let label = node.label().or_else(|| node.value()).unwrap_or("");
-        tree.insert(id.0, format!("{:?} {bounds} \"{label}\"", node.role()));
-    }
-}
-
-fn dump_tree() {
-    let Some(dir) = debug_dir() else { return };
-    let tree = TREE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut text = String::new();
-    for line in tree.values() {
-        text.push_str(line);
-        text.push('\n');
-    }
+    let text = tree_text(&update.nodes);
     let outcome = std::fs::write(dir.join("ui-tree.txt"), text);
     log(&format!(
         "ui tree: {} nodes ({})",
-        tree.len(),
+        update.nodes.len(),
         if outcome.is_ok() {
             "ok"
         } else {
             "write failed"
         }
     ));
+}
+
+fn tree_text(nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for (_, node) in nodes {
+        let _ = write!(text, "{:?} ", node.role());
+        if let Some(b) = node.bounds() {
+            let _ = write!(
+                text,
+                "[{:.0},{:.0} {:.0}x{:.0}]",
+                b.x0,
+                b.y0,
+                b.x1 - b.x0,
+                b.y1 - b.y0
+            );
+        }
+        let label = node.label().or_else(|| node.value()).unwrap_or("");
+        let _ = writeln!(text, " \"{label}\"");
+    }
+    text
+}
+
+#[test]
+fn snapshot_drops_widgets_removed_in_the_next_pass() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    for name in ["First", "Second"] {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let _ = ui.button(name);
+        });
+        output.textures_delta.clear();
+        let text = tree_text(&output.platform_output.accesskit_update.unwrap().nodes);
+        assert!(text.contains(name));
+        if name == "Second" {
+            assert!(!text.contains("First"));
+        }
+    }
 }
 
 /// Idle redraws may skip painting, but a readback needs a freshly painted back buffer.
@@ -268,8 +286,13 @@ pub fn capture_if_requested(
     if !wanted || width == 0 || height == 0 {
         return;
     }
+    // Coalesce further requests instead of queueing full-resolution buffers.
+    if ENCODING.swap(true, Ordering::AcqRel) {
+        SHOT_REQUESTED.store(true, Ordering::Release);
+        return;
+    }
     let _ = std::fs::remove_file(&request);
-    if let Some(video) = video {
+    let video_frame = video.and_then(|video| {
         let _state = super::gl_adapter::GlStateSnapshot::capture(std::sync::Arc::clone(gl));
         let [video_width, video_height] = video.size();
         // SAFETY: this name belongs to the current context's video target.
@@ -279,9 +302,28 @@ pub fn capture_if_requested(
                 std::num::NonZeroU32::new(video.framebuffer_id()).map(glow::NativeFramebuffer),
             )
         };
-        capture_framebuffer(gl, &dir, "video-screenshot.png", video_width, video_height);
+        read_rgba(gl, video_width, video_height).map(|pixels| (video_width, video_height, pixels))
+    });
+    // GL readback must happen on this thread. Only owned CPU data crosses to
+    // the encoder. Publish the window last so it also signals video readiness.
+    let Some(frame) = read_rgba(gl, width, height) else {
+        ENCODING.store(false, Ordering::Release);
+        return;
+    };
+    if std::thread::Builder::new()
+        .name("qa-screenshot".into())
+        .spawn(move || {
+            if let Some((w, h, pixels)) = video_frame {
+                write_frame(&dir, "video-screenshot.png", w, h, pixels);
+            }
+            write_frame(&dir, "screenshot.png", width, height, frame);
+            ENCODING.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        ENCODING.store(false, Ordering::Release);
+        log("screenshot: unable to start encoder");
     }
-    capture_framebuffer(gl, &dir, "screenshot.png", width, height);
 }
 
 /// Reads the current framebuffer as upright RGBA rows, without any encoding, for raw capture.
@@ -312,44 +354,16 @@ fn read_rgba(gl: &glow::Context, width: u32, height: u32) -> Option<Vec<u8>> {
     }
     Some(upright)
 }
-fn capture_framebuffer(
-    gl: &glow::Context,
-    dir: &std::path::Path,
-    name: &str,
-    width: u32,
-    height: u32,
-) {
-    if width == 0 || height == 0 {
-        return;
-    }
 
-    let stride = width as usize * 4;
-    let mut pixels = vec![0u8; stride * height as usize];
-    // SAFETY: the host's GL context is current while a frame is presented, and the buffer is
-    // exactly width * height * 4 bytes for an RGBA read.
-    unsafe {
-        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-        gl.read_pixels(
-            0,
-            0,
-            width as i32,
-            height as i32,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelPackData::Slice(Some(&mut pixels)),
-        );
-    }
-    // GL rows run bottom to top and the alpha channel is not meaningful for a window.
-    let mut upright = Vec::with_capacity(pixels.len());
-    for row in pixels.chunks_exact(stride).rev() {
-        upright.extend_from_slice(row);
-    }
+fn write_frame(dir: &std::path::Path, name: &str, width: u32, height: u32, mut upright: Vec<u8>) {
+    // Window alpha is undefined, even though a capture must be fully opaque.
     for alpha in upright.iter_mut().skip(3).step_by(4) {
         *alpha = 255;
     }
     let png = encode_png(width, height, &upright);
     let target = dir.join(name);
-    let outcome = std::fs::write(&target, png);
+    let temporary = target.with_extension("png.part");
+    let outcome = std::fs::write(&temporary, png).and_then(|()| std::fs::rename(temporary, target));
     log(&format!(
         "screenshot {width}x{height} -> {} ({})",
         name,
@@ -362,16 +376,28 @@ fn capture_framebuffer(
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut value = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = if value & 1 != 0 {
+                    (value >> 1) ^ 0xEDB8_8320
+                } else {
+                    value >> 1
+                };
+                bit += 1;
+            }
+            table[i] = value;
+            i += 1;
         }
+        table
+    };
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize];
     }
     !crc
 }
@@ -387,10 +413,11 @@ fn adler32(bytes: &[u8]) -> u32 {
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let mut body = kind.to_vec();
-    body.extend_from_slice(data);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&body).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let checksum = crc32(&out[start..]);
+    out.extend_from_slice(&checksum.to_be_bytes());
 }
 
 /// An RGBA PNG with stored (uncompressed) deflate blocks. Large but dependency-free.
