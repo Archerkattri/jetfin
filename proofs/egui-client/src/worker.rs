@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
 
+mod avatar_pack;
+mod body;
 mod clock_sampler;
 mod custom_backdrop;
 pub(crate) mod device_identity;
@@ -45,7 +47,7 @@ use jellyfin_api::{
 use jellyfin_playback_relay::{RelayHandle, RelayPlaybackUrl};
 use kattri_client_core::epoch::Epoch;
 use kattri_client_core::linked_scope::{ProfileKey, ScopeTag, ServerKey, UserDataKind};
-use kattri_client_core::playback_plan::{PlaybackMethod as PlanMethod, StreamBitrateCap};
+use kattri_client_core::playback_plan::PlaybackMethod as PlanMethod;
 use kattri_client_core::playback_reporting::{PlaybackReportAction, PlaybackReportMetadata};
 use kattri_client_core::played_offline::{OutboxScope, PlayedEdit};
 use kattri_client_core::queue::MAX_QUEUE_LEN;
@@ -55,6 +57,7 @@ use kattri_downloads::manager::{DownloadManager, DownloadOwner};
 use kattri_downloads::verify::Verification;
 use release_check::{
     ReleaseCheckError, ReleaseCheckResult, ReleaseInstallError, ReleaseInstallOutcome,
+    ReleaseInstallStage,
 };
 pub(crate) use saved_sign_in::SavedSignInRequest;
 use saved_sign_in::{SavedEntry, SavedSignInStore};
@@ -154,6 +157,7 @@ pub struct ServerIdentity {
 }
 
 pub struct PreparedPlayback {
+    direct_file_bytes: Option<i64>,
     url: RelayPlaybackUrl,
     relay: Option<RelayHandle>,
     report_metadata: PlaybackReportMetadata,
@@ -249,6 +253,7 @@ impl PreparedPlayback {
         use jellyfin_api::PlayMethod;
         use kattri_client_core::playback_reporting::PlaybackReportMetadata;
         Self {
+            direct_file_bytes: None,
             url: jellyfin_playback_relay::RelayPlaybackUrl::for_test(
                 "http://127.0.0.1:1/r/test/resource",
             ),
@@ -276,6 +281,10 @@ impl PreparedPlayback {
             external_subtitles: Vec::new(),
             default_embedded_subtitle_ordinal: None,
         }
+    }
+
+    pub fn direct_file_bytes(&self) -> Option<i64> {
+        self.direct_file_bytes
     }
 
     pub(crate) fn live_stream_id(&self) -> Option<&str> {
@@ -514,8 +523,19 @@ pub(crate) enum RemoteControlAction {
     },
     Pause,
     Resume,
+    Stop,
+    NextTrack,
+    PreviousTrack,
     Seek {
         position: jellyfin_api::JellyfinTicks,
+    },
+    SetVolume {
+        volume: u8,
+    },
+    ToggleMute,
+    SendMessage {
+        header: String,
+        text: String,
     },
 }
 
@@ -525,7 +545,13 @@ pub(crate) enum RemoteControlKind {
     PlayItem,
     Pause,
     Resume,
+    Stop,
+    NextTrack,
+    PreviousTrack,
     Seek,
+    SetVolume,
+    ToggleMute,
+    SendMessage,
 }
 
 impl RemoteControlAction {
@@ -534,7 +560,13 @@ impl RemoteControlAction {
             Self::PlayItem { .. } => RemoteControlKind::PlayItem,
             Self::Pause => RemoteControlKind::Pause,
             Self::Resume => RemoteControlKind::Resume,
+            Self::Stop => RemoteControlKind::Stop,
+            Self::NextTrack => RemoteControlKind::NextTrack,
+            Self::PreviousTrack => RemoteControlKind::PreviousTrack,
             Self::Seek { .. } => RemoteControlKind::Seek,
+            Self::SetVolume { .. } => RemoteControlKind::SetVolume,
+            Self::ToggleMute => RemoteControlKind::ToggleMute,
+            Self::SendMessage { .. } => RemoteControlKind::SendMessage,
         }
     }
 }
@@ -554,6 +586,11 @@ pub enum WorkerEvent {
     ReleaseCheckFinished {
         request_id: u64,
         result: Result<ReleaseCheckResult, ReleaseCheckError>,
+    },
+    ReleaseInstallProgress {
+        request_id: u64,
+        version: String,
+        stage: ReleaseInstallStage,
     },
     ReleaseInstallFinished {
         request_id: u64,
@@ -1100,6 +1137,7 @@ pub enum WorkerEvent {
         request_id: u64,
         pack: String,
         paths: Vec<PathBuf>,
+        missing: usize,
     },
     CharacterAvatarPackFailed {
         request_id: u64,
@@ -1370,6 +1408,12 @@ pub enum WorkerEvent {
         request_id: u64,
         item_id: String,
         message: String,
+    },
+    /// On-demand offline file verification finished without starting playback.
+    DownloadVerified {
+        request_id: u64,
+        item_id: String,
+        error: Option<String>,
     },
     /// A download command could not be carried out. The message is safe to show.
     DownloadFailed {
@@ -1856,6 +1900,11 @@ pub(crate) enum WorkerCommand {
         /// is authoritative and the row owner is never substituted for it.
         row_owner: Option<DownloadOwner>,
     },
+    DownloadVerify {
+        request_id: u64,
+        item_id: String,
+        row_owner: Option<DownloadOwner>,
+    },
     LoadHomeRow {
         request_id: u64,
         epoch: Epoch,
@@ -2271,12 +2320,14 @@ pub(crate) enum WorkerCommand {
     },
     CheckLatestRelease {
         request_id: u64,
+        channel: kattri_settings::UpdateChannel,
     },
     InstallRelease {
         request_id: u64,
         version: String,
         download_url: String,
         sha256_url: Option<String>,
+        profile_name: Option<String>,
     },
     /// One Requests & Manage action or list load.
     MediaRequests {
@@ -3705,9 +3756,15 @@ impl ApiWorker {
     }
 
     /// Queue a manual informational release metadata check.
-    pub(crate) fn check_latest_release(&self, request_id: u64) -> Result<(), WorkerSubmitError> {
-        self.commands
-            .send(WorkerCommand::CheckLatestRelease { request_id })
+    pub(crate) fn check_latest_release(
+        &self,
+        request_id: u64,
+        channel: kattri_settings::UpdateChannel,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::CheckLatestRelease {
+            request_id,
+            channel,
+        })
     }
 
     /// Download, verify, and launch a GitHub Release installer.
@@ -3717,12 +3774,14 @@ impl ApiWorker {
         version: String,
         download_url: String,
         sha256_url: Option<String>,
+        profile_name: Option<String>,
     ) -> Result<(), WorkerSubmitError> {
         self.commands.send(WorkerCommand::InstallRelease {
             request_id,
             version,
             download_url,
             sha256_url,
+            profile_name,
         })
     }
 
@@ -4571,9 +4630,18 @@ async fn execute_command(
 
                 let identity = server_identity(&public_info);
                 let user = new_session.user.clone();
+                let mut saved_for_user = saved.clone();
+                let normalized_user = user.name.trim().to_ascii_lowercase();
+                if !normalized_user.is_empty() {
+                    let base = saved_for_user
+                        .scope
+                        .split_once("::")
+                        .map_or(saved_for_user.scope.as_str(), |(profile, _)| profile);
+                    saved_for_user.scope = format!("{base}::{normalized_user}");
+                }
                 saved_sign_in = saved_sign_in::apply_after_sign_in(
                     &events.saved_sign_in,
-                    &saved,
+                    &saved_for_user,
                     &new_client,
                     identity.id.as_deref(),
                     new_session.token_for_credential_store().as_str(),
@@ -5593,9 +5661,33 @@ async fn execute_command(
                         RemoteControlAction::Resume => {
                             client.remote_resume(session, &target_session_id).await
                         }
+                        RemoteControlAction::Stop => {
+                            client.remote_stop(session, &target_session_id).await
+                        }
+                        RemoteControlAction::NextTrack => {
+                            client.remote_next_track(session, &target_session_id).await
+                        }
+                        RemoteControlAction::PreviousTrack => {
+                            client
+                                .remote_previous_track(session, &target_session_id)
+                                .await
+                        }
                         RemoteControlAction::Seek { position } => {
                             client
                                 .remote_seek(session, &target_session_id, *position)
+                                .await
+                        }
+                        RemoteControlAction::SetVolume { volume } => {
+                            client
+                                .remote_set_volume(session, &target_session_id, *volume)
+                                .await
+                        }
+                        RemoteControlAction::ToggleMute => {
+                            client.remote_toggle_mute(session, &target_session_id).await
+                        }
+                        RemoteControlAction::SendMessage { header, text } => {
+                            client
+                                .remote_send_message(session, &target_session_id, header, text)
                                 .await
                         }
                     },
@@ -7302,11 +7394,12 @@ async fn execute_command(
                 .await;
             }
             WorkerCommand::FetchCharacterAvatarPack { request_id, pack } => {
-                let event = match fetch_character_avatar_pack(&pack).await {
-                    Ok(paths) => WorkerEvent::CharacterAvatarPackLoaded {
+                let event = match avatar_pack::fetch(&pack).await {
+                    Ok((paths, missing)) => WorkerEvent::CharacterAvatarPackLoaded {
                         request_id,
                         pack,
                         paths,
+                        missing,
                     },
                     Err(message) => {
                         WorkerEvent::CharacterAvatarPackFailed { request_id, message }
@@ -8642,6 +8735,37 @@ async fn execute_command(
                 };
                 send_event(events, ctx, event).await;
             }
+            WorkerCommand::DownloadVerify {
+                request_id,
+                item_id,
+                row_owner,
+            } => {
+                let event = match session.as_ref() {
+                    Some(session) => match downloads::session_owner(session) {
+                        Ok(owner) => downloads::verify_event(
+                            downloads.as_deref(),
+                            request_id,
+                            &item_id,
+                            &owner,
+                        ),
+                        Err(message) => downloads::verify_failed(request_id, &item_id, message),
+                    },
+                    None => match row_owner {
+                        Some(owner) => downloads::verify_event(
+                            downloads.as_deref(),
+                            request_id,
+                            &item_id,
+                            &owner,
+                        ),
+                        None => downloads::verify_failed(
+                            request_id,
+                            &item_id,
+                            "This download was saved without an owner. Download it again to play it.",
+                        ),
+                    },
+                };
+                send_event(events, ctx, event).await;
+            }
             WorkerCommand::ApplyUpdate { request_id, job } => {
                 let outcome = update::run_apply(*job).await;
                 send_event(
@@ -8682,8 +8806,11 @@ async fn execute_command(
             } => {
                 update::run_mark_healthy(store_dir, running_version).await;
             }
-            WorkerCommand::CheckLatestRelease { request_id } => {
-                let result = release_check::fetch_latest(env!("CARGO_PKG_VERSION")).await;
+            WorkerCommand::CheckLatestRelease {
+                request_id,
+                channel,
+            } => {
+                let result = release_check::fetch_latest(env!("CARGO_PKG_VERSION"), channel).await;
                 send_event(
                     events,
                     ctx,
@@ -8696,11 +8823,22 @@ async fn execute_command(
                 version,
                 download_url,
                 sha256_url,
+                profile_name,
             } => {
+                let progress_version = version.clone();
                 let result = release_check::download_and_launch_release(
                     &version,
                     &download_url,
                     sha256_url.as_deref(),
+                    profile_name.as_deref(),
+                    |stage| {
+                        let _ = events.sender.try_send(WorkerEvent::ReleaseInstallProgress {
+                            request_id,
+                            version: progress_version.clone(),
+                            stage,
+                        });
+                        ctx.request_repaint();
+                    },
                 )
                 .await;
                 send_event(
@@ -9631,99 +9769,6 @@ async fn start_primary_artwork_load(
     }
 }
 
-async fn fetch_character_avatar_pack(pack: &str) -> Result<Vec<PathBuf>, String> {
-    let dir = crate::ui::avatars::local_avatar_pack_dir(pack)
-        .ok_or_else(|| "Could not resolve local avatar folder.".to_owned())?;
-    tokio::fs::create_dir_all(&dir)
-        .await
-        .map_err(|e| format!("Could not create avatar folder: {e}"))?;
-    let cached = crate::ui::avatars::list_cached_pack_avatars(pack);
-    if !cached.is_empty() {
-        return Ok(cached);
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("jellyfin-kattri")
-        .build()
-        .map_err(|e| format!("Could not build HTTP client: {e}"))?;
-    let safe_pack: String = pack
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let list_url =
-        format!("https://api.github.com/repos/cedev-1/jellyfin-avatars/contents/{safe_pack}");
-    let response = client
-        .get(&list_url)
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach character pack index: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Character pack index returned HTTP {}",
-            response.status()
-        ));
-    }
-    let entries: Vec<serde_json::Value> = response
-        .json()
-        .await
-        .map_err(|e| format!("Invalid character pack index: {e}"))?;
-    let mut paths = Vec::new();
-    for entry in entries.into_iter().take(48) {
-        if paths.len() >= 24 {
-            break;
-        }
-        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
-            continue;
-        }
-        let Some(dl_url) = entry.get("download_url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !dl_url.starts_with("https://") {
-            continue;
-        }
-        let safe_name: String = name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-            .collect();
-        if safe_name.is_empty() {
-            continue;
-        }
-        let target = dir.join(&safe_name);
-        let non_empty = tokio::fs::metadata(&target)
-            .await
-            .is_ok_and(|meta| meta.len() > 0);
-        if !non_empty
-            && let Ok(resp) = client.get(dl_url).send().await
-            && resp.status().is_success()
-            && let Ok(bytes) = resp.bytes().await
-            && !bytes.is_empty()
-            && bytes.len() <= 4 * 1024 * 1024
-        {
-            let tmp = target.with_extension("tmp");
-            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, &target).await;
-            } else {
-                let _ = tokio::fs::remove_file(&tmp).await;
-            }
-        }
-        if tokio::fs::metadata(&target)
-            .await
-            .is_ok_and(|meta| meta.len() > 0)
-        {
-            paths.push(target);
-        }
-    }
-    if paths.is_empty() {
-        return Err("No character icons found in that pack.".to_owned());
-    }
-    paths.sort();
-    Ok(paths)
-}
-
 async fn start_logo_artwork_load(
     generation: u64,
     item_id: String,
@@ -10378,6 +10423,12 @@ fn prepare_playback(preparation: PlaybackPreparation<'_>) -> Result<PreparedPlay
     )
     .map_err(|error| error.to_string())?;
     Ok(PreparedPlayback {
+        direct_file_bytes: media_source.size.filter(|size| {
+            *size > 0
+                && play_method == PlayMethod::DirectPlay
+                && media_source.live_stream_id.is_none()
+                && !media_source.is_infinite_stream
+        }),
         url,
         relay: Some(relay),
         start_time_ticks,
@@ -10739,86 +10790,59 @@ async fn prepare_quality_replacement(
     let Some(cached) = cached else {
         return Err(ApiError::InvalidResponse);
     };
-    let base_profile = cached.request.device_profile.clone().unwrap_or_default();
-    let request = PlaybackInfoRequest::for_mpv_profile(
-        base_profile.with_bitrate_cap(bitrate_cap),
-        PlaybackRequestOverrides {
-            max_streaming_bitrate: bitrate_cap,
-            force_transcode: false,
-        },
+    // Changing quality must not switch to a different edit or discard an
+    // explicit transcode policy. Ask for the active source and check the reply
+    // even when a server ignores MediaSourceId or returns reordered versions.
+    let overrides = PlaybackRequestOverrides {
+        max_streaming_bitrate: bitrate_cap,
+        force_transcode: cached.request.enable_direct_play == Some(false)
+            && cached.request.enable_direct_stream == Some(false),
+    };
+    let mut request = PlaybackInfoRequest::for_mpv_profile(
+        cached.request.device_profile.clone().unwrap_or_default(),
+        overrides,
     );
+    request.media_source_id = source_id.clone();
     let response = client.playback_info(session, &item_id, &request).await?;
     if response.error_code.is_some() {
         return Err(ApiError::InvalidResponse);
     }
-    let cap = StreamBitrateCap {
-        bits_per_second: bitrate_cap,
-    };
-    let profile = request.device_profile.clone().unwrap_or_default();
-    let selection =
-        kattri_client_core::playback_plan::select_playback_info_source_for_profile_with_cap(
-            &response, &profile, cap,
-        )
-        .ok_or(ApiError::InvalidResponse)?;
-    // Keep the negotiated media source identity across the renegotiation when the
-    // server still offers a cap-eligible method on it; otherwise use the first
-    // cap-eligible source from the profile-aware selection.
-    let source_index = source_id
-        .as_deref()
-        .and_then(|wanted| {
-            response
+    let source_index = match source_id.as_deref() {
+        Some(id) if !id.trim().is_empty() => {
+            let mut matches = response
                 .media_sources
                 .iter()
-                .position(|source| source.id.as_deref() == Some(wanted))
-        })
-        .filter(|candidate| {
-            kattri_client_core::playback_plan::playback_info_candidates_for_profile_with_cap(
-                &response, &profile, cap,
-            )
-            .any(|candidate_selection| candidate_selection.source_index == *candidate)
-        })
-        .unwrap_or(selection.source_index);
-    // Recompute the best method for the source actually chosen, so the method can
-    // never belong to a different source than the one whose URL is built.
-    let method = kattri_client_core::playback_plan::playback_info_candidates_for_profile_with_cap(
-        &response, &profile, cap,
-    )
-    .find(|candidate| candidate.source_index == source_index)
-    .map(|candidate| match candidate.method {
-        PlanMethod::DirectPlay => PlayMethod::DirectPlay,
-        PlanMethod::DirectStream => PlayMethod::DirectStream,
-        PlanMethod::Transcode => PlayMethod::Transcode,
-    })
-    .unwrap_or_else(|| match selection.method {
-        PlanMethod::DirectPlay => PlayMethod::DirectPlay,
-        PlanMethod::DirectStream => PlayMethod::DirectStream,
-        PlanMethod::Transcode => PlayMethod::Transcode,
-    });
-    // A finite cap cannot be truthfully enforced by DirectPlay/DirectStream when
-    // the selected source bitrate is unknown. Reject unless the same source has a
-    // verifiable cap-enforcing transcode alternative.
-    if bitrate_cap.is_some_and(|cap_bps| cap_bps > 0)
-        && matches!(method, PlayMethod::DirectPlay | PlayMethod::DirectStream)
-    {
-        let source_bitrate_known = response
-            .media_sources
-            .get(source_index)
-            .and_then(|source| source.bitrate)
-            .is_some_and(|bitrate| bitrate > 0);
-        if !source_bitrate_known {
-            let has_transcode_alternative =
-                kattri_client_core::playback_plan::playback_info_candidates_for_profile_with_cap(
-                    &response, &profile, cap,
-                )
-                .any(|candidate| {
-                    candidate.source_index == source_index
-                        && candidate.method == PlanMethod::Transcode
-                });
-            if !has_transcode_alternative {
+                .enumerate()
+                .filter(|(_, source)| source.id.as_deref() == Some(id));
+            let (index, _) = matches.next().ok_or(ApiError::InvalidResponse)?;
+            if matches.next().is_some() {
                 return Err(ApiError::InvalidResponse);
             }
+            index
         }
-    }
+        None if cached.response.media_sources.len() == 1 && response.media_sources.len() == 1 => 0,
+        _ => return Err(ApiError::InvalidResponse),
+    };
+    let source = &response.media_sources[source_index];
+    let profile = request
+        .device_profile
+        .as_ref()
+        .ok_or(ApiError::InvalidResponse)?;
+    let assessment = kattri_client_core::playback_plan::assess_source(source, profile, overrides);
+    // For an explicit quality change an unknown source rate cannot demonstrate
+    // compliance. Select the negotiated transcode or keep the current stream.
+    let capabilities = assessment.capabilities;
+    let method = if assessment.bitrate_unknown_under_cap {
+        (capabilities.supports_transcoding && capabilities.has_transcoding_url)
+            .then_some(PlanMethod::Transcode)
+    } else {
+        capabilities.preferred_method()
+    };
+    let method = match method.ok_or(ApiError::InvalidResponse)? {
+        PlanMethod::DirectPlay => PlayMethod::DirectPlay,
+        PlanMethod::DirectStream => PlayMethod::DirectStream,
+        PlanMethod::Transcode => PlayMethod::Transcode,
+    };
     let rebuilt = CachedPlaybackInfo {
         request_id: negotiation_id,
         item_id: item_id.clone(),
@@ -12490,6 +12514,81 @@ mod live_tv_worker_tests {
             "unverified finite cap should be rejected as invalid response: {error:?}"
         );
         fixture.abort();
+    }
+
+    #[tokio::test]
+    async fn quality_replacement_preserves_the_cut_and_uses_the_negotiated_transcode() {
+        use super::{
+            CachedPlaybackInfo, QualityChange, QualityReplacementPreparation,
+            prepare_quality_replacement,
+        };
+        use jellyfin_api::{
+            PlaybackInfoRequest, PlaybackRequestOverrides, baseline_device_profile,
+        };
+
+        for (rate, force, offered, can_replace) in [
+            (None, false, "extended", true),
+            (Some(2_000_000), true, "extended", true),
+            (Some(2_000_000), false, "theatrical", false),
+        ] {
+            let source = json!({
+                "Id": "extended", "Container": "mkv", "SupportsDirectPlay": true,
+                "SupportsTranscoding": true, "Bitrate": rate,
+                "TranscodingUrl": "/Videos/item-1/master.m3u8",
+                "MediaStreams": [
+                    {"Type": "Video", "Codec": "h264", "BitDepth": 8, "VideoRangeType": "SDR"},
+                    {"Type": "Audio", "Codec": "aac", "IsDefault": true, "Index": 1}
+                ]
+            });
+            let mut fresh = source.clone();
+            fresh["Id"] = json!(offered);
+            let (url, _requests, fixture) =
+                spawn_fixture_with_playback_info(200, Some(json!({"MediaSources":[fresh]}))).await;
+            let (client, session) = authenticated_client(&url).await;
+            let cached = CachedPlaybackInfo {
+                request_id: 1,
+                item_id: "item-1".to_owned(),
+                is_audio: false,
+                request: PlaybackInfoRequest::for_mpv_profile(
+                    baseline_device_profile(),
+                    PlaybackRequestOverrides {
+                        force_transcode: force,
+                        ..Default::default()
+                    },
+                ),
+                response: serde_json::from_value(json!({"MediaSources":[source]})).unwrap(),
+            };
+            let mut relay_http = None;
+            let result = prepare_quality_replacement(QualityReplacementPreparation {
+                client: &client,
+                session: &session,
+                cached: Some(&cached),
+                relay_http: &mut relay_http,
+                change: QualityChange {
+                    playback_generation: 7,
+                    negotiation_id: 1,
+                    item_id: "item-1".into(),
+                    source_id: Some("extended".into()),
+                    bitrate_cap: Some(4_000_000),
+                    start_time_ticks: Some(123),
+                    burn_in_subtitles: false,
+                    subtitle_stream_index: None,
+                },
+            })
+            .await;
+            fixture.abort();
+            if can_replace {
+                let (prepared, updated) = result.expect("same cut available");
+                let (_, _, report, _) = prepared.into_parts();
+                assert_eq!(report.play_method, jellyfin_api::PlayMethod::Transcode);
+                assert_eq!(updated.request.enable_direct_play, Some(!force));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(jellyfin_api::ApiError::InvalidResponse)
+                ));
+            }
+        }
     }
 
     #[tokio::test]

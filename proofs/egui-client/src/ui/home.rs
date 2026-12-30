@@ -289,6 +289,15 @@ pub struct HomeState {
     pub hovered_backdrop_id: Option<String>,
     /// Bumped whenever hero candidates or suppression state may have changed.
     hero_content_version: u64,
+    /// Inline animated Surprise Me dice card at the end of Next Up.
+    surprise_dice: SurpriseDiceState,
+}
+
+#[derive(Clone, Default)]
+struct SurpriseDiceState {
+    rolling_until: Option<f64>,
+    roll_seed: u64,
+    picked: Option<HomeCard>,
 }
 
 /// Hidden Home cards: series ids hide every card of that show, item ids hide one card.
@@ -327,6 +336,7 @@ impl Default for HomeState {
             hero_visible: true,
             hovered_backdrop_id: None,
             hero_content_version: 0,
+            surprise_dice: SurpriseDiceState::default(),
         }
     }
 }
@@ -1024,7 +1034,6 @@ pub struct HomeChrome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomePillTone {
-    Accent,
     Success,
     Neutral,
 }
@@ -1037,17 +1046,16 @@ fn home_pill(
     colors: Palette,
 ) -> egui::Response {
     let fill = match tone {
-        HomePillTone::Accent => colors.accent,
         HomePillTone::Success => colors.success,
         HomePillTone::Neutral => colors.raised,
     };
     let label_color = match tone {
         HomePillTone::Neutral => colors.text,
-        HomePillTone::Accent | HomePillTone::Success => crate::theme::readable_on(fill),
+        HomePillTone::Success => crate::theme::readable_on(fill),
     };
     let status_color = match tone {
         HomePillTone::Neutral => colors.muted,
-        HomePillTone::Accent | HomePillTone::Success => label_color,
+        HomePillTone::Success => label_color,
     };
     let label_galley =
         ui.painter()
@@ -1132,6 +1140,193 @@ pub(super) struct HomeViewOptions {
     pub chrome: HomeChrome,
 }
 
+enum NextUpRowEntry<'a> {
+    Card(&'a HomeCard),
+    Surprise {
+        picked: Option<&'a HomeCard>,
+        rolling: bool,
+    },
+}
+
+impl RowItem for NextUpRowEntry<'_> {
+    fn poster(&self) -> PosterView<'_> {
+        match self {
+            Self::Card(card) => card.poster(),
+            Self::Surprise {
+                picked: Some(card),
+                rolling: false,
+            } => PosterView {
+                id: &card.media.id,
+                title: &card.media.title,
+                subtitle: Some("Surprise pick \u{00b7} Click to play"),
+                progress: None,
+                image: card_artwork(card),
+            },
+            Self::Surprise { rolling: true, .. } => PosterView {
+                id: "home:surprise_dice",
+                title: "Rolling…",
+                subtitle: Some("Picking something to watch"),
+                progress: None,
+                image: None,
+            },
+            Self::Surprise { picked: None, .. } => PosterView {
+                id: "home:surprise_dice",
+                title: "Surprise Me",
+                subtitle: Some("Roll the dice for a pick"),
+                progress: None,
+                image: None,
+            },
+        }
+    }
+
+    fn accessible_name(&self) -> String {
+        match self {
+            Self::Card(card) => card.accessible_name(),
+            Self::Surprise {
+                picked: Some(card),
+                rolling: false,
+            } => format!("Surprise pick: {}", card.media.title),
+            Self::Surprise { .. } => "Surprise Me".to_owned(),
+        }
+    }
+}
+
+/// Paints the animated tumbling die inside the trailing Next Up Surprise Me card.
+/// Returns `true` if the user clicked the small re-roll badge on an already-revealed card.
+fn paint_surprise_dice_card(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    colors: Palette,
+    dice: &SurpriseDiceState,
+    now_seconds: f64,
+    reduce_motion: bool,
+) -> bool {
+    let rolling = dice.rolling_until.is_some_and(|until| now_seconds < until);
+    let revealed = dice.picked.is_some() && !rolling;
+    let painter = ui.painter_at(rect);
+
+    if revealed {
+        // Subtle re-roll die pill in the top-right corner of the revealed media card.
+        let badge_size = egui::vec2(76.0, 24.0);
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - badge_size.x - 8.0, rect.top() + 8.0),
+            badge_size,
+        );
+        let badge_resp = ui.interact(
+            badge_rect,
+            ui.scope_id().with("home_surprise_reroll"),
+            egui::Sense::click(),
+        );
+        let bg = if badge_resp.hovered() {
+            colors.accent
+        } else {
+            egui::Color32::from_rgba_unmultiplied(15, 17, 24, 215)
+        };
+        painter.rect_filled(badge_rect, 12.0, bg);
+        painter.rect_stroke(
+            badge_rect,
+            12.0,
+            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(45)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Roll again",
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+        return badge_resp.clicked();
+    }
+
+    // Idle or rolling card face: rich dark accent gradient + animated tumbling die.
+    let radius = crate::theme::corner_radius(crate::theme::RADIUS_CARD);
+    painter.rect_filled(rect, radius, colors.surface());
+    painter.rect_filled(rect, radius, colors.accent.gamma_multiply(0.16));
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(
+            1.5,
+            if rolling {
+                colors.accent
+            } else {
+                colors.accent.gamma_multiply(0.45)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let progress = if rolling {
+        let remaining = dice
+            .rolling_until
+            .map_or(0.0, |until| (until - now_seconds).max(0.0));
+        (1.0 - (remaining / 0.75)).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let angle = if rolling && !reduce_motion {
+        progress * std::f32::consts::TAU * 2.5
+    } else {
+        -0.12
+    };
+    let bounce = if rolling && !reduce_motion {
+        (progress * std::f32::consts::PI * 3.0).sin().abs() * 10.0
+    } else {
+        0.0
+    };
+    let center = rect.center() - egui::vec2(0.0, bounce);
+    let die_half = (rect.height() * 0.24).clamp(20.0, 34.0);
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let rot = |dx: f32, dy: f32| -> egui::Pos2 {
+        egui::pos2(
+            center.x + dx * cos_a - dy * sin_a,
+            center.y + dx * sin_a + dy * cos_a,
+        )
+    };
+    // Soft glow behind the die
+    painter.circle_filled(
+        center,
+        die_half * 1.45,
+        colors
+            .accent
+            .gamma_multiply(if rolling { 0.30 } else { 0.16 }),
+    );
+    let corners = vec![
+        rot(-die_half, -die_half),
+        rot(die_half, -die_half),
+        rot(die_half, die_half),
+        rot(-die_half, die_half),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        corners,
+        egui::Color32::from_rgb(245, 247, 252),
+        egui::Stroke::new(1.5, colors.accent.gamma_multiply(0.8)),
+    ));
+
+    let face: u8 = if rolling {
+        (((now_seconds * 14.0) as u64 + dice.roll_seed) % 6) as u8 + 1
+    } else {
+        5
+    };
+    let p = die_half * 0.48;
+    let pip_r = (die_half * 0.14).max(2.6);
+    let pips: &[(f32, f32)] = match face {
+        1 => &[(0.0, 0.0)],
+        2 => &[(-p, -p), (p, p)],
+        3 => &[(-p, -p), (0.0, 0.0), (p, p)],
+        4 => &[(-p, -p), (p, -p), (-p, p), (p, p)],
+        5 => &[(-p, -p), (p, -p), (0.0, 0.0), (-p, p), (p, p)],
+        _ => &[(-p, -p), (p, -p), (-p, 0.0), (p, 0.0), (-p, p), (p, p)],
+    };
+    let pip_color = egui::Color32::from_rgb(24, 27, 38);
+    for &(px, py) in pips {
+        painter.circle_filled(rot(px, py), pip_r, pip_color);
+    }
+    false
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     state: &mut HomeState,
@@ -1159,42 +1354,32 @@ pub(super) fn show(
     }: HomeViewOptions,
 ) -> Option<HomeAction> {
     let mut chrome_action = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (status, tone) = if chrome.kids_mode_active {
-            ("On", HomePillTone::Success)
-        } else if chrome.kids_mode_configured {
-            ("Off", HomePillTone::Neutral)
-        } else {
-            ("Set up", HomePillTone::Neutral)
-        };
-        for (id, response, selection) in [
-            (
-                "home:surprise",
-                home_pill(ui, "Surprise Me", None, HomePillTone::Accent, colors),
-                HomeAction::OpenSurpriseMe,
-            ),
-            (
-                "home:kids",
-                home_pill(ui, "Kids Mode", Some(status), tone, colors),
-                HomeAction::ToggleKidsMode,
-            ),
-        ] {
+    // Keep Home clean when Kids Mode has never been set up: only show the quick
+    // Kids Mode toggle pill once configured or active (setup lives in Settings).
+    if chrome.kids_mode_configured || chrome.kids_mode_active {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (status, tone) = if chrome.kids_mode_active {
+                ("On", HomePillTone::Success)
+            } else {
+                ("Off", HomePillTone::Neutral)
+            };
+            let response = home_pill(ui, "Kids Mode", Some(status), tone, colors);
             if response.clicked() {
-                chrome_action = Some(selection.clone());
+                chrome_action = Some(HomeAction::ToggleKidsMode);
             }
             focus_entries.push(CardFocus {
                 row: 0,
-                id: FocusId::new(id),
+                id: FocusId::new("home:kids"),
                 center_x: response.rect.center().x,
                 focused: response.has_focus(),
                 response,
                 home_poster: None,
-                selection,
+                selection: HomeAction::ToggleKidsMode,
             });
-        }
-    });
-    ui.add_space(14.0);
+        });
+        ui.add_space(14.0);
+    }
     let mut action = chrome_action;
     let hero_was_visible = state.hero_visible;
     state.hero_visible = false;
@@ -1284,10 +1469,19 @@ pub(super) fn show(
         .filter(|tile| tile.target == HomeViewTarget::AllItems)
         .collect();
     let library_empty_message = state.my_media_empty_message();
+    // Collect a pool of candidate HomeCards for the inline Surprise Me dice card before splitting borrows.
+    let surprise_pool: Vec<HomeCard> = state
+        .rows
+        .iter()
+        .flat_map(|row| row.cards.iter())
+        .filter(|card| !suppression.contains(card))
+        .cloned()
+        .collect();
     let HomeState {
         rows,
         hero,
         libraries,
+        surprise_dice,
         libraries_status,
         hero_visible: hero_visible_out,
         hovered_backdrop_id,
@@ -1381,7 +1575,7 @@ pub(super) fn show(
                 }
                 ui.add_space(26.0);
 
-                if visible_cards.is_empty() {
+                if visible_cards.is_empty() && kind != HomeRowKind::NextUp {
                     ui.label(RichText::new(title).size(22.0).color(colors.text));
                     ui.add_space(8.0);
                     match &row.status {
@@ -1424,55 +1618,210 @@ pub(super) fn show(
                     palette: colors,
                     ..RowOptions::default()
                 };
-                let response = row.poster.show(ui, title, &visible_cards, &options);
-                if hovered_backdrop_id.is_none() {
-                    if let Some(pos) = pointer_hover
-                        && let Some((index, _)) = response
-                            .visible_posters
-                            .iter()
-                            .find(|(_, rect)| rect.contains(pos))
-                        && let Some(card) = visible_cards.get(*index)
+                if kind == HomeRowKind::NextUp {
+                    let is_rolling = surprise_dice
+                        .rolling_until
+                        .is_some_and(|until| now_seconds < until);
+                    if let Some(until) = surprise_dice.rolling_until
+                        && now_seconds >= until
                     {
-                        *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
-                    } else if response.focus_response.has_focus()
-                        && let Some(index) = response.focused
+                        surprise_dice.rolling_until = None;
+                    }
+                    if is_rolling {
+                        ui.ctx().request_repaint();
+                    }
+                    let mut entries: Vec<NextUpRowEntry<'_>> = visible_cards
+                        .iter()
+                        .copied()
+                        .map(NextUpRowEntry::Card)
+                        .collect();
+                    let dice_index = entries.len();
+                    entries.push(NextUpRowEntry::Surprise {
+                        picked: surprise_dice.picked.as_ref(),
+                        rolling: is_rolling,
+                    });
+                    let response = row.poster.show(ui, title, &entries, &options);
+                    let dice_poster_rect = response
+                        .visible_posters
+                        .iter()
+                        .find(|(idx, _)| *idx == dice_index)
+                        .map(|(_, rect)| *rect);
+                    let mut reroll_clicked = false;
+                    if let Some(poster_rect) = dice_poster_rect {
+                        reroll_clicked = paint_surprise_dice_card(
+                            ui,
+                            poster_rect,
+                            colors,
+                            surprise_dice,
+                            now_seconds,
+                            reduce_motion,
+                        );
+                    }
+                    if hovered_backdrop_id.is_none() {
+                        if let Some(pos) = pointer_hover
+                            && let Some((index, _)) = response
+                                .visible_posters
+                                .iter()
+                                .find(|(_, rect)| rect.contains(pos))
+                        {
+                            if let Some(card) = visible_cards.get(*index) {
+                                *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                            } else if *index == dice_index
+                                && let Some(picked) = surprise_dice.picked.as_ref()
+                            {
+                                *hovered_backdrop_id = Some(picked.media.backdrop_id.clone());
+                            }
+                        } else if response.focus_response.has_focus()
+                            && let Some(index) = response.focused
+                            && let Some(card) = visible_cards.get(index)
+                        {
+                            *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        }
+                    }
+                    let overlay_handled = handle_row_card_actions(
+                        ui,
+                        &response,
+                        visible_cards.as_slice(),
+                        Some(kind),
+                        can_hide,
+                    );
+                    let focus_row = $focus_row;
+                    for (index, card) in visible_cards.iter().enumerate() {
+                        let focus_response = response.focus_response.clone();
+                        focus_entries.push(CardFocus {
+                            row: focus_row,
+                            id: FocusId::new(format!("home:row:{kind:?}:{}", card.media.id)),
+                            center_x: response.card_centers[index],
+                            focused: focus_response.has_focus() && response.focused == Some(index),
+                            response: focus_response,
+                            home_poster: Some((HomePosterGroup::Row(kind), index)),
+                            selection: HomeAction::Select(card.media.id.clone()),
+                        });
+                    }
+                    if let Some(&dice_center_x) = response.card_centers.get(dice_index) {
+                        let focus_response = response.focus_response.clone();
+                        let dice_selection = surprise_dice
+                            .picked
+                            .as_ref()
+                            .filter(|_| !is_rolling)
+                            .map_or(HomeAction::OpenSurpriseMe, |picked| {
+                                HomeAction::Play(picked.media.id.clone())
+                            });
+                        focus_entries.push(CardFocus {
+                            row: focus_row,
+                            id: FocusId::new("home:surprise_dice"),
+                            center_x: dice_center_x,
+                            focused: focus_response.has_focus()
+                                && response.focused == Some(dice_index),
+                            response: focus_response,
+                            home_poster: Some((HomePosterGroup::Row(kind), dice_index)),
+                            selection: dice_selection,
+                        });
+                    }
+                    for index in response.visible.clone() {
+                        if let Some(card) = visible_cards.get(index)
+                            && let Some(tag) = card.media.primary_image_tag.as_deref()
+                        {
+                            visible_artwork.push((card.media.artwork_id.clone(), tag.to_owned()));
+                        } else if index == dice_index
+                            && let Some(picked) = surprise_dice.picked.as_ref()
+                            && let Some(tag) = picked.media.primary_image_tag.as_deref()
+                        {
+                            visible_artwork.push((picked.media.artwork_id.clone(), tag.to_owned()));
+                        }
+                    }
+                    let trigger_roll = reroll_clicked
+                        || (response.activated == Some(dice_index)
+                            && (surprise_dice.picked.is_none() || is_rolling));
+                    if trigger_roll {
+                        if !surprise_pool.is_empty() {
+                            surprise_dice.roll_seed = surprise_dice
+                                .roll_seed
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(
+                                    (now_seconds.to_bits() ^ (surprise_pool.len() as u64)) | 1,
+                                );
+                            let current_id =
+                                surprise_dice.picked.as_ref().map(|c| c.media.id.as_str());
+                            let mut pick_idx =
+                                (surprise_dice.roll_seed as usize) % surprise_pool.len();
+                            if surprise_pool.len() > 1
+                                && Some(surprise_pool[pick_idx].media.id.as_str()) == current_id
+                            {
+                                pick_idx = (pick_idx + 1) % surprise_pool.len();
+                            }
+                            surprise_dice.picked = Some(surprise_pool[pick_idx].clone());
+                            surprise_dice.rolling_until = if reduce_motion {
+                                None
+                            } else {
+                                Some(now_seconds + 0.75)
+                            };
+                            ui.ctx().request_repaint();
+                        } else if action.is_none() {
+                            action = Some(HomeAction::OpenSurpriseMe);
+                        }
+                    } else if !overlay_handled && let Some(index) = response.activated {
+                        if index == dice_index {
+                            if let Some(picked) = surprise_dice.picked.as_ref() {
+                                action = action
+                                    .or_else(|| Some(HomeAction::Play(picked.media.id.clone())));
+                            }
+                        } else if let Some(card) = visible_cards.get(index) {
+                            action =
+                                action.or_else(|| Some(HomeAction::Select(card.media.id.clone())));
+                        }
+                    }
+                } else {
+                    let response = row.poster.show(ui, title, &visible_cards, &options);
+                    if hovered_backdrop_id.is_none() {
+                        if let Some(pos) = pointer_hover
+                            && let Some((index, _)) = response
+                                .visible_posters
+                                .iter()
+                                .find(|(_, rect)| rect.contains(pos))
+                            && let Some(card) = visible_cards.get(*index)
+                        {
+                            *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        } else if response.focus_response.has_focus()
+                            && let Some(index) = response.focused
+                            && let Some(card) = visible_cards.get(index)
+                        {
+                            *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        }
+                    }
+                    let overlay_handled = handle_row_card_actions(
+                        ui,
+                        &response,
+                        visible_cards.as_slice(),
+                        Some(kind),
+                        can_hide,
+                    );
+                    let focus_row = $focus_row;
+                    for (index, card) in visible_cards.iter().enumerate() {
+                        let focus_response = response.focus_response.clone();
+                        focus_entries.push(CardFocus {
+                            row: focus_row,
+                            id: FocusId::new(format!("home:row:{kind:?}:{}", card.media.id)),
+                            center_x: response.card_centers[index],
+                            focused: focus_response.has_focus() && response.focused == Some(index),
+                            response: focus_response,
+                            home_poster: Some((HomePosterGroup::Row(kind), index)),
+                            selection: HomeAction::Select(card.media.id.clone()),
+                        });
+                    }
+                    for index in response.visible.clone() {
+                        if let Some(card) = visible_cards.get(index)
+                            && let Some(tag) = card.media.primary_image_tag.as_deref()
+                        {
+                            visible_artwork.push((card.media.artwork_id.clone(), tag.to_owned()));
+                        }
+                    }
+                    if !overlay_handled
+                        && let Some(index) = response.activated
                         && let Some(card) = visible_cards.get(index)
                     {
-                        *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
+                        action = action.or_else(|| Some(HomeAction::Select(card.media.id.clone())));
                     }
-                }
-                let overlay_handled = handle_row_card_actions(
-                    ui,
-                    &response,
-                    visible_cards.as_slice(),
-                    Some(kind),
-                    can_hide,
-                );
-                let focus_row = $focus_row;
-                for (index, card) in visible_cards.iter().enumerate() {
-                    let focus_response = response.focus_response.clone();
-                    focus_entries.push(CardFocus {
-                        row: focus_row,
-                        id: FocusId::new(format!("home:row:{kind:?}:{}", card.media.id)),
-                        center_x: response.card_centers[index],
-                        focused: focus_response.has_focus() && response.focused == Some(index),
-                        response: focus_response,
-                        home_poster: Some((HomePosterGroup::Row(kind), index)),
-                        selection: HomeAction::Select(card.media.id.clone()),
-                    });
-                }
-                for index in response.visible.clone() {
-                    if let Some(card) = visible_cards.get(index)
-                        && let Some(tag) = card.media.primary_image_tag.as_deref()
-                    {
-                        visible_artwork.push((card.media.artwork_id.clone(), tag.to_owned()));
-                    }
-                }
-                if !overlay_handled
-                    && let Some(index) = response.activated
-                    && let Some(card) = visible_cards.get(index)
-                {
-                    action = action.or_else(|| Some(HomeAction::Select(card.media.id.clone())));
                 }
 
                 match &row.status {
@@ -2029,9 +2378,7 @@ mod tests {
                             },
                         },
                     );
-                    assert!(matches!(focus[0].selection, HomeAction::OpenSurpriseMe));
-                    assert!(matches!(focus[1].selection, HomeAction::ToggleKidsMode));
-                    assert_eq!(focus[0].row, focus[1].row);
+                    assert!(matches!(focus[0].selection, HomeAction::ToggleKidsMode));
                 },
             );
             output.textures_delta.clear();

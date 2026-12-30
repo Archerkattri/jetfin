@@ -280,7 +280,8 @@ pub fn weak_text(text: Rgb, surface: Rgb, alpha: f32) -> Rgb {
 
 /// Pick the readable foreground (black or white) for an arbitrary fill color.
 pub fn readable_on(fill: Rgb) -> Rgb {
-    if contrast_ratio(WHITE, fill) >= contrast_ratio(BLACK, fill) {
+    let offset = relative_luminance(fill) + 0.05;
+    if 1.05 / offset >= offset / 0.05 {
         WHITE
     } else {
         BLACK
@@ -289,16 +290,21 @@ pub fn readable_on(fill: Rgb) -> Rgb {
 
 /// WCAG 2.1 relative luminance, from 0.0 to 1.0.
 pub fn relative_luminance(color: Rgb) -> f32 {
-    let linear = |channel: u8| {
-        let channel = f32::from(channel) / 255.0;
-        if channel <= 0.04045 {
-            channel / 12.92
-        } else {
-            ((channel + 0.055) / 1.055).powf(2.4)
-        }
-    };
-
-    0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2])
+    // The input has only 256 possible channel values. Share the 1 KiB
+    // conversion table across all themes and foreground comparisons.
+    static LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let channel = i as f32 / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    let [r, g, b] = color.map(usize::from);
+    let linear = &*LINEAR;
+    0.2126 * linear[r] + 0.7152 * linear[g] + 0.0722 * linear[b]
 }
 
 /// WCAG 2.1 contrast ratio, from 1.0 to 21.0.
@@ -415,6 +421,24 @@ mod tests {
                 .into_iter()
                 .map(move |level| (preset, level, apply_contrast(palette(preset), level)))
         })
+    }
+
+    #[test]
+    fn readable_text_is_the_stronger_pair_for_every_channel_and_extreme() {
+        for v in 0..=255 {
+            for a in [0, 127, 255] {
+                for b in [0, 127, 255] {
+                    for fill in [[v, a, b], [a, v, b], [a, b, v], [v; 3]] {
+                        let chosen = contrast_ratio(readable_on(fill), fill);
+                        assert!(chosen >= 4.5);
+                        assert_eq!(
+                            chosen,
+                            contrast_ratio(WHITE, fill).max(contrast_ratio(BLACK, fill))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

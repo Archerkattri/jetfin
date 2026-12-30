@@ -1812,23 +1812,13 @@ impl MediaRequestsServices {
         let optimized = optimize_external_artwork_url(raw_url, is_backdrop);
         let url = validate_external_artwork_url(&optimized)?;
         let client = self.artwork_client()?;
-        let mut response = client.get(url).send().await.map_err(|_| ())?;
+        let response = client.get(url).send().await.map_err(|_| ())?;
         if !response.status().is_success() {
             return Err(());
         }
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_EXTERNAL_ARTWORK_BYTES as u64)
-        {
-            return Err(());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
-            if chunk.len() > MAX_EXTERNAL_ARTWORK_BYTES.saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = super::body::read_bounded(response, MAX_EXTERNAL_ARTWORK_BYTES)
+            .await
+            .map_err(|_| ())?;
         if bytes.is_empty() {
             return Err(());
         }

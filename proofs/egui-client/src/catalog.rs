@@ -82,10 +82,12 @@ pub struct MediaItem {
     pub backdrop_id: String,
     pub primary_image_tag: Option<String>,
     pub series_id: Option<String>,
+    pub series_name: Option<String>,
+    pub genres: Vec<String>,
     pub played: bool,
     pub favorite: bool,
-    /// Has a saved position, so "Play from beginning" differs from "Play".
-    pub resumable: bool,
+    /// Missing user data must not be interpreted as a confirmed zero position.
+    pub resumable: Option<bool>,
     /// Release year, rating and runtime, when the server sent them. They are part of the
     /// default item payload, so listing pages get them without asking for extra fields.
     pub production_year: Option<i32>,
@@ -127,9 +129,12 @@ impl MediaItem {
         let favorite = user_data.and_then(|data| data.is_favorite).unwrap_or(false);
         let resumable = user_data
             .and_then(|data| data.playback_position_ticks)
-            .is_some_and(|ticks| ticks > 0);
+            .filter(|ticks| *ticks >= 0)
+            .map(|ticks| ticks > 0);
         Self {
             series_id: item.series_id.clone(),
+            series_name: item.series_name.clone(),
+            genres: item.genres.unwrap_or_default(),
             played,
             favorite,
             resumable,
@@ -252,6 +257,25 @@ mod tests {
 
     fn item(json: serde_json::Value) -> MediaItem {
         MediaItem::from_api(serde_json::from_value(json).expect("item fixture"))
+    }
+
+    #[test]
+    fn only_an_explicit_zero_position_can_skip_the_resume_lookup() {
+        for position in [None, Some(-1), Some(0), Some(1), Some(i64::MAX)] {
+            let movie = item(serde_json::json!({
+                "Id":"m","Name":"Movie","Type":"Movie",
+                "UserData":{"PlaybackPositionTicks":position}
+            }));
+            assert_eq!(movie.resumable == Some(false), position == Some(0));
+            assert_eq!(
+                movie.resumable == Some(true),
+                position.is_some_and(|p| p > 0)
+            );
+        }
+        assert_eq!(
+            item(serde_json::json!({"Id":"m","Name":"Movie"})).resumable,
+            None
+        );
     }
 
     #[test]

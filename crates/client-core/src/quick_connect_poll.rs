@@ -12,6 +12,8 @@ use std::time::Duration;
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// The whole flow ends as expired this long after initiate succeeded.
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Remaining time below which the pairing prompt warns that the code is expiring soon.
+pub const EXPIRING_SOON_THRESHOLD: Duration = Duration::from_secs(60);
 /// Consecutive poll errors (not 404, not pending) that fail the flow. The
 /// count resets on any successful pending response.
 pub const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 3;
@@ -49,6 +51,60 @@ impl QuickConnectState {
             self,
             Self::Authorized | Self::Expired | Self::Cancelled | Self::Failed(_)
         )
+    }
+
+    /// Remaining validity window for an active Quick Connect code, or `None` when inactive.
+    pub fn remaining_timeout(&self, now: Duration) -> Option<Duration> {
+        let started_at = match self {
+            Self::Initiated { started_at, .. } | Self::Polling { started_at, .. } => *started_at,
+            _ => return None,
+        };
+        Some(TOTAL_TIMEOUT.saturating_sub(elapsed(now, started_at)))
+    }
+
+    /// True when an active Quick Connect code has less than [`EXPIRING_SOON_THRESHOLD`] left.
+    pub fn is_expiring_soon(&self, now: Duration) -> bool {
+        self.remaining_timeout(now)
+            .is_some_and(|rem| rem <= EXPIRING_SOON_THRESHOLD)
+    }
+
+    /// Human-readable countdown for the pairing screen (`"Expires in 4:32"`).
+    pub fn countdown_label(&self, now: Duration) -> Option<String> {
+        let secs = self.remaining_timeout(now)?.as_secs();
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        if secs <= EXPIRING_SOON_THRESHOLD.as_secs() {
+            Some(format!("Expiring soon: {mins}:{rem_secs:02}"))
+        } else {
+            Some(format!("Expires in {mins}:{rem_secs:02}"))
+        }
+    }
+}
+
+/// Explicit target confirmation shown before authorizing a Quick Connect pairing code so
+/// household members never authorize a device against the wrong server or account.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairingConfirmation {
+    pub server_name: String,
+    pub server_host: String,
+    pub user_name: String,
+}
+
+impl PairingConfirmation {
+    pub fn prompt_line(&self) -> String {
+        let server = self.server_name.trim();
+        let host = self.server_host.trim();
+        let user = self.user_name.trim();
+        match (server.is_empty(), host.is_empty(), user.is_empty()) {
+            (false, false, false) => format!("Authorizing sign-in on {server} ({host}) as {user}"),
+            (false, true, false) => format!("Authorizing sign-in on {server} as {user}"),
+            (true, false, false) => format!("Authorizing sign-in on {host} as {user}"),
+            (false, false, true) => format!("Authorizing sign-in on {server} ({host})"),
+            (false, true, true) => format!("Authorizing sign-in on {server}"),
+            (true, false, true) => format!("Authorizing sign-in on {host}"),
+            (true, true, false) => format!("Authorizing sign-in as {user}"),
+            (true, true, true) => "Verify the target server before approving this code.".to_owned(),
+        }
     }
 }
 
@@ -629,5 +685,35 @@ mod tests {
         });
         assert_eq!(machine.handle(Event::Tick { now: secs(4) }), Action::None);
         assert_eq!(machine.state(), &QuickConnectState::Expired);
+    }
+
+    #[test]
+    fn countdown_warns_below_one_minute_and_pairing_confirmation_names_server_and_user() {
+        let mut machine = QuickConnectPoll::new();
+        assert_eq!(machine.state().countdown_label(secs(0)), None);
+        machine.handle(Event::Initiated {
+            now: secs(10),
+            code: "123456".to_owned(),
+        });
+        assert_eq!(
+            machine.state().countdown_label(secs(38)).as_deref(),
+            Some("Expires in 4:32")
+        );
+        assert!(!machine.state().is_expiring_soon(secs(38)));
+        assert_eq!(
+            machine.state().countdown_label(secs(265)).as_deref(),
+            Some("Expiring soon: 0:45")
+        );
+        assert!(machine.state().is_expiring_soon(secs(265)));
+
+        let confirm = PairingConfirmation {
+            server_name: "Home Media".to_owned(),
+            server_host: "10.50.0.10:8096".to_owned(),
+            user_name: "alex".to_owned(),
+        };
+        assert_eq!(
+            confirm.prompt_line(),
+            "Authorizing sign-in on Home Media (10.50.0.10:8096) as alex"
+        );
     }
 }

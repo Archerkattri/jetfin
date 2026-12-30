@@ -293,16 +293,13 @@ impl Queue {
         }
         self.ensure_room(album.len())?;
         let first = self.items.len();
-        for item in album {
-            self.append(item);
-        }
+        self.items.extend(album);
         self.place(Some(Cursor {
             play: first,
             removed: None,
         }));
         if self.order.is_some() {
-            let following: Vec<usize> = (first + 1..self.items.len()).collect();
-            self.reshuffle_with_following(&following);
+            self.rebuild_shuffle(Some(first), first + 1..self.items.len());
         }
         Ok(())
     }
@@ -346,7 +343,7 @@ impl Queue {
     }
 
     /// Move the item at list index `from` to list index `to`. The current track
-    /// stays current. In shuffled mode the play order is unchanged.
+    /// stays current. In shuffled mode the tail is regenerated.
     pub fn move_item(&mut self, from: usize, to: usize) -> Result<(), QueueError> {
         let len = self.items.len();
         if from >= len || to >= len {
@@ -396,23 +393,7 @@ impl Queue {
         if self.order.is_some() || self.items.len() < 2 {
             return;
         }
-        let current = match &self.cursor {
-            Some(cursor) if cursor.removed.is_none() => self.item_at(cursor.play),
-            _ => None,
-        };
-        let mut rest: Vec<usize> = (0..self.items.len())
-            .filter(|&index| Some(index) != current)
-            .collect();
-        shuffle_in_place(&mut rest, &mut self.rng);
-        let mut order = Vec::with_capacity(self.items.len());
-        if let Some(index) = current {
-            order.push(index);
-        }
-        order.extend(rest);
-        if let Some(cursor) = &mut self.cursor {
-            cursor.play = 0;
-        }
-        self.order = Some(order);
+        self.rebuild_shuffle(self.current_index(), 0..0);
     }
 
     /// User "next": ignores repeat `One`.
@@ -563,30 +544,23 @@ impl Queue {
             return;
         }
 
-        self.reshuffle_with_following(next.as_slice());
+        self.rebuild_shuffle(self.current_index(), next.map_or(0..0, |i| i..i + 1));
     }
 
     /// Shuffle every item after the current item and any entries that must
     /// remain next in sequence (for example, the rest of a newly played album).
-    fn reshuffle_with_following(&mut self, following: &[usize]) {
-        let current = self.current_index();
-        let following: Vec<usize> = following
-            .iter()
-            .copied()
-            .filter(|index| Some(*index) != current && *index < self.items.len())
-            .collect();
-        let mut rest: Vec<usize> = (0..self.items.len())
-            .filter(|index| Some(*index) != current && !following.contains(index))
-            .collect();
-        shuffle_in_place(&mut rest, &mut self.rng);
-
-        let mut order = Vec::with_capacity(self.items.len());
-        if let Some(current) = current {
-            order.push(current);
-        }
-        order.extend(following);
-        order.extend(rest);
-        self.order = Some(order);
+    fn rebuild_shuffle(&mut self, current: Option<usize>, following: std::ops::Range<usize>) {
+        // An album occupies contiguous list indices. Test membership in constant
+        // time and shuffle only the unpinned suffix of the existing buffer.
+        let len = self.items.len();
+        debug_assert!(following.end <= len && current.is_none_or(|i| !following.contains(&i)));
+        let order = self.order.get_or_insert_with(|| Vec::with_capacity(len));
+        order.clear();
+        order.extend(current);
+        order.extend(following.clone());
+        let pinned = order.len();
+        order.extend((0..len).filter(|i| Some(*i) != current && !following.contains(i)));
+        shuffle_in_place(&mut order[pinned..], &mut self.rng);
 
         if let Some(cursor) = &mut self.cursor {
             cursor.play = 0;
@@ -614,18 +588,33 @@ pub const MAX_ENCODED_QUEUE_BYTES: usize = 256 * 1024;
 /// Longest item ID accepted.
 const MAX_ITEM_ID_BYTES: usize = 128;
 
-/// Deepest JSON nesting accepted. The queue format needs two levels.
-const MAX_JSON_DEPTH: usize = 4;
+const STORED_QUEUE_SCHEMA_VERSION: u64 = 2;
 
-const QUEUE_FIELDS: &[&str] = &[
-    "schemaVersion",
-    "repeat",
-    "shuffle",
-    "items",
-    "order",
-    "cursor",
-    "detached",
-];
+/// Both file versions share the same validated fields. Borrow IDs until the
+/// entire record is valid, including the shuffle permutation and cursor.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueRecord<'a> {
+    #[serde(rename = "schemaVersion")]
+    version: u64,
+    repeat: &'a str,
+    shuffle: bool,
+    #[serde(borrow)]
+    items: Vec<&'a str>,
+    order: Vec<usize>,
+    // Both keys are required even when their value is null.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    cursor: Option<usize>,
+    #[serde(borrow, deserialize_with = "serde::Deserialize::deserialize")]
+    detached: Option<&'a str>,
+    #[serde(default, deserialize_with = "read_position")]
+    position_ms: Option<u64>,
+}
+
+// Omitted in v1 and a required unsigned number in v2. Null is invalid in both.
+fn read_position<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+    <u64 as serde::Deserialize>::deserialize(input).map(Some)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueCodecError {
@@ -674,17 +663,51 @@ fn repeat_from_name(name: &str) -> Option<RepeatMode> {
 }
 
 impl Queue {
+    /// Hash the same logical fields as the saved queue, without allocating a
+    /// snapshot. Two queues with the same current track can have different
+    /// successors, especially when the current track was removed.
+    pub fn persistence_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.order.hash(&mut hash);
+        self.cursor
+            .as_ref()
+            .map(|cursor| cursor.play)
+            .hash(&mut hash);
+        self.removed_current().map(|item| &item.id).hash(&mut hash);
+        repeat_name(self.repeat).hash(&mut hash);
+        for item in &self.items {
+            item.id.hash(&mut hash);
+        }
+        hash.finish()
+    }
+
     /// Versioned JSON for the queue (M3-02). Stores the item IDs, the shuffle order, the repeat
     /// mode, and the cursor. Stores nothing else: no names, stream URLs, playlist item IDs, or
     /// random-generator state. Decoding restores a queue whose `items`, `play_order`,
     /// `current_index`, `removed_current`, `repeat`, and shuffle state match this one.
     pub fn encode(&self) -> Result<String, QueueCodecError> {
+        self.encode_record(None)
+    }
+
+    pub(super) fn encode_record(
+        &self,
+        position_ms: Option<u64>,
+    ) -> Result<String, QueueCodecError> {
+        use std::fmt::Write;
+
         if self.items.len() > MAX_QUEUE_LEN {
             return Err(QueueCodecError::TooManyItems);
         }
-        let mut out = String::new();
-        out.push_str("{\"schemaVersion\":");
-        out.push_str(&QUEUE_SCHEMA_VERSION.to_string());
+        let version = if position_ms.is_some() {
+            STORED_QUEUE_SCHEMA_VERSION
+        } else {
+            QUEUE_SCHEMA_VERSION
+        };
+        // Reserve for a typical 32-byte GUID plus quotes, comma and shuffle index.
+        let mut out = String::with_capacity(160 + self.items.len() * 40);
+        write!(out, "{{\"schemaVersion\":{version}").map_err(|_| QueueCodecError::Malformed)?;
         out.push_str(",\"repeat\":\"");
         out.push_str(repeat_name(self.repeat));
         out.push_str("\",\"shuffle\":");
@@ -705,7 +728,7 @@ impl Queue {
                 if position > 0 {
                     out.push(',');
                 }
-                out.push_str(&index.to_string());
+                write!(out, "{index}").map_err(|_| QueueCodecError::Malformed)?;
             }
         }
 
@@ -723,6 +746,9 @@ impl Queue {
             }
             None => out.push_str("null"),
         }
+        if let Some(position) = position_ms {
+            write!(out, ",\"position_ms\":{position}").map_err(|_| QueueCodecError::Malformed)?;
+        }
         out.push('}');
 
         if out.len() > MAX_ENCODED_QUEUE_BYTES {
@@ -735,65 +761,52 @@ impl Queue {
     /// fields, oversized input, unsafe IDs, and fields that disagree. The shuffle random generator
     /// starts from its default seed. A removed-current item is restored as detached.
     pub fn decode(text: &str) -> Result<Self, QueueCodecError> {
+        Self::decode_record(text, QUEUE_SCHEMA_VERSION).map(|(queue, _)| queue)
+    }
+
+    pub(super) fn decode_stored(text: &str) -> Result<(Self, u64), QueueCodecError> {
+        Self::decode_record(text, STORED_QUEUE_SCHEMA_VERSION)
+    }
+
+    fn decode_record(text: &str, latest_version: u64) -> Result<(Self, u64), QueueCodecError> {
         if text.len() > MAX_ENCODED_QUEUE_BYTES {
             return Err(QueueCodecError::TooLarge);
         }
-        let Json::Object(members) = parse_document(text)? else {
+        // The wire format accepts only objects and never permits JSON escapes,
+        // including in field names. Serde also accepts positional structs.
+        if !text.trim_start().starts_with('{') || text.contains('\\') {
             return Err(QueueCodecError::Malformed);
-        };
-
-        let version = match field(&members, "schemaVersion")? {
-            Json::Number(version) => *version,
-            _ => return Err(QueueCodecError::Malformed),
-        };
-        if version != QUEUE_SCHEMA_VERSION {
+        }
+        let QueueRecord {
+            version,
+            repeat,
+            shuffle,
+            items: ids,
+            order,
+            cursor: play,
+            detached,
+            position_ms,
+        } = serde_json::from_str(text).map_err(|_| QueueCodecError::Malformed)?;
+        if !(QUEUE_SCHEMA_VERSION..=latest_version).contains(&version) {
             return Err(QueueCodecError::UnknownVersion(version));
         }
-        check_fields(&members)?;
-
-        let repeat = match field(&members, "repeat")? {
-            Json::Str(name) => repeat_from_name(name).ok_or(QueueCodecError::Malformed)?,
-            _ => return Err(QueueCodecError::Malformed),
-        };
-        let shuffle = match field(&members, "shuffle")? {
-            Json::Bool(shuffle) => *shuffle,
-            _ => return Err(QueueCodecError::Malformed),
-        };
-        let ids = id_array(field(&members, "items")?)?;
-        if ids.len() > MAX_QUEUE_LEN {
+        if position_ms.is_some() != (version == STORED_QUEUE_SCHEMA_VERSION) {
+            return Err(QueueCodecError::Malformed);
+        }
+        let repeat = repeat_from_name(repeat).ok_or(QueueCodecError::Malformed)?;
+        let len = ids.len();
+        if len > MAX_QUEUE_LEN {
             return Err(QueueCodecError::TooManyItems);
         }
         for id in &ids {
             check_item_id(id)?;
         }
-        let len = ids.len();
-
-        let order = index_array(field(&members, "order")?)?;
-        let order = if shuffle {
-            if !is_permutation(&order, len) {
-                return Err(QueueCodecError::Malformed);
-            }
-            Some(order)
-        } else {
-            if !order.is_empty() {
-                return Err(QueueCodecError::Malformed);
-            }
-            None
-        };
-
-        let play = match field(&members, "cursor")? {
-            Json::Null => None,
-            Json::Number(play) => {
-                Some(usize::try_from(*play).map_err(|_| QueueCodecError::Malformed)?)
-            }
-            _ => return Err(QueueCodecError::Malformed),
-        };
-        let detached = match field(&members, "detached")? {
-            Json::Null => None,
-            Json::Str(id) => {
-                check_item_id(id)?;
-                Some(id.clone())
-            }
+        if let Some(id) = detached {
+            check_item_id(id)?;
+        }
+        let order = match shuffle {
+            true if is_permutation(&order, len) => Some(order),
+            false if order.is_empty() => None,
             _ => return Err(QueueCodecError::Malformed),
         };
         let cursor = match (play, detached) {
@@ -817,14 +830,15 @@ impl Queue {
             }
         };
 
-        Ok(Self {
+        let queue = Self {
             items: ids.into_iter().map(QueueItem::new).collect(),
             order,
             repeat,
             cursor,
             retried: false,
             rng: SplitMix64(DEFAULT_SEED),
-        })
+        };
+        Ok((queue, position_ms.unwrap_or(0)))
     }
 }
 
@@ -846,225 +860,6 @@ fn is_permutation(order: &[usize], len: usize) -> bool {
         }
     }
     true
-}
-
-/// A field is looked up by name. Missing fields are refused by the caller.
-fn field<'a>(members: &'a [(String, Json)], key: &str) -> Result<&'a Json, QueueCodecError> {
-    members
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-        .ok_or(QueueCodecError::Malformed)
-}
-
-/// Every field must be known, appear once, and be present. Unknown fields come from a different
-/// writer, so they are refused.
-fn check_fields(members: &[(String, Json)]) -> Result<(), QueueCodecError> {
-    let mut seen: Vec<&str> = Vec::with_capacity(QUEUE_FIELDS.len());
-    for (name, _) in members {
-        if !QUEUE_FIELDS.contains(&name.as_str()) || seen.contains(&name.as_str()) {
-            return Err(QueueCodecError::Malformed);
-        }
-        seen.push(name);
-    }
-    if seen.len() != QUEUE_FIELDS.len() {
-        return Err(QueueCodecError::Malformed);
-    }
-    Ok(())
-}
-
-fn id_array(value: &Json) -> Result<Vec<String>, QueueCodecError> {
-    let Json::Array(values) = value else {
-        return Err(QueueCodecError::Malformed);
-    };
-    values
-        .iter()
-        .map(|item| match item {
-            Json::Str(id) => Ok(id.clone()),
-            _ => Err(QueueCodecError::Malformed),
-        })
-        .collect()
-}
-
-fn index_array(value: &Json) -> Result<Vec<usize>, QueueCodecError> {
-    let Json::Array(values) = value else {
-        return Err(QueueCodecError::Malformed);
-    };
-    values
-        .iter()
-        .map(|item| match item {
-            Json::Number(index) => usize::try_from(*index).map_err(|_| QueueCodecError::Malformed),
-            _ => Err(QueueCodecError::Malformed),
-        })
-        .collect()
-}
-
-/// The JSON subset the queue format uses. No floats, no escapes in strings, and no negative
-/// numbers.
-#[derive(Debug, PartialEq, Eq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Number(u64),
-    Str(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-fn parse_document(text: &str) -> Result<Json, QueueCodecError> {
-    let mut reader = JsonReader {
-        bytes: text.as_bytes(),
-        pos: 0,
-    };
-    let value = reader.value(0)?;
-    reader.skip_ws();
-    if reader.pos != reader.bytes.len() {
-        return Err(QueueCodecError::Malformed);
-    }
-    Ok(value)
-}
-
-struct JsonReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl JsonReader<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat(&mut self, byte: u8) -> Result<(), QueueCodecError> {
-        if self.peek() == Some(byte) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(QueueCodecError::Malformed)
-        }
-    }
-
-    fn literal(&mut self, word: &[u8], value: Json) -> Result<Json, QueueCodecError> {
-        let matched = self
-            .bytes
-            .get(self.pos..)
-            .is_some_and(|rest| rest.starts_with(word));
-        if !matched {
-            return Err(QueueCodecError::Malformed);
-        }
-        self.pos += word.len();
-        Ok(value)
-    }
-
-    fn value(&mut self, depth: usize) -> Result<Json, QueueCodecError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(QueueCodecError::Malformed);
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.object(depth),
-            Some(b'[') => self.array(depth),
-            Some(b'"') => self.string().map(Json::Str),
-            Some(b'0'..=b'9') => self.number().map(Json::Number),
-            Some(b't') => self.literal(b"true", Json::Bool(true)),
-            Some(b'f') => self.literal(b"false", Json::Bool(false)),
-            Some(b'n') => self.literal(b"null", Json::Null),
-            _ => Err(QueueCodecError::Malformed),
-        }
-    }
-
-    fn string(&mut self) -> Result<String, QueueCodecError> {
-        self.eat(b'"')?;
-        let start = self.pos;
-        loop {
-            match self.peek() {
-                None => return Err(QueueCodecError::Malformed),
-                Some(b'"') => break,
-                // Escapes are not part of the format. Item IDs never need one.
-                Some(b'\\') => return Err(QueueCodecError::Malformed),
-                Some(byte) if byte < 0x20 => return Err(QueueCodecError::Malformed),
-                Some(_) => self.pos += 1,
-            }
-        }
-        let raw = self
-            .bytes
-            .get(start..self.pos)
-            .ok_or(QueueCodecError::Malformed)?;
-        let text = std::str::from_utf8(raw).map_err(|_| QueueCodecError::Malformed)?;
-        self.pos += 1;
-        Ok(text.to_owned())
-    }
-
-    fn number(&mut self) -> Result<u64, QueueCodecError> {
-        let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        let raw = self
-            .bytes
-            .get(start..self.pos)
-            .ok_or(QueueCodecError::Malformed)?;
-        // No leading zeros, so each number has one spelling.
-        if raw.len() > 1 && raw.first() == Some(&b'0') {
-            return Err(QueueCodecError::Malformed);
-        }
-        let text = std::str::from_utf8(raw).map_err(|_| QueueCodecError::Malformed)?;
-        text.parse::<u64>().map_err(|_| QueueCodecError::Malformed)
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Json, QueueCodecError> {
-        self.eat(b'[')?;
-        let mut values = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(Json::Array(values));
-        }
-        loop {
-            values.push(self.value(depth + 1)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Json::Array(values));
-                }
-                _ => return Err(QueueCodecError::Malformed),
-            }
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Json, QueueCodecError> {
-        self.eat(b'{')?;
-        let mut members = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(Json::Object(members));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.string()?;
-            self.skip_ws();
-            self.eat(b':')?;
-            let value = self.value(depth + 1)?;
-            members.push((key, value));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(Json::Object(members));
-                }
-                _ => return Err(QueueCodecError::Malformed),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1292,6 +1087,35 @@ mod tests {
         assert_eq!(queue.current_index(), Some(4));
         assert_eq!(queue.next_track(), Step::Changed(5));
         assert_eq!(queue.next_track(), Step::Changed(6));
+    }
+
+    #[test]
+    fn shuffled_album_preserves_prefix_permutation_and_persisted_cursor() {
+        for original in [2, 3, 7, 63, 500, 999] {
+            for count in [
+                1,
+                (MAX_QUEUE_LEN - original).div_ceil(2),
+                MAX_QUEUE_LEN - original,
+            ] {
+                for detached in [false, true] {
+                    let mut queue = queue_of(original);
+                    queue.select(original - 1).unwrap();
+                    queue.set_shuffle(true);
+                    if detached {
+                        queue.remove(original - 1).unwrap();
+                    }
+                    let first = queue.len();
+                    queue
+                        .add_album_and_play((first..first + count).map(item).collect())
+                        .unwrap();
+                    assert_eq!(queue.current_index(), Some(first));
+                    let order = queue.play_order();
+                    assert!(order[..count].iter().copied().eq(first..queue.len()));
+                    assert!(sorted(&order).into_iter().eq(0..queue.len()));
+                    assert_same_state(&queue, &Queue::decode(&queue.encode().unwrap()).unwrap());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1780,12 +1604,135 @@ mod tests {
     }
 
     #[test]
+    fn mixed_edits_keep_order_and_next_track_across_restart() {
+        for seed in 0..64 {
+            exercise_queue_edits(seed);
+        }
+    }
+
+    fn exercise_queue_edits(seed: u64) {
+        let mut queue = Queue::with_seed(seed);
+        let mut choices = super::SplitMix64(seed);
+        for turn in 0..96 {
+            let value = choices.next_u64();
+            let index = (value >> 8) as usize % queue.len().max(1);
+            // Repeated IDs must not collapse distinct queue entries.
+            let track = item((value >> 16) as usize % 7);
+            let mut pinned = None;
+            match value % 13 {
+                0 => queue.set_shuffle(!queue.is_shuffled()),
+                1 if !queue.is_empty() => queue.select(index).unwrap(),
+                2 if !queue.is_empty() => {
+                    let current = queue.current_index();
+                    let removed = queue.remove(index).unwrap();
+                    if current == Some(index) {
+                        assert!(queue.removed_current() == Some(&removed));
+                    }
+                }
+                3 if !queue.is_empty() => {
+                    let current = queue.current().cloned();
+                    queue.move_item(index, queue.len() - 1 - index).unwrap();
+                    assert!(queue.current() == current.as_ref());
+                }
+                4 => {
+                    queue.play_next(track.clone()).unwrap();
+                    pinned = Some(track);
+                }
+                5 => {
+                    queue.track_ended();
+                }
+                6 => {
+                    queue.track_failed();
+                }
+                7 => {
+                    queue.previous_track(Duration::from_secs(value >> 61));
+                }
+                8 => queue
+                    .set_repeat([RepeatMode::All, RepeatMode::One, RepeatMode::None][index % 3]),
+                9 => {
+                    queue.retain_items(|candidate| candidate.id != track.id);
+                }
+                10 => queue.add_album_and_play(vec![track, item(turn)]).unwrap(),
+                11 => {
+                    queue.next_track();
+                }
+                _ => queue.add(track).unwrap(),
+            }
+            assert!(sorted(&queue.play_order()).into_iter().eq(0..queue.len()));
+            let encoded = queue.encode().unwrap();
+            let mut restored = Queue::decode(&encoded).unwrap();
+            assert_same_state(&queue, &restored);
+            assert_eq!(
+                restored.encode().unwrap(),
+                encoded,
+                "seed {seed} turn {turn}"
+            );
+            assert_eq!(restored.next_track(), queue.clone().next_track());
+            if let Some(expected) = pinned {
+                assert!(
+                    restored.current() == Some(&expected),
+                    "seed {seed} turn {turn}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn empty_queue_round_trips() {
         let queue = Queue::new();
         let restored = Queue::decode(&queue.encode().expect("encode")).expect("decode");
         assert!(restored.is_empty());
         assert_eq!(restored.repeat(), RepeatMode::None);
         assert!(!restored.is_shuffled());
+    }
+
+    #[test]
+    fn save_detection_distinguishes_shuffle_orders_and_detached_cursors() {
+        let mut fingerprints = std::collections::HashMap::new();
+        let mut orders = std::collections::HashSet::new();
+        for seed in 0..64 {
+            let mut queue = Queue::with_seed(seed);
+            for n in 0..4 {
+                queue.add(item(n)).unwrap();
+            }
+            queue.select(0).unwrap();
+            queue.set_shuffle(true);
+            orders.insert(queue.play_order());
+            for detached in [false, true] {
+                if detached {
+                    queue.remove(0).unwrap();
+                }
+                let encoded = queue.encode().unwrap();
+                let hash = queue.persistence_fingerprint();
+                assert_eq!(
+                    Queue::decode(&encoded).unwrap().persistence_fingerprint(),
+                    hash
+                );
+                if let Some(prior) = fingerprints.insert(hash, encoded.clone()) {
+                    assert_eq!(encoded, prior);
+                }
+            }
+        }
+        assert_eq!(orders.len(), 6);
+        for slot in 0..=2 {
+            for id in ["a", "b"] {
+                let encoded = document(
+                    "1",
+                    "off",
+                    false,
+                    &two_ids(),
+                    "",
+                    &slot.to_string(),
+                    &format!("\"{id}\""),
+                );
+                let queue = Queue::decode(&encoded).unwrap();
+                assert!(
+                    fingerprints
+                        .insert(queue.persistence_fingerprint(), encoded)
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[test]

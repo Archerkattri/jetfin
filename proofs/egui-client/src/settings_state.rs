@@ -43,6 +43,7 @@ use crate::ui::profile_picker::plan_launch;
 const PROFILES_DIR_NAME: &str = "profiles";
 const QUEUE_FILE_NAME: &str = "queue.json";
 const LOCAL_PLAYLIST_FILE_NAME: &str = "local-playlist.txt";
+const UPDATE_RESUME_FILE_NAME: &str = "update-resume.json";
 
 /// Folder that holds the profile index and each profile's settings file, or `None` when
 /// no per-user config folder is known.
@@ -374,6 +375,16 @@ impl SettingsState {
             .profile_dir(name)
             .ok()
             .map(|dir| dir.join(QUEUE_FILE_NAME))
+    }
+
+    /// Path to the one-shot route snapshot saved right before an in-app update restarts Jetfin.
+    pub(crate) fn update_resume_path(&self) -> Option<PathBuf> {
+        let store = self.store.as_ref()?;
+        let name = self.profile.as_deref()?;
+        store
+            .profile_dir(name)
+            .ok()
+            .map(|dir| dir.join(UPDATE_RESUME_FILE_NAME))
     }
 
     /// Path to the running profile's persisted local playlist, or `None` when no profile store

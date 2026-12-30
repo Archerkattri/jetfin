@@ -697,6 +697,9 @@ try {
         throw 'Launch intent must wait for manual authentication, select the item, and never auto-play it.'
     }
 
+    if ($env:OS -eq 'Windows_NT') {
+        & (Join-Path $PSScriptRoot 'windows_update.ps1')
+    }
     Write-Output 'PASS: release targets and clean-runner installation contracts.'
 }
 finally {

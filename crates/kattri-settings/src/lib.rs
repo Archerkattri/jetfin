@@ -49,8 +49,8 @@ pub use schema::{
     PIP_HEIGHT_MAX, PIP_HEIGHT_MIN, PIP_WIDTH_MAX, PIP_WIDTH_MIN, Passthrough, PipPlacementSetting,
     PlaybackSettings, PluginSettings, READAHEAD_SECS_MAX, SCREENSAVER_IDLE_SECONDS_MAX,
     ScreenshotSettings, SeriesLanguageSetting, Settings, SubtitleSettings, SyncMode, SyncSettings,
-    ThemePreset, TitleSubtitleStyleSetting, ToneMapping, TranscodePreferences, UpdateSettings,
-    VideoSettings, WindowGeometry, WindowSettings,
+    ThemePreset, TitleSubtitleStyleSetting, ToneMapping, TranscodePreferences, UpdateChannel,
+    UpdateSettings, VideoSettings, WindowGeometry, WindowSettings,
 };
 pub use store::{
     LoadWarning, load, load_from_str, load_from_str_with_report, load_with_report, save,

@@ -1095,7 +1095,13 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
             },
         ),
         (15, WorkerCommand::ListSubtitleCultures { request_id: 15 }),
-        (16, WorkerCommand::CheckLatestRelease { request_id: 16 }),
+        (
+            16,
+            WorkerCommand::CheckLatestRelease {
+                request_id: 16,
+                channel: kattri_settings::UpdateChannel::Stable,
+            },
+        ),
         (
             17,
             WorkerCommand::ThemeMedia {
@@ -1260,6 +1266,13 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
             },
         ),
         (XRAY_SUPPORT_KEY, WorkerCommand::CheckXRaySupport { epoch }),
+        (
+            AVATAR_PACK_KEY,
+            WorkerCommand::FetchCharacterAvatarPack {
+                request_id: 45,
+                pack: "dp".to_owned(),
+            },
+        ),
         (
             XRAY_TIMELINE_KEY,
             WorkerCommand::LoadXRayTimeline {

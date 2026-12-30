@@ -73,8 +73,7 @@ use kattri_client_core::music_queue_restore::MusicQueueRestoreMachine;
 use kattri_client_core::music_queue_resume::ResumePosition;
 use kattri_client_core::paging::PagingState;
 use kattri_client_core::playback_plan::{
-    PlaybackMethod, PlaybackSelection, playback_info_candidates_for_profile,
-    select_playback_info_source_for_profile,
+    PlaybackMethod, PlaybackSelection, playback_info_candidates_for_request,
 };
 use kattri_client_core::playback_reporting::PlaybackReportAction;
 use kattri_client_core::queue::{Queue, Step};
@@ -769,7 +768,8 @@ pub(crate) enum AlbumTracksPurpose {
     Play,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Page {
     Home,
     Movies,
@@ -793,6 +793,32 @@ pub enum Page {
     /// Seerr requests, Radarr movies, Sonarr series, and the combined queue.
     Requests,
     Settings,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UpdateResumeState {
+    server_id: String,
+    user_id: String,
+    page: Page,
+    item_id: Option<String>,
+}
+
+const MAX_UPDATE_RESUME_BYTES: u64 = 4096;
+
+impl UpdateResumeState {
+    fn load_and_remove(path: &std::path::Path) -> Option<Self> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path)
+            .ok()?
+            .take(MAX_UPDATE_RESUME_BYTES + 1)
+            .read_to_end(&mut bytes);
+        std::fs::remove_file(path).ok()?;
+        if read.ok()? as u64 > MAX_UPDATE_RESUME_BYTES {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2113,12 +2139,60 @@ mod series_version_tests {
     }
 
     #[test]
+    fn preview_and_playback_keep_the_requested_cut_under_a_bitrate_limit() {
+        use kattri_client_core::playback_plan::PlaybackMethod;
+        let (directory, mut app) = scoped_app();
+        select_episode(&mut app, "episode-2");
+        app.settings.settings_mut().series_version_preferences =
+            vec![preference(SERIES, "Extended")];
+        app.playback_overrides.max_streaming_bitrate = Some(15_000_000);
+        let mut high = named_source("Extended");
+        high["Bitrate"] = serde_json::json!(30_000_000);
+        let info = options(vec![named_source("Theatrical"), high]);
+        let pick = app.chosen_playback_selection(&info).expect("saved version");
+        assert_eq!(pick.source_index, 1);
+        assert_eq!(pick.method, PlaybackMethod::Transcode);
+        app.preferred_source = Some(("episode-2".into(), 0));
+        let manual = app
+            .chosen_playback_selection(&info)
+            .expect("manual version");
+        assert_eq!(manual.source_index, 0);
+        assert_eq!(manual.method, PlaybackMethod::DirectPlay);
+        app.playback_overrides.force_transcode = true;
+        assert_eq!(
+            app.chosen_playback_selection(&info).unwrap().method,
+            PlaybackMethod::Transcode
+        );
+        cleanup(&directory, app);
+    }
+
+    #[test]
     fn a_remembered_version_is_used_for_the_next_episode() {
         let (directory, mut app) = scoped_app();
         app.settings.settings_mut().series_version_preferences = vec![preference(SERIES, "4K HDR")];
         select_episode(&mut app, "episode-2");
         let info = options(vec![named_source("1080p"), named_source("4K HDR")]);
         assert_eq!(chosen(&app, &info), 1);
+        cleanup(&directory, app);
+    }
+
+    #[test]
+    fn opening_and_recovery_never_change_the_viewers_cut() {
+        let (directory, mut app) = scoped_app();
+        select_episode(&mut app, "episode-2");
+        app.playback_info = Some(options(vec![
+            named_source("Extended"),
+            named_source("Theatrical"),
+        ]));
+        app.set_preferred_source(0);
+        app.start_server_playback(0, jellyfin_api::PlayMethod::DirectPlay, None);
+        let recovery = app.playback_recovery.as_ref().unwrap();
+        assert_eq!(recovery.remaining.len(), 1);
+        assert_eq!(recovery.remaining[0].source_index, 0);
+        assert!(app.recover_mid_stream(Some(4242)));
+        let recovery = app.playback_recovery.as_ref().unwrap();
+        assert_eq!(recovery.remaining.len(), 1);
+        assert_eq!(recovery.remaining[0].source_index, 0);
         cleanup(&directory, app);
     }
 
@@ -3689,6 +3763,7 @@ pub struct KattriApp {
     // This is only the volatile input buffer; it is moved to the worker and zeroized on drop.
     pub(crate) password_input: Zeroizing<String>,
     pending_launch_intent: Option<PendingLaunchIntent>,
+    pending_update_resume: Option<UpdateResumeState>,
     /// FM-01 one-shot verification for an automatic linked playback handoff.
     /// Holds a target only while the saved sign-in started for it is in flight.
     linked_handoff: LinkedHandoffSlot,
@@ -3822,6 +3897,12 @@ pub struct KattriApp {
     active_local_playback: Option<LocalPlayback>,
     /// Ordered offline ends, their captured scopes and their record acknowledgements.
     fm19_handoff: Handoff,
+    /// Bounded recent-page index for instant stale-while-revalidate library browsing.
+    browse_page_cache: kattri_client_core::browse_cache::BrowsePageCache<crate::catalog::MediaItem>,
+    /// Opt-in personal discovery insights scoped strictly to active server, user, and ceiling.
+    pub(crate) discovery_insights: kattri_client_core::discovery_insights::DiscoveryInsights,
+    /// Rating ceiling active during the most recent catalog response.
+    last_browse_ceiling: Option<u32>,
     /// A series ID that arrived after the host took a prepared playback: (generation, series).
     late_series_id: Option<(u64, String)>,
     playback_recovery: Option<PlaybackRecovery>,
@@ -5600,6 +5681,10 @@ impl KattriApp {
         let linked = ProfileKey::parse(settings.running_name().unwrap_or("default"))
             .ok()
             .map(LinkedApp::new);
+        let pending_update_resume = settings
+            .update_resume_path()
+            .as_deref()
+            .and_then(UpdateResumeState::load_and_remove);
         Self {
             worker,
             xray_support: None,
@@ -5620,6 +5705,7 @@ impl KattriApp {
             forgot_password_request_id: 0,
             password_input: Zeroizing::new(String::new()),
             pending_launch_intent: None,
+            pending_update_resume,
             linked_handoff: LinkedHandoffSlot::default(),
             compat_advisory: None,
             ack_recheck_for: None,
@@ -5706,6 +5792,9 @@ impl KattriApp {
             pending_local_playback: None,
             active_local_playback: None,
             fm19_handoff: Handoff::new(),
+            browse_page_cache: kattri_client_core::browse_cache::BrowsePageCache::new(),
+            discovery_insights: kattri_client_core::discovery_insights::DiscoveryInsights::new(),
+            last_browse_ceiling: None,
             late_series_id: None,
             playback_recovery: None,
             active_playback: None,
@@ -6158,21 +6247,29 @@ impl KattriApp {
             if !seen.insert(index) {
                 continue;
             }
-            let label = stream
-                .display_title
+            let language = stream
+                .language
                 .as_deref()
-                .or(stream.title.as_deref())
-                .or(stream.localized_language.as_deref())
-                .or(stream.language.as_deref())
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    text.chars()
-                        .filter(|character| !character.is_control())
-                        .take(80)
-                        .collect::<String>()
-                })
-                .filter(|text| !text.trim().is_empty())
-                .unwrap_or_else(|| format!("Subtitle {}", index.saturating_add(1)));
+                .and_then(kattri_client_core::LanguageCode::parse)
+                .map(|code| code.display_name());
+            let label = [
+                stream.display_title.as_deref(),
+                stream.title.as_deref(),
+                stream.localized_language.as_deref(),
+                language.as_deref(),
+                stream.language.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .map(|text| {
+                text.chars()
+                    .filter(|character| !character.is_control())
+                    .take(80)
+                    .collect::<String>()
+            })
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("Subtitle {}", index.saturating_add(1)));
             choices.push((Some(index), label, selected == Some(index)));
         }
         (choices.len() > 1).then_some(choices)
@@ -8950,8 +9047,10 @@ impl KattriApp {
             .cloned()
         else {
             self.linked_handoff.cancel();
+            self.apply_pending_update_resume();
             return;
         };
+        self.pending_update_resume = None;
         self.pending_launch_intent = None;
         match intent.handoff {
             HandoffKind::OpenDetails => {
@@ -9038,6 +9137,16 @@ impl KattriApp {
 
     pub(crate) fn server_check_pending(&self) -> bool {
         self.server_check_pending.is_some()
+    }
+
+    // A stale reply must leave a newer probe pending. A reply to the
+    // matching probe consumes it once, even if the user has edited the input.
+    fn take_current_server_check(&mut self, request_id: u64) -> Option<(String, bool)> {
+        let (_, url, allow_http) = self
+            .server_check_pending
+            .take_if(|(id, ..)| *id == request_id)?;
+        (self.server_url.trim() == url && self.allow_insecure_remote_http == allow_http)
+            .then_some((url, allow_http))
     }
 
     pub(crate) fn check_current_server(&mut self) {
@@ -9324,6 +9433,9 @@ impl KattriApp {
     }
 
     fn begin_connection(&mut self, message: &str) -> u64 {
+        self.browse_page_cache.set_scope(None);
+        self.discovery_insights.set_scope(None);
+        self.last_browse_ceiling = None;
         self.clear_xray();
         self.reset_ambient_artwork();
         self.current_user_id = None;
@@ -9414,6 +9526,9 @@ impl KattriApp {
         self.home = HomeState::default();
         self.surprise_me = surprise_me::SurpriseMe::default();
         self.kids_mode = false;
+        self.browse_page_cache.set_scope(None);
+        self.discovery_insights.set_scope(None);
+        self.last_browse_ceiling = None;
         self.live_tv_channels.clear();
         self.live_tv_channel_logos.clear();
         self.live_tv_logo_queue.clear();
@@ -9444,40 +9559,7 @@ impl KattriApp {
         self.live_tv_guide_requested_channel_ids.clear();
         self.live_tv_guide_pending_channel_ids.clear();
         self.live_tv_guide_refreshed_at_unix = None;
-        self.music_queue = MusicQueue::default();
-        self.music_track_names.clear();
-        self.music_queue_auto_play_item_id = None;
-        self.music_queue_notice = None;
-        let stored_queue = match self.settings.load_queue() {
-            Some(Ok(StoredLoadOutcome::Loaded(stored))) if !stored.queue.is_empty() => Some(stored),
-            _ => None,
-        };
-        self.music_queue_restore.reset();
-        self.music_queue_restore.loaded(stored_queue);
-        self.music_queue_resume.clear();
-        self.music_queue_persistence.reset();
-        self.last_saved_queue_position_ms = None;
-        self.last_saved_queue_fingerprint = None;
-        self.music_queue_persistence
-            .set_suspended(self.music_queue_restore.has_pending());
-        self.playlist.entries.clear();
-        self.playlist.items_loading = false;
-        self.playlist.items_error = None;
-        self.playlist.opened_id = None;
-        self.playlist.items_request_id = self.allocate_request_id();
-        self.playlist.mutation_loading = false;
-        self.playlist.mutation_error = None;
-        self.playlist.mutation_notice = None;
-        self.playlist.mutation_request_id = self.allocate_request_id();
-        self.playlist.candidates.clear();
-        self.playlist.candidates_loading = false;
-        self.playlist.candidates_error = None;
-        self.playlist.candidates_request_id = self.allocate_request_id();
-        self.album_tracks.loading = false;
-        self.album_tracks.error = None;
-        self.album_tracks.request_id = self.allocate_request_id();
-        self.music_queue_auto_play_item_id = None;
-        self.music_queue_notice = None;
+        self.reset_music_session();
         self.focus_graph = FocusGraph::default();
         self.invalidate_sync_play_queue();
         self.sync_play_state = SyncPlayState::NotJoined;
@@ -12094,6 +12176,62 @@ impl KattriApp {
         self.request_live_tv_programs(channel_ids, unix_now_seconds());
     }
 
+    fn reset_music_session(&mut self) {
+        self.music_queue = MusicQueue::default();
+        self.music_track_names.clear();
+        self.music_queue_auto_play_item_id = None;
+        self.music_queue_notice = None;
+        let stored_queue = match self.settings.load_queue() {
+            Some(Ok(StoredLoadOutcome::Loaded(stored))) if !stored.queue.is_empty() => Some(stored),
+            _ => None,
+        };
+        self.music_queue_restore.loaded(stored_queue);
+        self.music_queue_resume.clear();
+        self.music_queue_position_ms = 0;
+        self.music_queue_persistence.reset();
+        self.last_saved_queue_position_ms = None;
+        self.last_saved_queue_fingerprint = None;
+        self.music_queue_persistence
+            .set_suspended(self.music_queue_restore.has_pending());
+        self.playlist = PlaylistState {
+            items_request_id: self.allocate_request_id(),
+            mutation_request_id: self.allocate_request_id(),
+            candidates_request_id: self.allocate_request_id(),
+            ..Default::default()
+        };
+        self.album_tracks = AlbumTracksState {
+            request_id: self.allocate_request_id(),
+            ..Default::default()
+        };
+    }
+
+    /// An explicit queue edit supersedes a startup restore, including a failed
+    /// refresh waiting to retry. Never let a late reply replace newer work.
+    fn accept_music_queue_edit(&mut self) {
+        if self.music_queue_restore.has_pending() {
+            self.music_queue_restore.reset();
+            self.music_queue_persistence.set_suspended(false);
+            self.music_queue_notice = None;
+        }
+    }
+
+    fn enqueue_audio(&mut self, id: String, title: Option<String>, play_next: bool) -> bool {
+        let item = QueueItem::new(id.clone());
+        let result = if play_next {
+            self.music_queue.play_next(item)
+        } else {
+            self.music_queue.add(item)
+        };
+        if result.is_err() {
+            return false;
+        }
+        self.accept_music_queue_edit();
+        if let Some(name) = title {
+            self.music_track_names.insert(id, name);
+        }
+        true
+    }
+
     pub(crate) fn queue_selected_audio(&mut self, play_next: bool) {
         let Some(item) = self
             .browse
@@ -12107,16 +12245,7 @@ impl KattriApp {
         else {
             return;
         };
-        let queue_item = QueueItem::new(item.id.clone());
-        let result = if play_next {
-            self.music_queue.play_next(queue_item)
-        } else {
-            self.music_queue.add(queue_item)
-        };
-        if result.is_ok() {
-            self.music_track_names
-                .insert(item.id.clone(), item.name.clone());
-        }
+        self.enqueue_audio(item.id.clone(), Some(item.name.clone()), play_next);
     }
 
     /// Play album: queue the tracks, fetching them first only when the page has not loaded them.
@@ -12219,47 +12348,29 @@ impl KattriApp {
     }
 
     pub(crate) fn apply_music_action(&mut self, action: MusicAction) {
+        let play_next = matches!(action, MusicAction::PlayNext { .. });
         match action {
-            MusicAction::PlayNow { item_id } => {
-                if let Some(index) = self
+            MusicAction::PlayNow {
+                queue_index,
+                item_id,
+            } => {
+                if self
                     .music_queue
                     .items()
+                    .get(queue_index)
+                    .is_some_and(|item| item.id == item_id)
+                    && self.music_queue.select(queue_index).is_ok()
+                {
+                    self.schedule_current_music_track(ui_text(ids::MUSIC_STATUS_PREPARING_NEXT));
+                }
+            }
+            MusicAction::PlayNext { item_id } | MusicAction::AddToQueue { item_id } => {
+                let name = self
+                    .items
                     .iter()
-                    .position(|item| item.id == item_id)
-                    && self.music_queue.select(index).is_ok()
-                {
-                    self.music_queue_position_ms = 0;
-                    self.music_queue_resume.clear();
-                    self.select_item(item_id);
-                }
-            }
-            MusicAction::PlayNext { item_id } => {
-                if self
-                    .music_queue
-                    .play_next(QueueItem::new(item_id.clone()))
-                    .is_ok()
-                    && let Some(name) = self
-                        .items
-                        .iter()
-                        .find(|item| item.id == item_id)
-                        .map(|item| item.title.clone())
-                {
-                    self.music_track_names.insert(item_id, name);
-                }
-            }
-            MusicAction::AddToQueue { item_id } => {
-                if self
-                    .music_queue
-                    .add(QueueItem::new(item_id.clone()))
-                    .is_ok()
-                    && let Some(name) = self
-                        .items
-                        .iter()
-                        .find(|item| item.id == item_id)
-                        .map(|item| item.title.clone())
-                {
-                    self.music_track_names.insert(item_id, name);
-                }
+                    .find(|item| item.id == item_id)
+                    .map(|item| item.title.clone());
+                self.enqueue_audio(item_id, name, play_next);
             }
             MusicAction::Remove {
                 queue_index,
@@ -12355,6 +12466,7 @@ impl KattriApp {
             self.music_queue_auto_play_item_id = None;
             return;
         };
+        self.accept_music_queue_edit();
         self.music_queue_auto_play_item_id = Some(item_id.clone());
         self.music_queue_position_ms = 0;
         self.music_queue_resume.clear();
@@ -12398,6 +12510,15 @@ impl KattriApp {
             .iter()
             .map(|item| item.id.as_str())
             .collect::<HashSet<_>>();
+        // The offset belongs to the saved track, never to its replacement
+        // when reconciliation clamps the cursor or drops a detached track.
+        if !stored
+            .queue
+            .current()
+            .is_some_and(|item| available_ids.contains(item.id.as_str()))
+        {
+            stored.position_ms = 0;
+        }
         let removed = stored
             .queue
             .retain_items(|item| available_ids.contains(item.id.as_str()));
@@ -12412,7 +12533,11 @@ impl KattriApp {
             let _ = stored.queue.select(last);
         }
         self.music_queue = stored.queue.into();
-        self.music_queue_resume = ResumePosition::available(stored.position_ms);
+        self.music_queue_resume = if self.music_queue.is_empty() {
+            ResumePosition::None
+        } else {
+            ResumePosition::available(stored.position_ms)
+        };
         self.music_queue_persistence.set_suspended(false);
         self.music_queue_persistence.reset();
         self.music_queue_position_ms = stored.position_ms;
@@ -12514,10 +12639,7 @@ impl KattriApp {
     }
 
     fn persist_music_queue_if_needed(&mut self) {
-        if self.music_queue_persistence.is_suspended()
-            || self.music_queue_restore.has_pending()
-            || self.music_queue_restore.is_loading()
-        {
+        if self.music_queue_persistence.is_suspended() || self.music_queue_restore.has_pending() {
             return;
         }
         // Cheap change detection first: serializing the whole queue every frame is wasted work
@@ -12687,6 +12809,7 @@ impl KattriApp {
                 return KidsModeToggle::PinRequired;
             }
             self.kids_mode = false;
+            self.browse_page_cache.invalidate_all();
             // Enabling the ceiling removed restricted rows from the local browse cache.
             self.refresh_home();
             KidsModeToggle::TurnedOff
@@ -12700,6 +12823,7 @@ impl KattriApp {
                 return KidsModeToggle::NeedsParentalSetup;
             }
             self.kids_mode = true;
+            self.browse_page_cache.invalidate_all();
             if pin_protected {
                 crate::ui::settings_parental::reset_viewer(ctx);
             }
@@ -12910,6 +13034,111 @@ impl KattriApp {
         )
     }
 
+    fn browse_cache_scope(
+        &self,
+        ceiling: Option<u32>,
+    ) -> Option<kattri_client_core::browse_cache::BrowseCacheScope> {
+        let server_id = self.server.as_ref()?.id.as_deref()?.to_owned();
+        let user_id = self.current_user_id.as_deref()?.to_owned();
+        Some(kattri_client_core::browse_cache::BrowseCacheScope {
+            server_id,
+            user_id,
+            rating_ceiling: ceiling,
+        })
+    }
+
+    pub(crate) fn sync_discovery_insights_scope(&mut self) {
+        let enabled = self.settings.settings().general.personal_discovery_insights;
+        self.discovery_insights.set_enabled(enabled);
+        let scope = self.server.as_ref().and_then(|server| {
+            let server_id = server.id.as_deref()?.to_owned();
+            let user_id = self.current_user_id.as_deref()?.to_owned();
+            Some(kattri_client_core::discovery_insights::InsightScope {
+                server_id,
+                user_id,
+                rating_ceiling: self.last_browse_ceiling,
+            })
+        });
+        self.discovery_insights.set_scope(scope);
+    }
+
+    pub(crate) fn discovery_insight_items(
+        &self,
+    ) -> Vec<kattri_client_core::discovery_insights::InsightItem> {
+        const TICKS_PER_MINUTE: i64 = 10_000_000 * 60;
+        self.items
+            .iter()
+            .map(|item| {
+                let runtime_minutes = item
+                    .run_time_ticks
+                    .filter(|ticks| *ticks > 0)
+                    .map(|ticks| (ticks / TICKS_PER_MINUTE).min(i64::from(u32::MAX)) as u32)
+                    .unwrap_or(0);
+                kattri_client_core::discovery_insights::InsightItem {
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    genres: item.genres.clone(),
+                    franchise: item.series_name.clone(),
+                    rating_value: official_rating_score(item.official_rating.as_deref()),
+                    is_played: item.played,
+                    is_episode: item.kind == crate::catalog::MediaKind::Episode,
+                    runtime_minutes,
+                }
+            })
+            .collect()
+    }
+}
+
+fn official_rating_score(rating: Option<&str>) -> Option<u32> {
+    let normalized = rating?.trim().to_ascii_uppercase();
+    match normalized.as_str() {
+        "G" | "TV-Y" | "TV-G" | "U" | "FSK-0" => Some(1),
+        "TV-Y7" | "TV-Y7-FV" | "FSK-6" => Some(3),
+        "PG" | "TV-PG" => Some(5),
+        "PG-13" | "TV-14" | "12" | "12A" | "FSK-12" => Some(7),
+        "R" | "TV-MA" | "15" | "16" | "FSK-16" => Some(9),
+        "NC-17" | "18" | "FSK-18" => Some(10),
+        _ => None,
+    }
+}
+
+impl KattriApp {
+    fn current_browse_page_key(
+        &self,
+        start_index: usize,
+    ) -> Option<kattri_client_core::browse_cache::BrowsePageKey> {
+        if self.submitted_search.is_some()
+            || !self.navigation.page.is_catalog()
+            || self.navigation.page == Page::Photos
+            || self.navigation.library_tab != LibraryTab::Library
+        {
+            return None;
+        }
+        let library_id = self
+            .browse_context
+            .as_ref()
+            .map(|ctx| ctx.parent_id.clone())
+            .or_else(|| self.page_library_parent())
+            .unwrap_or_default();
+        let query_signature = format!(
+            "s={:?}|o={:?}|p={:?}|fav={}|m={:?}|g={}|st={}|l={:?}",
+            self.catalog_sort,
+            self.catalog_sort_order,
+            self.catalog_played_filter,
+            self.catalog_favorites_only,
+            self.music_view,
+            self.catalog_genre.as_deref().unwrap_or(""),
+            self.catalog_studio.as_deref().unwrap_or(""),
+            self.catalog_name_prefix,
+        );
+        Some(kattri_client_core::browse_cache::BrowsePageKey {
+            page_tag: format!("{:?}", self.navigation.page),
+            library_id,
+            query_signature,
+            start_index,
+        })
+    }
+
     fn apply_catalog_response(
         &mut self,
         request_id: u64,
@@ -12994,6 +13223,19 @@ impl KattriApp {
         self.browse.catalog_loaded = true;
         self.browse.catalog_loading = false;
         self.browse.catalog_error = None;
+        self.last_browse_ceiling = ceiling;
+        if page_start == 0
+            && let Some(scope) = self.browse_cache_scope(ceiling)
+            && let Some(key) = self.current_browse_page_key(0)
+        {
+            self.browse_page_cache.set_scope(Some(scope));
+            self.browse_page_cache.insert(
+                key,
+                self.items.clone(),
+                self.total_record_count.map(|n| n as usize),
+                Instant::now(),
+            );
+        }
         self.apply_connection_status(ConnectionStatus::Connected);
         true
     }
@@ -13510,6 +13752,7 @@ impl KattriApp {
         self.browse.catalog_loaded = true;
         self.browse.catalog_loading = false;
         self.browse.catalog_error = None;
+        self.last_browse_ceiling = ceiling;
         self.apply_connection_status(ConnectionStatus::Connected);
     }
 
@@ -13551,7 +13794,28 @@ impl KattriApp {
         if start_index == 0 {
             self.collection_runtime = CollectionRuntime::default();
             if !is_search {
-                self.items.clear();
+                let hydrated = if !is_search_browse
+                    && !episodes_tab
+                    && let Some(scope) = self.browse_cache_scope(self.last_browse_ceiling)
+                    && let Some(key) = self.current_browse_page_key(0)
+                {
+                    self.browse_page_cache.set_scope(Some(scope));
+                    if let Some(hit) = self.browse_page_cache.get(&key, Instant::now()) {
+                        self.items = hit.items.to_vec();
+                        self.total_record_count = hit
+                            .total_record_count
+                            .and_then(|count| u32::try_from(count).ok());
+                        self.browse.catalog_loaded = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !hydrated {
+                    self.items.clear();
+                }
                 self.search.clear_results();
             } else if self.search.results.is_empty() {
                 self.items.clear();
@@ -13559,7 +13823,7 @@ impl KattriApp {
             self.browse.catalog_next_index = 0;
             self.browse.catalog_end_reached = false;
         }
-        if start_index == 0 || search_term != self.loaded_search {
+        if (start_index == 0 && self.items.is_empty()) || search_term != self.loaded_search {
             self.total_record_count = None;
         }
         self.browse.catalog_loading = true;
@@ -14316,8 +14580,9 @@ impl KattriApp {
         let now = self.linked_now();
         let profile = self.running_profile_key();
         let epoch = self.session_epoch;
-        self.linked_sync
-            .retain(|_, state| Some(&state.profile) == profile.as_ref() && state.epoch == epoch);
+        self.linked_sync.retain(|_, state| {
+            Some(&state.profile) == profile.as_ref() && state.epoch.is_current_for(epoch)
+        });
         let expired: Vec<u64> = self
             .linked_sync
             .iter()
@@ -15451,6 +15716,13 @@ impl KattriApp {
                 return;
             }
             request_id
+        } else if intent.action == DownloadAction::Verify {
+            let request_id = self.allocate_request_id();
+            if !self.ensure_downloads_open() {
+                return;
+            }
+            self.downloads.mark_verifying(&intent.id, request_id);
+            request_id
         } else {
             0
         };
@@ -15775,10 +16047,18 @@ impl KattriApp {
                 pick: self.chosen_playback_selection(info),
             },
         };
-        let skip_details_wait = self
-            .auto_play
-            .pending()
-            .is_some_and(|request| request.start_over || request.requested_ticks.is_some());
+        let skip_details_wait = self.browse.details.selected_details.is_none()
+            && matches!(options, OptionsState::Ready { .. })
+            && self.auto_play.pending().is_some_and(|request| {
+                request.start_over
+                    || request.requested_ticks.is_some()
+                    || self
+                        .items
+                        .iter()
+                        .chain(self.home.media())
+                        .find(|item| item.id == request.item_id)
+                        .is_some_and(|item| item.resumable == Some(false))
+            });
         let details = match self.browse.details.selected_details.as_ref() {
             None if skip_details_wait => DetailsState::Loaded { resume_ticks: None },
             None => DetailsState::Missing {
@@ -15923,9 +16203,7 @@ impl KattriApp {
         let selection = self
             .playback_info
             .as_ref()
-            .and_then(|response| {
-                select_playback_info_source_for_profile(response, self.device_profile())
-            })
+            .and_then(|response| self.playback_candidates(response).next())
             .map(|selection| (selection.source_index, selection.method));
         let Some((source_index, method)) = selection else {
             self.playback_start_error =
@@ -15980,14 +16258,20 @@ impl KattriApp {
                 source_index,
                 method: selection_method(play_method),
             };
-            let mut candidates = playback_info_candidates_for_profile(info, self.device_profile());
+            let mut candidates = playback_info_candidates_for_request(
+                info,
+                self.device_profile(),
+                self.playback_overrides,
+            );
             if candidates.by_ref().any(|candidate| candidate == chosen) {
                 self.playback_recovery = Some(PlaybackRecovery {
                     item_id,
                     options_request_id: self.playback_request_id,
                     start_time_ticks,
-                    // Bound automatic retries even for an unusually large response.
-                    remaining: candidates.take(32).collect(),
+                    // A different source can be another cut with a different timeline.
+                    remaining: candidates
+                        .take_while(|candidate| candidate.source_index == source_index)
+                        .collect(),
                 });
             }
         }
@@ -16138,6 +16422,17 @@ impl KattriApp {
         }
     }
 
+    pub(crate) fn playback_request_overrides(&self) -> PlaybackRequestOverrides {
+        self.playback_overrides
+    }
+
+    fn playback_candidates<'a>(
+        &'a self,
+        info: &'a PlaybackInfoResponse,
+    ) -> impl Iterator<Item = PlaybackSelection> + 'a {
+        playback_info_candidates_for_request(info, self.device_profile(), self.playback_overrides)
+    }
+
     /// The source and method playback uses: the version the viewer picked when this device can
     /// play it, else the first playable source.
     pub(crate) fn chosen_playback_selection(
@@ -16146,7 +16441,8 @@ impl KattriApp {
     ) -> Option<PlaybackSelection> {
         let profile = self.device_profile();
         if let Some(index) = self.preferred_source_index()
-            && let Some(selection) = playback_info_candidates_for_profile(info, profile)
+            && let Some(selection) = self
+                .playback_candidates(info)
                 .find(|selection| selection.source_index == index)
         {
             return Some(selection);
@@ -16159,8 +16455,12 @@ impl KattriApp {
             .and_then(|item_id| self.playing_series_id(item_id))
             .flatten()
             .and_then(|series_id| self.series_version_preference(&series_id))
-            && let Some(selection) =
-                crate::ui::media_source::pick_named_source(info, profile, &version)
+            && let Some(selection) = crate::ui::media_source::pick_named_source(
+                info,
+                profile,
+                self.playback_overrides,
+                &version,
+            )
         {
             return Some(selection);
         }
@@ -16169,20 +16469,16 @@ impl KattriApp {
                 .auto_play
                 .pending()
                 .is_some_and(|request| request.item_id == *item_id)
-            && let Some(selection) =
-                playback_info_candidates_for_profile(info, profile).find(|selection| {
-                    info.media_sources[selection.source_index]
-                        .name
-                        .as_deref()
-                        .is_some_and(|name| name.trim().eq_ignore_ascii_case(version))
-                })
+            && let Some(selection) = self.playback_candidates(info).find(|selection| {
+                info.media_sources[selection.source_index]
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(version))
+            })
         {
             return Some(selection);
         }
-        select_playback_info_source_for_profile(info, profile).map(|selection| PlaybackSelection {
-            source_index: selection.source_index,
-            method: selection.method,
-        })
+        self.playback_candidates(info).next()
     }
 
     /// The note shown when a remembered series version cannot be used for this start.
@@ -16500,8 +16796,8 @@ impl KattriApp {
 
     /// Reopen a movie or episode that failed after it began playing. The same
     /// source is tried first at the last position, because a dropped connection
-    /// or a stalled transcode is the usual cause; the other compatible sources
-    /// follow through the startup retry path if that reopen fails. Each reopen
+    /// or a stalled transcode is the usual cause. Other compatible methods
+    /// for the same version follow if that reopen fails. Each reopen
     /// gets a new play session from the worker, and the failed session has
     /// already been stopped by the player.
     fn recover_mid_stream(&mut self, position_ticks: Option<i64>) -> bool {
@@ -16519,9 +16815,12 @@ impl KattriApp {
         let Some(info) = self.playback_info.as_ref() else {
             return false;
         };
-        let remaining = playback_info_candidates_for_profile(info, self.device_profile())
-            .filter(|candidate| *candidate != active.selection)
-            .take(32)
+        let remaining = self
+            .playback_candidates(info)
+            .filter(|candidate| {
+                candidate.source_index == active.selection.source_index
+                    && candidate.method != active.selection.method
+            })
             .collect();
         self.mid_stream_recoveries += 1;
         self.playback_recovery = Some(PlaybackRecovery {
@@ -16967,9 +17266,11 @@ impl KattriApp {
     pub(crate) fn request_character_avatar_pack(&mut self, pack: &str) {
         self.avatar_pack_selected = pack.to_owned();
         self.avatar_pack_error = None;
-        let cached = crate::ui::avatars::list_cached_pack_avatars(pack);
-        if !cached.is_empty() {
-            self.avatar_pack_paths.insert(pack.to_owned(), cached);
+        if self
+            .avatar_pack_loading
+            .as_ref()
+            .is_some_and(|(_, loading)| loading == pack)
+        {
             return;
         }
         let request_id = self.allocate_request_id();
@@ -17085,9 +17386,16 @@ impl KattriApp {
                 } else {
                     None
                 };
+                let detail_backdrop_id = self
+                    .browse
+                    .details
+                    .selected_details
+                    .as_ref()
+                    .and_then(|d| d.series_id.as_deref())
+                    .or(self.browse.details.selected_item_id.as_deref());
                 let target = resolve_ambient_target(AmbientInput {
                     page,
-                    selected_item_id: self.browse.details.selected_item_id.as_deref(),
+                    selected_item_id: detail_backdrop_id,
                     hovered_backdrop_id: self.hovered_backdrop_id.as_deref(),
                     hero_item_id: hero_id.as_deref(),
                     hero_visible: self.home.hero_visible,
@@ -17100,6 +17408,11 @@ impl KattriApp {
                         .find(|(shown, _)| shown == id)
                         .map(|(_, texture)| texture)
                         .or_else(|| self.home_hero_backdrops.get(id))
+                        .or_else(|| {
+                            (page == AmbientPageKind::Details)
+                                .then_some(self.selected_artwork_texture.as_ref())
+                                .flatten()
+                        })
                         .map(sized_texture);
                     if exact.is_some() || target.strict {
                         return exact;
@@ -17337,6 +17650,28 @@ impl KattriApp {
 
     pub fn take_prepared_playback(&mut self) -> Option<PreparedPlayback> {
         self.pending_playback.take()
+    }
+
+    /// The pre-play predicted delivery method for the currently selected source, before any
+    /// runtime fallback retry. Used by the Media Info panel to verify actual playback.
+    pub fn predicted_play_method_for_playing(
+        &self,
+    ) -> Option<kattri_client_core::playback_plan::PlaybackMethod> {
+        let active = self.active_playback.as_ref()?;
+        if self.browse.details.selected_item_id.as_deref() != Some(active.item_id.as_str())
+            || self.playback_request_id != active.options_request_id
+        {
+            return None;
+        }
+        let info = self.playback_info.as_ref()?;
+        let source = info.media_sources.get(active.selection.source_index)?;
+        kattri_client_core::playback_plan::assess_source(
+            source,
+            self.device_profile(),
+            self.playback_overrides,
+        )
+        .capabilities
+        .preferred_method()
     }
 
     /// The next verified committed download for the player host, once.
@@ -17935,7 +18270,8 @@ impl KattriApp {
             };
             return;
         };
-        if worker.check_latest_release(request_id).is_err()
+        let channel = self.settings.settings().updates.channel;
+        if worker.check_latest_release(request_id, channel).is_err()
             && request_id == self.update.release_request_id
         {
             self.update.release_check = crate::worker::update::ReleaseCheckStatus::Failed {
@@ -17979,8 +18315,15 @@ impl KattriApp {
             );
             return;
         };
+        let profile_name = self.settings.running_name().map(str::to_owned);
         if worker
-            .install_release(request_id, version.clone(), download_url, sha256_url)
+            .install_release(
+                request_id,
+                version.clone(),
+                download_url,
+                sha256_url,
+                profile_name,
+            )
             .is_err()
         {
             self.update.finish_release_install(
@@ -17991,8 +18334,63 @@ impl KattriApp {
         }
     }
 
+    // A local profile can be used on multiple servers and with different accounts.
+    fn update_resume_scope(&self) -> Option<(String, String)> {
+        Some((
+            canonical_home_guid(self.server.as_ref()?.id.as_deref()?)?,
+            canonical_home_guid(self.current_user_id.as_deref()?)?,
+        ))
+    }
+
+    fn save_update_resume_state(&self) {
+        let Some(path) = self.settings.update_resume_path() else {
+            return;
+        };
+        let Some((server_id, user_id)) = self.update_resume_scope() else {
+            return;
+        };
+        let state = UpdateResumeState {
+            server_id,
+            user_id,
+            page: if self.navigation.view == AppView::Home {
+                Page::Home
+            } else {
+                self.navigation.page
+            },
+            item_id: self
+                .browse
+                .details
+                .selected_item_id
+                .as_ref()
+                .filter(|id| canonical_home_guid(id).is_some())
+                .cloned(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&state) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
+    fn apply_pending_update_resume(&mut self) {
+        let Some(state) = self.pending_update_resume.take() else {
+            return;
+        };
+        if self.update_resume_scope() != Some((state.server_id, state.user_id)) {
+            return;
+        }
+        if state.page != Page::Home && (state.page != Page::Dashboard || self.user_is_admin) {
+            self.navigate_to(state.page);
+        }
+        if let Some(item_id) = state.item_id.filter(|id| canonical_home_guid(id).is_some()) {
+            self.select_item(item_id);
+        }
+    }
+
     pub fn take_quit_for_update(&mut self) -> bool {
-        std::mem::take(&mut self.update.quit_requested)
+        let quit = std::mem::take(&mut self.update.quit_requested);
+        if quit {
+            self.save_update_resume_state();
+        }
+        quit
     }
 
     /// Ask the native host to reopen this executable on `profile`. The host
@@ -18367,6 +18765,9 @@ impl KattriApp {
         self.home = HomeState::default();
         self.surprise_me = surprise_me::SurpriseMe::default();
         self.kids_mode = false;
+        self.browse_page_cache.set_scope(None);
+        self.discovery_insights.set_scope(None);
+        self.last_browse_ceiling = None;
         self.live_tv_channels.clear();
         self.live_tv_channel_logos.clear();
         self.live_tv_logo_queue.clear();
@@ -18390,41 +18791,7 @@ impl KattriApp {
         self.live_tv_guide_requested_channel_ids.clear();
         self.live_tv_guide_pending_channel_ids.clear();
         self.live_tv_guide_refreshed_at_unix = None;
-        self.music_queue = MusicQueue::default();
-        self.music_track_names.clear();
-        self.music_queue_auto_play_item_id = None;
-        self.music_queue_notice = None;
-        let stored_queue = match self.settings.load_queue() {
-            Some(Ok(StoredLoadOutcome::Loaded(stored))) if !stored.queue.is_empty() => Some(stored),
-            _ => None,
-        };
-        self.music_queue_restore.reset();
-        self.music_queue_restore.loaded(stored_queue);
-        self.music_queue_resume.clear();
-        self.music_queue_persistence.reset();
-        self.last_saved_queue_position_ms = None;
-        self.last_saved_queue_fingerprint = None;
-        self.music_queue_persistence
-            .set_suspended(self.music_queue_restore.has_pending());
-        self.playlist.entries.clear();
-        self.playlist.items_loading = false;
-        self.playlist.items_error = None;
-        self.playlist.opened_id = None;
-        self.playlist.items_request_id = self.allocate_request_id();
-        self.playlist.mutation_loading = false;
-        self.playlist.mutation_error = None;
-        self.playlist.mutation_notice = None;
-        self.playlist.mutation_request_id = self.allocate_request_id();
-        self.playlist.candidates.clear();
-        self.playlist.candidates_loading = false;
-        self.playlist.candidates_error = None;
-        self.playlist.candidates_request_id = self.allocate_request_id();
-        self.album_tracks.loading = false;
-        self.album_tracks.error = None;
-        self.album_tracks.request_id = self.allocate_request_id();
-        self.album_tracks.tracks.clear();
-        self.album_tracks.album_id = None;
-        self.album_tracks.purpose = AlbumTracksPurpose::Display;
+        self.reset_music_session();
         self.focus_graph = FocusGraph::default();
         self.invalidate_sync_play_queue();
         self.sync_play_state = SyncPlayState::NotJoined;
@@ -18460,58 +18827,40 @@ impl KattriApp {
 
             match event {
                 WorkerEvent::ServerChecked { request_id, server } => {
-                    if let Some((pending_id, server_url, allow_http)) =
-                        self.server_check_pending.take()
-                    {
-                        if pending_id == request_id
-                            && server_url == self.server_url.trim()
-                            && allow_http == self.allow_insecure_remote_http
-                        {
-                            self.server_preview = Some((server_url, allow_http, server));
-                            self.server_check_error = None;
-                            ctx.request_repaint();
-                        } else if pending_id != request_id {
-                            self.server_check_pending = Some((pending_id, server_url, allow_http));
-                        }
+                    if let Some((url, allow_http)) = self.take_current_server_check(request_id) {
+                        self.server_preview = Some((url, allow_http, server));
+                        self.server_check_error = None;
+                        ctx.request_repaint();
                     }
                 }
                 WorkerEvent::ServerCheckFailed {
                     request_id,
                     message,
                 } => {
-                    if let Some((pending_id, server_url, allow_http)) =
-                        self.server_check_pending.take()
-                    {
-                        if pending_id == request_id
-                            && server_url == self.server_url.trim()
-                            && allow_http == self.allow_insecure_remote_http
+                    if let Some((server_url, _)) = self.take_current_server_check(request_id) {
+                        if !self.server_failover_attempted
+                            && let Some(fallback) = self
+                                .saved_servers
+                                .fallback_url_for(&server_url)
+                                .map(str::to_owned)
                         {
-                            if !self.server_failover_attempted
-                                && let Some(fallback) = self
-                                    .saved_servers
-                                    .fallback_url_for(&server_url)
-                                    .map(str::to_owned)
-                            {
-                                self.server_failover_attempted = true;
-                                self.server_url = fallback;
-                                if matches!(self.connection, ConnectionStatus::Connecting { .. }) {
-                                    self.apply_connection_status(ConnectionStatus::Disconnected {
-                                        error: None,
-                                    });
-                                }
-                                self.check_current_server();
-                                ctx.request_repaint();
-                                continue;
+                            self.server_failover_attempted = true;
+                            self.server_url = fallback;
+                            if matches!(self.connection, ConnectionStatus::Connecting { .. }) {
+                                self.apply_connection_status(ConnectionStatus::Disconnected {
+                                    error: None,
+                                });
                             }
-                            self.server_preview = None;
-                            self.record_error_for_crash_report(&format!(
-                                "server check failed: {message}"
-                            ));
-                            self.server_check_error = Some(message);
+                            self.check_current_server();
                             ctx.request_repaint();
-                        } else if pending_id != request_id {
-                            self.server_check_pending = Some((pending_id, server_url, allow_http));
+                            continue;
                         }
+                        self.server_preview = None;
+                        self.record_error_for_crash_report(&format!(
+                            "server check failed: {message}"
+                        ));
+                        self.server_check_error = Some(message);
+                        ctx.request_repaint();
                     }
                 }
                 WorkerEvent::QuickConnectCode { request_id, code }
@@ -18561,17 +18910,12 @@ impl KattriApp {
                     request_id,
                     enabled,
                 } => {
-                    if let Some((pending_id, server_url, allow_http)) =
-                        self.quick_connect_probe_pending.take()
+                    if let Some((_, server_url, allow_http)) = self
+                        .quick_connect_probe_pending
+                        .take_if(|(id, ..)| *id == request_id)
                     {
-                        if pending_id == request_id {
-                            self.quick_connect_enabled_for =
-                                Some((server_url, allow_http, enabled));
-                            ctx.request_repaint();
-                        } else {
-                            self.quick_connect_probe_pending =
-                                Some((pending_id, server_url, allow_http));
-                        }
+                        self.quick_connect_enabled_for = Some((server_url, allow_http, enabled));
+                        ctx.request_repaint();
                     }
                 }
                 WorkerEvent::QuickConnectFailed {
@@ -18931,7 +19275,7 @@ impl KattriApp {
                 WorkerEvent::LiveTvSearchResultsFailed { request_id, epoch }
                     if self.live_tv_search_request_id == Some(request_id)
                         && self.live_tv_search_loading
-                        && (epoch == Epoch::NONE || epoch == self.session_epoch) =>
+                        && (epoch == Epoch::NONE || epoch.is_current_for(self.session_epoch)) =>
                 {
                     self.live_tv_search_loading = false;
                     self.live_tv_search_request_id = None;
@@ -19912,6 +20256,14 @@ impl KattriApp {
                         self.downloads.fail(message);
                     }
                 }
+                WorkerEvent::DownloadVerified {
+                    request_id,
+                    item_id,
+                    error,
+                } => {
+                    self.downloads
+                        .mark_verify_result(&item_id, request_id, error);
+                }
                 WorkerEvent::PlayedOfflineRecorded {
                     request_id,
                     item_id,
@@ -19966,6 +20318,14 @@ impl KattriApp {
                 }
                 WorkerEvent::ReleaseCheckFinished { request_id, result } => {
                     self.update.finish_release_check(request_id, result);
+                }
+                WorkerEvent::ReleaseInstallProgress {
+                    request_id,
+                    version,
+                    stage,
+                } => {
+                    self.update
+                        .update_release_install_progress(request_id, version, stage);
                 }
                 WorkerEvent::ReleaseInstallFinished {
                     request_id,
@@ -20640,13 +21000,19 @@ impl KattriApp {
                     request_id,
                     pack,
                     paths,
+                    missing,
                 } if self
                     .avatar_pack_loading
                     .as_ref()
-                    .is_some_and(|(wanted, _)| *wanted == request_id) =>
+                    .is_some_and(|(wanted, active)| *wanted == request_id && *active == pack) =>
                 {
                     self.avatar_pack_loading = None;
-                    self.avatar_pack_error = None;
+                    if pack == self.avatar_pack_selected {
+                        self.avatar_pack_error = (missing > 0).then(|| {
+                            format!("Could not load {missing} icons. Sync again to retry.")
+                        });
+                    }
+                    self.avatar_cache.retry_missing();
                     self.avatar_pack_paths.insert(pack, paths);
                 }
                 WorkerEvent::CharacterAvatarPackFailed {
@@ -20657,8 +21023,11 @@ impl KattriApp {
                     .as_ref()
                     .is_some_and(|(wanted, _)| *wanted == request_id) =>
                 {
-                    self.avatar_pack_loading = None;
-                    self.avatar_pack_error = Some(message);
+                    if let Some((_, pack)) = self.avatar_pack_loading.take()
+                        && pack == self.avatar_pack_selected
+                    {
+                        self.avatar_pack_error = Some(message);
+                    }
                 }
                 WorkerEvent::CustomBackdropFailed { request_id }
                     if self
@@ -21216,67 +21585,10 @@ impl KattriApp {
         }
         self.pump_fm19_handoff(ctx);
         if processed_event {
-            if !crate::theme::large_fallback_fonts_enabled() && self.needs_large_fallback_script() {
-                // Server text carrying CJK or Hangul selects the retained large fallback set.
-                // Keep this scan tied to worker-event batches so Latin browsing stays cheap.
-                crate::theme::install_large_fallback_fonts(ctx);
-            }
             // Refresh once for the batch that arrived. Requesting this when the mailbox is
             // empty would keep the host redrawing at frame rate while the app is idle.
             ctx.request_repaint();
         }
-    }
-
-    /// Scan server-provided titles currently held by the app for CJK text. Called only after
-    /// worker events arrive, so ordinary Latin browsing never pays for a per-frame text scan.
-    fn needs_large_fallback_script(&self) -> bool {
-        let needs = crate::theme::needs_large_fallback;
-        self.artwork_items()
-            .any(|item| needs(&item.title) || item.overview.as_deref().is_some_and(needs))
-            || self
-                .server
-                .as_ref()
-                .is_some_and(|server| needs(&server.name))
-            || self
-                .server_preview
-                .as_ref()
-                .is_some_and(|(_, _, server)| needs(&server.name))
-            || self
-                .browse
-                .details
-                .selected_details
-                .as_ref()
-                .is_some_and(|item| {
-                    needs(&item.name)
-                        || item.series_name.as_deref().is_some_and(needs)
-                        || item.overview.as_deref().is_some_and(needs)
-                })
-            || self
-                .person
-                .selected
-                .as_ref()
-                .is_some_and(|person| person.name.as_deref().is_some_and(needs))
-            || self.person.items.iter().any(|item| needs(&item.name))
-            || self
-                .playlist
-                .entries
-                .iter()
-                .any(|entry| needs(&entry.item.name))
-            || self
-                .playlist
-                .candidates
-                .iter()
-                .any(|item| needs(&item.name))
-            || self
-                .live_tv_channels
-                .iter()
-                .any(|channel| needs(&channel.item.name))
-            || self
-                .live_tv_search_results
-                .iter()
-                .any(|item| needs(&item.name))
-            || self.music_track_names.values().any(|name| needs(name))
-            || needs(&self.search.query)
     }
 }
 
@@ -22510,18 +22822,13 @@ impl KattriApp {
             }
             ItemMenuAction::Download => self.start_download(&target.item_id, &target.title),
             ItemMenuAction::AddToQueue | ItemMenuAction::PlayNextInQueue => {
-                let queue_item = QueueItem::new(target.item_id.clone());
-                let result = if action == ItemMenuAction::PlayNextInQueue {
-                    self.music_queue.play_next(queue_item)
-                } else {
-                    self.music_queue.add(queue_item)
-                };
-                if result.is_ok() {
-                    self.show_toast(ui_text_args(
-                        ids::TOAST_ADDED_TO_QUEUE,
-                        &[("title", target.title.as_str())],
-                    ));
-                    self.music_track_names.insert(target.item_id, target.title);
+                let next = action == ItemMenuAction::PlayNextInQueue;
+                let toast = ui_text_args(
+                    ids::TOAST_ADDED_TO_QUEUE,
+                    &[("title", target.title.as_str())],
+                );
+                if self.enqueue_audio(target.item_id, Some(target.title), next) {
+                    self.show_toast(toast);
                 }
             }
             ItemMenuAction::RefreshMetadata => {
@@ -23198,6 +23505,44 @@ mod home_navigation_tests {
     fn cleanup(directory: &std::path::Path, app: KattriApp) {
         drop(app);
         std::fs::remove_dir_all(directory).expect("remove the test-owned settings directory");
+    }
+
+    #[test]
+    fn update_resume_is_one_shot_and_bound_to_the_signed_in_account() {
+        for same_server in [false, true] {
+            for same_user in [false, true] {
+                let (directory, mut app) = app_with_scoped_settings();
+                app.current_user_id = Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into());
+                app.navigation.view = AppView::Library;
+                app.navigation.page = Page::Settings;
+                app.save_update_resume_state();
+                let path = app.settings.update_resume_path().unwrap();
+                app.pending_update_resume = super::UpdateResumeState::load_and_remove(&path);
+                assert!(app.pending_update_resume.is_some());
+                assert!(!path.exists());
+                app.navigation.view = AppView::Home;
+                app.navigation.page = Page::Home;
+                if !same_server {
+                    app.server.as_mut().unwrap().id =
+                        Some("dddddddd-dddd-4ddd-8ddd-dddddddddddd".into());
+                }
+                if !same_user {
+                    app.current_user_id = Some("cccccccc-cccc-4ccc-8ccc-cccccccccccc".into());
+                }
+                app.apply_pending_update_resume();
+                assert!(app.pending_update_resume.is_none());
+                assert_eq!(
+                    app.navigation.page == Page::Settings,
+                    same_server && same_user
+                );
+                for invalid in [vec![b' '; 4097], b"{bad json}".to_vec()] {
+                    std::fs::write(&path, invalid).unwrap();
+                    assert!(super::UpdateResumeState::load_and_remove(&path).is_none());
+                    assert!(!path.exists());
+                }
+                cleanup(&directory, app);
+            }
+        }
     }
 
     #[test]
@@ -24625,6 +24970,104 @@ mod music_queue_app_tests {
     }
 
     #[test]
+    fn a_late_restore_cannot_replace_a_new_queue_or_suspend_its_saves() {
+        for failed_first in [false, true] {
+            let mut app = KattriApp::new_for_test(egui::Context::default());
+            let (worker, sender) = ApiWorker::with_event_sender_for_test();
+            app.worker = Some(worker);
+            let mut queue = Queue::new();
+            queue
+                .add(jellyfin_api::session_reporting::QueueItem::new("old"))
+                .unwrap();
+            app.music_queue_restore.loaded(Some(StoredQueue {
+                queue,
+                position_ms: 17_000,
+            }));
+            app.music_queue_restore.request_issued(91);
+            app.music_queue_persistence.set_suspended(true);
+            if failed_first {
+                assert!(app.music_queue_restore.restore_failed(91));
+            }
+            app.apply_music_action(MusicAction::AddToQueue {
+                item_id: "new".into(),
+            });
+            sender
+                .try_send(WorkerEvent::QueueItemsRestored {
+                    request_id: 91,
+                    epoch: app.session_epoch,
+                    items: vec![audio("old")],
+                })
+                .unwrap();
+            app.receive_worker_events(&egui::Context::default());
+            assert_eq!(app.music_queue.items()[0].id, "new");
+            assert!(!app.music_queue_restore.has_pending());
+            assert!(!app.music_queue_persistence.is_suspended());
+            assert_eq!(app.music_queue_resume.ms(), None);
+        }
+    }
+
+    #[test]
+    fn restore_offset_only_survives_with_the_original_current_track() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        for detached in [false, true] {
+            for available in 0..8 {
+                let mut queue = Queue::new();
+                let mut items = Vec::new();
+                for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+                    queue
+                        .add(jellyfin_api::session_reporting::QueueItem::new(id))
+                        .unwrap();
+                    if available & (1 << i) != 0 {
+                        items.push(audio(id));
+                    }
+                }
+                queue.select(1).unwrap();
+                if detached {
+                    queue.remove(1).unwrap();
+                }
+                app.reconcile_restored_music_queue(
+                    StoredQueue {
+                        queue,
+                        position_ms: 17_000,
+                    },
+                    items,
+                );
+                let expected = if !detached && available & 2 != 0 {
+                    17_000
+                } else {
+                    0
+                };
+                assert_eq!(app.music_queue_position_ms, expected);
+                assert_eq!(
+                    app.music_queue_resume.ms(),
+                    (!app.music_queue.is_empty()).then_some(expected)
+                );
+                assert!(app.music_queue_auto_play_item_id.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn play_now_targets_the_selected_duplicate_and_rejects_stale_rows() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.worker = Some(ApiWorker::queued_for_test());
+        for id in ["a", "b", "a"] {
+            app.apply_music_action(MusicAction::AddToQueue { item_id: id.into() });
+        }
+        for queue_index in [1, 3, 2] {
+            app.apply_music_action(MusicAction::PlayNow {
+                queue_index,
+                item_id: "a".into(),
+            });
+            assert_eq!(
+                app.music_queue.current_index(),
+                (queue_index == 2).then_some(2)
+            );
+        }
+        assert_eq!(app.music_queue_auto_play_item_id.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn restoring_saved_queue_reconciles_missing_audio_without_starting_playback() {
         let mut queue = Queue::with_seed(17);
         for id in ["track-1", "missing-track", "track-1"] {
@@ -25268,9 +25711,11 @@ mod artwork_cache_tests {
             );
             items.push(MediaItem {
                 series_id: None,
+                series_name: None,
+                genres: Vec::new(),
                 played: false,
                 favorite: false,
-                resumable: false,
+                resumable: None,
                 artwork_id: id.clone(),
                 backdrop_id: id.clone(),
                 id,
@@ -25501,6 +25946,36 @@ mod window_settings_tests {
 #[cfg(test)]
 mod quick_connect_availability_tests {
     use super::{quick_connect_is_enabled_for, server_preview_matches};
+
+    #[test]
+    fn server_checks_consume_only_the_issued_request_with_the_same_address_and_transport() {
+        let mut app = super::KattriApp::new_for_test(egui::Context::default());
+        let url = "https://media.example";
+        for same_url in [false, true] {
+            for allowed in [false, true] {
+                for same_transport in [false, true] {
+                    app.server_url = if same_url {
+                        format!("  {url}  ")
+                    } else {
+                        "https://other.example".into()
+                    };
+                    app.allow_insecure_remote_http = allowed;
+                    let requested = if same_transport { allowed } else { !allowed };
+                    app.server_check_pending = Some((17, url.into(), requested));
+                    for stale in [16, 18, u64::MAX] {
+                        assert_eq!(app.take_current_server_check(stale), None);
+                        assert!(app.server_check_pending());
+                    }
+                    assert_eq!(
+                        app.take_current_server_check(17),
+                        (same_url && same_transport).then(|| (url.to_owned(), allowed))
+                    );
+                    assert!(!app.server_check_pending());
+                    assert_eq!(app.take_current_server_check(17), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn server_identity_preview_is_invalidated_by_url_or_transport_changes() {
@@ -28441,7 +28916,7 @@ mod playback_recovery_tests {
             }]
         );
 
-        // If the reopen cannot start, the other source is tried at the same position.
+        // If the reopen cannot start, the other method is tried at the same position.
         let reopen = app.playback_start_request_id;
         app.playback_open_failed("movie", reopen);
         assert_ne!(app.playback_start_request_id, reopen);
@@ -31114,6 +31589,7 @@ mod devices_tests {
                 position_ticks: Some(0),
                 is_paused: Some(paused),
                 can_seek: Some(true),
+                ..RemotePlayState::default()
             }),
             ..RemoteSession::default()
         }

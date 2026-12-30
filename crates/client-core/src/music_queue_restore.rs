@@ -1,32 +1,11 @@
-//! Saved music-queue restore: the request lifecycle as an explicit, pure machine.
-//!
-//! On sign-in the app loads a persisted queue, asks the worker to re-fetch the item records, then
-//! reconciles the saved queue against what the server still has. The app used to track that with
-//! three loose fields (`pending_stored_music_queue`, `music_queue_restore_request_id`,
-//! `music_queue_restore_loading`) and a hand-written guard in the event arm:
-//!
-//! ```text
-//! WorkerEvent::QueueItemsRestored { request_id, items }
-//!     if request_id == self.music_queue_restore_request_id
-//!         && self.pending_stored_music_queue.is_some()
-//! ```
-//!
-//! This machine owns that lifecycle. A result whose request id does not match the request in flight
-//! is refused here, once, so the caller cannot apply a stale restore over a newer queue. Pure: no
-//! I/O, no clock, no threads; the caller loads settings, submits the request and reconciles the
-//! queue it gets back.
+//! A saved queue is waiting until a worker owns its refresh request.
+//! Only that request can deliver the snapshot, once. A local queue edit or
+//! session reset retires the snapshot together with its request.
 
-use crate::queue::Queue;
 use crate::queue_store::StoredQueue;
 
-/// A loaded saved queue waiting for its item records.
-#[derive(Clone)]
-pub struct PendingRestore {
-    /// The saved queue order, cursor, shuffle and repeat state.
-    pub queue: Queue,
-    /// The saved playback offset, in milliseconds.
-    pub position_ms: u64,
-}
+/// The pending snapshot has exactly the same fields as the saved file.
+pub use crate::queue_store::StoredQueue as PendingRestore;
 
 /// Where the restore lifecycle is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,11 +19,16 @@ pub enum RestoreState {
     Loading { request_id: u64 },
 }
 
-/// Owns the saved-queue restore lifecycle.
+#[derive(Clone)]
+struct Pending {
+    stored: StoredQueue,
+    request_id: Option<u64>,
+}
+
+/// A request ID can exist only while its queue is present.
 #[derive(Clone, Default)]
 pub struct MusicQueueRestoreMachine {
-    state: RestoreState,
-    pending: Option<PendingRestore>,
+    pending: Option<Pending>,
 }
 
 impl MusicQueueRestoreMachine {
@@ -52,46 +36,39 @@ impl MusicQueueRestoreMachine {
         Self::default()
     }
 
-    /// Record the settings load result. `Some` starts a restore; `None` clears the lifecycle.
     pub fn loaded(&mut self, stored: Option<StoredQueue>) {
-        match stored {
-            Some(stored) => {
-                self.pending = Some(PendingRestore {
-                    queue: stored.queue,
-                    position_ms: stored.position_ms,
-                });
-                self.state = RestoreState::WaitingForRequest;
-            }
-            None => {
-                self.pending = None;
-                self.state = RestoreState::Idle;
-            }
-        }
+        self.pending = stored.map(|stored| Pending {
+            stored,
+            request_id: None,
+        });
     }
 
     pub fn state(&self) -> RestoreState {
-        self.state
+        match &self.pending {
+            None => RestoreState::Idle,
+            Some(Pending {
+                request_id: Some(request_id),
+                ..
+            }) => RestoreState::Loading {
+                request_id: *request_id,
+            },
+            Some(_) => RestoreState::WaitingForRequest,
+        }
     }
 
-    /// Whether a restore is waiting to be requested or is in flight.
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
 
-    /// Whether the item-record request is in flight.
     pub fn is_loading(&self) -> bool {
-        matches!(self.state, RestoreState::Loading { .. })
+        matches!(self.state(), RestoreState::Loading { .. })
     }
 
-    /// The item ids to fetch, when a request should be issued. `None` while idle or in flight, so
-    /// a second call cannot issue the request twice.
     pub fn item_ids_to_restore(&self) -> Option<Vec<String>> {
-        if self.state != RestoreState::WaitingForRequest {
-            return None;
-        }
-        let pending = self.pending.as_ref()?;
+        let pending = self.pending.as_ref().filter(|p| p.request_id.is_none())?;
         Some(
             pending
+                .stored
                 .queue
                 .items()
                 .iter()
@@ -100,51 +77,35 @@ impl MusicQueueRestoreMachine {
         )
     }
 
-    /// Record that the request was submitted under `request_id`.
-    ///
-    /// Only meaningful while waiting for a request; a submission after the state moved on is
-    /// ignored so a stale caller cannot put the machine back into `Loading`.
     pub fn request_issued(&mut self, request_id: u64) {
-        if self.state == RestoreState::WaitingForRequest {
-            self.state = RestoreState::Loading { request_id };
+        if let Some(pending) = &mut self.pending {
+            pending.request_id.get_or_insert(request_id);
         }
     }
 
-    /// The submission itself failed (worker stopped or queue full). Keep the loaded queue so a
-    /// later attempt can retry; only the in-flight marker clears.
+    /// A failed submission keeps the queue available for another attempt.
     pub fn request_failed(&mut self) {
-        if self.is_loading() {
-            self.state = RestoreState::WaitingForRequest;
+        if let Some(pending) = &mut self.pending {
+            pending.request_id = None;
         }
     }
 
-    /// A restored result arrived. Returns the pending queue when the result is current; `None`
-    /// means it is stale (or nothing was in flight) and must be dropped.
-    ///
-    /// A current result consumes the pending restore: the caller reconciles the returned queue
-    /// against the returned items and installs it.
     pub fn restored(&mut self, request_id: u64) -> Option<PendingRestore> {
-        if self.state != (RestoreState::Loading { request_id }) {
+        if self.state() != (RestoreState::Loading { request_id }) {
             return None;
         }
-        self.state = RestoreState::Idle;
-        self.pending.take()
+        self.pending.take().map(|pending| pending.stored)
     }
 
-    /// A restore failure arrived. Returns `true` when it belongs to the request in flight, so the
-    /// caller reports the failure; the loaded queue is kept for a later retry.
     pub fn restore_failed(&mut self, request_id: u64) -> bool {
-        if self.state != (RestoreState::Loading { request_id }) {
+        if self.state() != (RestoreState::Loading { request_id }) {
             return false;
         }
-        self.state = RestoreState::WaitingForRequest;
+        self.request_failed();
         true
     }
 
-    /// The session ended: drop the lifecycle. A late result is refused because nothing is in
-    /// flight afterwards.
     pub fn reset(&mut self) {
-        self.state = RestoreState::Idle;
         self.pending = None;
     }
 }
@@ -165,6 +126,70 @@ mod tests {
         StoredQueue {
             queue,
             position_ms: 12_345,
+        }
+    }
+
+    #[test]
+    fn every_restore_transition_matches_the_three_state_model() {
+        use RestoreState::{Idle, Loading, WaitingForRequest};
+
+        // Two distinct request IDs represent equal and stale deliveries.
+        for start in [
+            Idle,
+            WaitingForRequest,
+            Loading { request_id: 1 },
+            Loading { request_id: 2 },
+        ] {
+            for id in [1, 2] {
+                for event in 0..6 {
+                    let mut machine = MusicQueueRestoreMachine::new();
+                    machine.loaded((start != Idle).then(stored));
+                    if let Loading { request_id } = start {
+                        machine.request_issued(request_id);
+                    }
+                    let matches = start == Loading { request_id: id };
+                    let expected = match event {
+                        0 => {
+                            machine.reset();
+                            Idle
+                        }
+                        1 => {
+                            machine.loaded(Some(stored()));
+                            WaitingForRequest
+                        }
+                        2 => {
+                            machine.request_issued(id);
+                            if start == WaitingForRequest {
+                                Loading { request_id: id }
+                            } else {
+                                start
+                            }
+                        }
+                        3 => {
+                            machine.request_failed();
+                            if start == Idle {
+                                Idle
+                            } else {
+                                WaitingForRequest
+                            }
+                        }
+                        4 => {
+                            assert_eq!(machine.restored(id).is_some(), matches);
+                            if matches { Idle } else { start }
+                        }
+                        _ => {
+                            assert_eq!(machine.restore_failed(id), matches);
+                            if matches { WaitingForRequest } else { start }
+                        }
+                    };
+                    assert_eq!(machine.state(), expected);
+                    assert_eq!(machine.has_pending(), expected != Idle);
+                    assert_eq!(
+                        machine.item_ids_to_restore().is_some(),
+                        expected == WaitingForRequest
+                    );
+                }
+            }
         }
     }
 

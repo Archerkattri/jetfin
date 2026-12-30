@@ -82,10 +82,12 @@ if (-not $IconPath) {
     $IconPath = Join-Path $PSScriptRoot 'kattri.ico'
 }
 
-# Windows Installer accepts only numeric versions with up to four parts.
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-    throw "Version '$Version' is not a numeric MSI version (expected major.minor.patch, optionally .build)."
+# Windows Installer accepts only numeric versions with up to four parts; strip any SemVer
+# pre-release suffix for ProductVersion while preserving the full version in the artifact name.
+if ($Version -notmatch '^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') {
+    throw "Version '$Version' is not a valid release version (expected major.minor.patch[-prerelease])."
 }
+$msiVersion = $Matches[1]
 
 foreach ($requiredFile in @($wxsPath, $LicensePath, $IconPath)) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) {
@@ -268,7 +270,7 @@ try {
     $buildArguments = @(
         'build',
         '-arch', 'x64',
-        '-d', "Version=$Version",
+        '-d', "Version=$msiVersion",
         '-d', "ExeName=$expectedExecutableName",
         '-d', "X64ExePath=$($x64Payload.Executable)",
         '-d', "X64LibmpvPath=$($x64Payload.Libmpv)",

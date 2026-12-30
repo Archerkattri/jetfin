@@ -235,9 +235,11 @@ struct CatalogView<'a> {
     colors: Palette,
     entries: &'a mut Vec<CardFocus>,
     selected_item_id: Option<&'a str>,
+    focused_item_id: Option<&'a str>,
     visible_artwork: &'a mut Vec<(String, String)>,
     list_layout: bool,
     artwork_scale: f32,
+    hide_unwatched_spoilers: bool,
     /// Ctrl/Space and Shift clicks update this model instead of opening a card.
     selection: &'a mut LibrarySelection,
     show_play_actions: bool,
@@ -278,6 +280,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     let connected = matches!(app.connection, ConnectionStatus::Connected);
     let show_ambient = !connected
         || app.navigation.view == AppView::Home
+        || app.browse.details.selected_item_id.is_some()
         || (app.navigation.view == AppView::Library
             && matches!(
                 app.navigation.page,
@@ -375,34 +378,48 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(24.0);
-                    let status_text = match &app.update.release_install {
-                        crate::worker::update::ReleaseInstallStatus::Installing { version } => {
-                            format!("Downloading and verifying Jetfin {version}…")
+                    let (status_text, progress, active_install) = match &app.update.release_install
+                    {
+                        crate::worker::update::ReleaseInstallStatus::Installing {
+                            version,
+                            stage,
+                        } => {
+                            let (label, fraction) = update::format_install_stage(version, stage);
+                            (label, Some(fraction), true)
                         }
-                        crate::worker::update::ReleaseInstallStatus::Launched { version } => {
-                            format!("Installer launched for Jetfin {version}.")
-                        }
-                        crate::worker::update::ReleaseInstallStatus::Opened { version } => {
-                            format!("Opened the downloaded file for Jetfin {version}.")
-                        }
+                        crate::worker::update::ReleaseInstallStatus::Launched { version } => (
+                            format!("Installing Jetfin {version} — restarting automatically…"),
+                            Some(Some(1.0)),
+                            true,
+                        ),
+                        crate::worker::update::ReleaseInstallStatus::Opened { version } => (
+                            format!("Opened the downloaded file for Jetfin {version}."),
+                            None,
+                            false,
+                        ),
                         crate::worker::update::ReleaseInstallStatus::Failed { reason, .. } => {
-                            reason.clone()
+                            (reason.clone(), None, false)
                         }
                         crate::worker::update::ReleaseInstallStatus::Idle => {
-                            format!("Jetfin {version} is available.")
+                            let label =
+                                if crate::worker::release_check::is_prerelease_version(&version) {
+                                    format!("Dev / Nightly build {version} is available.")
+                                } else {
+                                    format!("Jetfin {version} is available.")
+                                };
+                            (label, None, false)
                         }
                     };
                     ui.label(RichText::new(status_text).color(colors.text));
-                    if sha256_url.is_some()
-                        && !matches!(
-                            app.update.release_install,
-                            crate::worker::update::ReleaseInstallStatus::Installing { .. }
-                        )
-                        && ui.button("Update now").clicked()
+                    if let Some(fraction) = progress {
+                        ui.add_space(10.0);
+                        update::paint_update_progress_bar(ui, colors, fraction, 180.0, 7.0);
+                    }
+                    if sha256_url.is_some() && !active_install && ui.button("Update now").clicked()
                     {
                         app.install_release();
                     }
-                    if ui.button("Dismiss").clicked() {
+                    if !active_install && ui.button("Dismiss").clicked() {
                         app.update.banner_dismissed = true;
                     }
                 });
@@ -424,7 +441,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         && !(app.navigation.view == AppView::Library
             && matches!(app.navigation.page, Page::Downloads | Page::Settings));
     if connecting && root.ctx().content_rect().height() >= 504.0 {
-        connect::footer(root, colors);
+        connect::footer(root, colors, app);
     }
     let content_scroll_id = egui::Id::unique((
         "library_content_scroll",
@@ -1155,6 +1172,10 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                         app.apply_home_action(home::HomeAction::Refresh);
                         ui.close();
                     }
+                    if item_menu::menu_row(ui, "Switch profile").clicked() {
+                        app.switch_viewer(ui.ctx());
+                        ui.close();
+                    }
                     if item_menu::menu_row(ui, ui_text(ids::ACCESS_NAV_DISCONNECT)).clicked() {
                         app.disconnect();
                         ui.close();
@@ -1251,17 +1272,31 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             .collapsible(false)
             .show(ui.ctx(), |ui| {
                 ui.label(ui_text(ids::QUICK_CONNECT_APPROVAL_HELP));
+                let confirm = kattri_client_core::quick_connect_poll::PairingConfirmation {
+                    server_name: app
+                        .server
+                        .as_ref()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    server_host: app.server_url.trim().to_owned(),
+                    user_name: app.user_name.clone().unwrap_or_default(),
+                };
+                ui.label(
+                    RichText::new(confirm.prompt_line())
+                        .size(12.5)
+                        .color(colors.muted),
+                );
                 let pending = app
                     .quick_connect_approval
                     .is_some_and(|(_, result)| result.is_none());
-                ui.add_enabled(
+                let code_resp = ui.add_enabled(
                     !pending,
                     egui::TextEdit::singleline(&mut *app.quick_connect_approval_code)
                         .id(egui::Id::unique("quick-connect-approval-code"))
                         .char_limit(6)
                         .hint_text(ui_text(ids::QUICK_CONNECT_APPROVAL_CODE)),
-                )
-                .widget_info(|| {
+                );
+                code_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::Role::TextInput,
                         !pending,
@@ -1273,12 +1308,17 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                         .quick_connect_approval_code
                         .bytes()
                         .all(|byte| byte.is_ascii_digit());
-                if ui
-                    .add_enabled(
-                        !pending && valid,
-                        egui::Button::new(ui_text(ids::QUICK_CONNECT_APPROVAL_SUBMIT)),
-                    )
-                    .clicked()
+                let submit_enter = !pending
+                    && valid
+                    && code_resp.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if submit_enter
+                    || ui
+                        .add_enabled(
+                            !pending && valid,
+                            egui::Button::new(ui_text(ids::QUICK_CONNECT_APPROVAL_SUBMIT)),
+                        )
+                        .clicked()
                 {
                     let code = std::mem::take(&mut app.quick_connect_approval_code);
                     app.approve_quick_connect(code);
@@ -1949,96 +1989,118 @@ fn avatar_picker_window(ctx: &egui::Context, app: &mut KattriApp, colors: Palett
                 for (pack_id, pack_label) in avatars::CHARACTER_AVATAR_PACKS {
                     let selected = app.avatar_pack_selected == *pack_id;
                     if ui.selectable_label(selected, *pack_label).clicked() {
-                        app.request_character_avatar_pack(pack_id);
+                        app.avatar_pack_selected = (*pack_id).to_owned();
+                        app.avatar_pack_error = None;
+                        let cached = app
+                            .avatar_pack_paths
+                            .entry((*pack_id).to_owned())
+                            .or_insert_with(|| avatars::list_cached_pack_avatars(pack_id));
+                        if cached.is_empty() {
+                            app.request_character_avatar_pack(pack_id);
+                        }
                     }
                 }
             });
-            if app.avatar_pack_loading.is_some() {
+            let pack_id = app.avatar_pack_selected.clone();
+            let paths = app
+                .avatar_pack_paths
+                .entry(pack_id.clone())
+                .or_insert_with(|| avatars::list_cached_pack_avatars(&pack_id));
+            let mut sync = false;
+            if app
+                .avatar_pack_loading
+                .as_ref()
+                .is_some_and(|(_, pack)| pack == &pack_id)
+            {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new("Downloading character icons…").color(colors.muted));
                 });
-            } else if let Some(err) = &app.avatar_pack_error {
-                ui.label(RichText::new(err).size(12.0).color(colors.danger));
             } else {
-                let pack_id = app.avatar_pack_selected.clone();
-                if !app.avatar_pack_paths.contains_key(&pack_id) {
-                    let cached = avatars::list_cached_pack_avatars(&pack_id);
-                    app.avatar_pack_paths.insert(pack_id.clone(), cached);
+                if let Some(err) = &app.avatar_pack_error {
+                    ui.label(RichText::new(err).size(12.0).color(colors.danger));
                 }
-                let paths = app
-                    .avatar_pack_paths
-                    .get(&pack_id)
-                    .cloned()
-                    .unwrap_or_default();
                 if paths.is_empty() {
-                    if ui.button("Download selected pack").clicked() {
-                        app.request_character_avatar_pack(&pack_id);
-                    }
+                    sync = ui.button("Download full pack").clicked();
                 } else {
-                    let mut decode_budget = 2usize;
-                    egui::ScrollArea::vertical()
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("avatar_character_pack_grid")
-                                .spacing(egui::vec2(10.0, 10.0))
-                                .show(ui, |ui| {
-                                    for (idx, path) in paths.iter().enumerate() {
-                                        let path_str = path.to_string_lossy().into_owned();
-                                        let avatar =
-                                            crate::saved_profiles::ProfileAvatar::CustomPath(
-                                                path_str.clone(),
-                                            );
-                                        let tex = app.avatar_cache.get_or_load_budgeted(
-                                            ui.ctx(),
-                                            &path_str,
-                                            &mut decode_budget,
-                                        );
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(64.0, 64.0),
-                                            egui::Sense::click(),
-                                        );
-                                        avatars::paint_avatar(
-                                            ui.painter(),
-                                            rect,
-                                            &username,
-                                            &avatar,
-                                            tex.as_ref(),
-                                            12.0,
-                                        );
-                                        if current == avatar {
-                                            ui.painter().rect_stroke(
-                                                rect.expand(2.0),
-                                                theme::corner_radius(theme::RADIUS_CARD),
-                                                Stroke::new(theme::FOCUS_RING_WIDTH, colors.accent),
-                                                egui::StrokeKind::Outside,
-                                            );
-                                        } else if resp.hovered() {
-                                            ui.painter().rect_stroke(
-                                                rect.expand(2.0),
-                                                theme::corner_radius(theme::RADIUS_CARD),
-                                                Stroke::new(1.5, colors.muted),
-                                                egui::StrokeKind::Outside,
-                                            );
-                                        }
-                                        let stem = path
-                                            .file_stem()
-                                            .and_then(|s| s.to_str())
-                                            .unwrap_or("Character");
-                                        if resp.on_hover_text(stem).clicked() {
-                                            app.saved_profiles.set_avatar(
-                                                &server_url,
-                                                &username,
-                                                avatar,
-                                            );
-                                        }
-                                        if idx % 4 == 3 {
-                                            ui.end_row();
-                                        }
-                                    }
-                                });
-                        });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} avatars ready", paths.len()))
+                                .size(11.5)
+                                .color(colors.muted),
+                        );
+                        sync = ui.small_button("Sync full pack").clicked();
+                    });
                 }
+            }
+            if !paths.is_empty() {
+                const COLUMNS: usize = 5;
+                let mut decode_budget = 4usize;
+                egui::ScrollArea::vertical()
+                    .id_salt(("avatar-pack", &pack_id))
+                    .max_height(260.0)
+                    .show_rows(ui, 64.0, paths.len().div_ceil(COLUMNS), |ui, rows| {
+                        for row in rows {
+                            let first = row * COLUMNS;
+                            let end = (first + COLUMNS).min(paths.len());
+                            ui.horizontal(|ui| {
+                                for path in &paths[first..end] {
+                                    let path_str = path.to_string_lossy();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(64.0, 64.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if !ui.is_rect_visible(rect) {
+                                        continue;
+                                    }
+                                    let tex = app.avatar_cache.get_or_load_budgeted(
+                                        ui.ctx(),
+                                        &path_str,
+                                        &mut decode_budget,
+                                    );
+                                    let avatar = crate::saved_profiles::ProfileAvatar::CustomPath(
+                                        path_str.into_owned(),
+                                    );
+                                    avatars::paint_avatar(
+                                        ui.painter(),
+                                        rect,
+                                        &username,
+                                        &avatar,
+                                        tex.as_ref(),
+                                        12.0,
+                                    );
+                                    if current == avatar || resp.hovered() {
+                                        let stroke = if current == avatar {
+                                            Stroke::new(theme::FOCUS_RING_WIDTH, colors.accent)
+                                        } else {
+                                            Stroke::new(1.5, colors.muted)
+                                        };
+                                        ui.painter().rect_stroke(
+                                            rect.expand(2.0),
+                                            theme::corner_radius(theme::RADIUS_CARD),
+                                            stroke,
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_ui(|ui| {
+                                            ui.label(avatars::format_avatar_label(&pack_id, path));
+                                        })
+                                        .clicked()
+                                    {
+                                        app.saved_profiles.set_avatar(
+                                            &server_url,
+                                            &username,
+                                            avatar,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+            }
+            if sync {
+                app.request_character_avatar_pack(&pack_id);
             }
             ui.separator();
             ui.label(
@@ -2380,10 +2442,20 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             );
                         }
                         if let Some(flow) = app.quick_connect.as_ref() {
+                            let now = duration_from_egui_time(ui.input(|input| input.time));
                             if let Some(code) = pending_code(flow.state()) {
                                 ui.label(
                                     RichText::new(code).size(22.0).strong().color(colors.accent),
                                 );
+                            }
+                            if let Some(countdown) = flow.state().countdown_label(now) {
+                                let tone = if flow.state().is_expiring_soon(now) {
+                                    colors.warning
+                                } else {
+                                    colors.muted
+                                };
+                                ui.label(RichText::new(countdown).size(12.5).color(tone));
+                                ui.ctx().request_repaint_after(Duration::from_secs(1));
                             }
                             if let Some(status) = status_text(flow.state()) {
                                 ui.label(RichText::new(status).color(colors.muted));
@@ -2411,14 +2483,26 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             .color(colors.text),
                     );
                     for (name, url, allow_http) in saved_servers {
-                        let resp = connect::saved_server(ui, colors, &name, &url);
-                        if resp.clicked() {
-                            app.select_saved_server(&url, allow_http);
-                            if app.server_url == url && app.allow_insecure_remote_http == allow_http
-                            {
-                                app.check_current_server();
+                        match connect::saved_server(ui, colors, &name, &url) {
+                            connect::SavedServerAction::Connect => {
+                                app.select_saved_server(&url, allow_http);
+                                if app.server_url == url
+                                    && app.allow_insecure_remote_http == allow_http
+                                {
+                                    app.check_current_server();
+                                }
+                                quick_connect_probe_requested = true;
                             }
-                            quick_connect_probe_requested = true;
+                            connect::SavedServerAction::Remove => {
+                                let _ = app.saved_servers.remove(&url);
+                                if app.server_url.trim().eq_ignore_ascii_case(url.trim()) {
+                                    app.server_url.clear();
+                                    app.server_address_changed(duration_from_egui_time(
+                                        ui.input(|input| input.time),
+                                    ));
+                                }
+                            }
+                            connect::SavedServerAction::None => {}
                         }
                     }
                     ui.add_space(gap);
@@ -2465,6 +2549,14 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     app.server_address_changed(duration_from_egui_time(
                         ui.input(|input| input.time),
                     ));
+                    quick_connect_probe_requested = true;
+                }
+                if !quick_connect_active
+                    && !app.server_check_pending()
+                    && server_address_response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    app.check_current_server();
                     quick_connect_probe_requested = true;
                 }
 
@@ -2875,6 +2967,20 @@ fn downloads_page(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
                 job: &row.job,
                 running: row.running,
                 notice: row.notice,
+                readiness: row.readiness,
+                verify_status: app.downloads.verify_outcome(&row.item_id).map(|outcome| {
+                    match outcome {
+                        crate::worker::downloads::VerifyOutcome::Checking => {
+                            downloads::VerifyStatus::Checking
+                        }
+                        crate::worker::downloads::VerifyOutcome::Verified => {
+                            downloads::VerifyStatus::Verified
+                        }
+                        crate::worker::downloads::VerifyOutcome::Failed(message) => {
+                            downloads::VerifyStatus::Failed(message.as_str())
+                        }
+                    }
+                }),
                 failure: row
                     .failure
                     .as_ref()
@@ -3049,7 +3155,10 @@ fn home_view(
         dispatch_home_action(ui.ctx(), app, action);
     }
     app.show_surprise_me(ui.ctx(), colors);
-    app.hovered_backdrop_id = app.home.hovered_backdrop_id.clone();
+    if app.hovered_backdrop_id != app.home.hovered_backdrop_id {
+        app.hovered_backdrop_id = app.home.hovered_backdrop_id.clone();
+        ui.ctx().request_repaint();
+    }
 }
 
 fn dispatch_home_action(ctx: &egui::Context, app: &mut KattriApp, action: HomeAction) {
@@ -3681,6 +3790,11 @@ fn render_connected(
             .retain_loaded(filtered_ids.iter().map(String::as_str));
     }
     catalog_selection_toolbar(ui, app, colors);
+    if app.navigation.library_tab == LibraryTab::Suggestions
+        && app.settings.settings().general.personal_discovery_insights
+    {
+        draw_personal_insights_panel(ui, app, colors);
+    }
     let mut items = app
         .items
         .iter()
@@ -3772,13 +3886,19 @@ fn render_connected(
         app.navigation.page,
         Page::Movies | Page::Series | Page::Collections
     );
+    let hide_unwatched_spoilers = general.hide_unwatched_episode_spoilers;
     let mut catalog_view = CatalogView {
         colors,
         entries,
         selected_item_id: selected_item_id.as_deref(),
+        focused_item_id: app
+            .focus_graph
+            .current()
+            .and_then(|id| id.as_str().strip_prefix("catalog:")),
         visible_artwork,
         list_layout,
         artwork_scale,
+        hide_unwatched_spoilers,
         selection: &mut app.catalog_selection,
         show_play_actions,
         play_all_request: None,
@@ -3795,6 +3915,84 @@ fn render_connected(
     }
     if let Some(shuffled) = play_all_request {
         app.play_catalog_all(shuffled);
+    }
+}
+
+fn draw_personal_insights_panel(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
+    app.sync_discovery_insights_scope();
+    let insight_items = app.discovery_insight_items();
+    let stats = app.discovery_insights.watch_stats(&insight_items);
+    let recommendations = app.discovery_insights.recommend(&insight_items, 6);
+    if stats.total_watched_items == 0 && recommendations.is_empty() {
+        return;
+    }
+    let mut open_item_id: Option<String> = None;
+    let mut dismiss_item_id: Option<String> = None;
+    egui::Frame::new()
+        .fill(colors.surface())
+        .stroke(colors.rim())
+        .corner_radius(theme::corner_radius(theme::RADIUS_OVERLAY))
+        .inner_margin(egui::Margin::symmetric(18, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(ui_text(ids::DISCOVERY_INSIGHTS_HEADING))
+                        .size(16.0)
+                        .strong()
+                        .color(colors.text),
+                );
+                if stats.total_watched_items > 0 {
+                    let hours = stats.total_watch_minutes / 60;
+                    let minutes = stats.total_watch_minutes % 60;
+                    let watched = stats.total_watched_items.to_string();
+                    let hours_s = hours.to_string();
+                    let minutes_s = minutes.to_string();
+                    ui.label(
+                        RichText::new(ui_text_args(
+                            ids::DISCOVERY_INSIGHTS_STATS,
+                            &[
+                                ("watched", watched.as_str()),
+                                ("hours", hours_s.as_str()),
+                                ("minutes", minutes_s.as_str()),
+                            ],
+                        ))
+                        .size(12.5)
+                        .color(colors.muted),
+                    );
+                }
+            });
+            if !recommendations.is_empty() {
+                ui.add_space(8.0);
+                for rec in &recommendations {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(RichText::new(&rec.title).strong().color(colors.text))
+                            .clicked()
+                        {
+                            open_item_id = Some(rec.item_id.clone());
+                        }
+                        ui.label(
+                            RichText::new(rec.reason.label())
+                                .size(12.5)
+                                .color(colors.muted),
+                        );
+                        if ui
+                            .small_button(ui_text(ids::DISCOVERY_INSIGHTS_DISMISS))
+                            .clicked()
+                        {
+                            dismiss_item_id = Some(rec.item_id.clone());
+                        }
+                    });
+                }
+            }
+        });
+    ui.add_space(12.0);
+    if let Some(id) = dismiss_item_id {
+        app.discovery_insights.dismiss(&id);
+    }
+    if let Some(id) = open_item_id {
+        app.select_item(id);
     }
 }
 
@@ -4710,6 +4908,12 @@ fn details_panel(
                                 .general
                                 .details_backdrop_height_percent(),
                         );
+                        panel.set_hide_unwatched_spoilers(
+                            app.settings
+                                .settings()
+                                .general
+                                .hide_unwatched_episode_spoilers,
+                        );
                         let header = panel.show(
                             ui,
                             item,
@@ -4824,25 +5028,66 @@ fn details_panel(
                                 RichText::new(ui_text(ids::DETAIL_VERSION_LABEL))
                                     .color(colors.muted),
                             );
-                            egui::ComboBox::from_id_salt("detail_version")
+                            let combo = egui::ComboBox::from_id_salt("detail_version")
                                 .selected_text(media_source::picker_label(
                                     &info.media_sources[index],
                                     index,
                                     item.run_time_ticks,
                                 ))
                                 .show_ui(ui, |ui| {
+                                    let memory = app.series_language_memory();
+                                    let selected_runtime =
+                                        info.media_sources[index].run_time_ticks.filter(|t| *t > 0);
                                     for (option, source) in info.media_sources.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut picked,
-                                            option,
-                                            media_source::picker_label(
+                                        let assessment =
+                                            kattri_client_core::playback_plan::assess_source(
                                                 source,
-                                                option,
-                                                item.run_time_ticks,
-                                            ),
+                                                app.device_profile(),
+                                                app.playback_request_overrides(),
+                                            );
+                                        let mut label = media_source::picker_label(
+                                            source,
+                                            option,
+                                            item.run_time_ticks,
                                         );
+                                        if let (Some(current), Some(other)) =
+                                            (selected_runtime, source.run_time_ticks)
+                                            && other > 0
+                                            && current != other
+                                        {
+                                            label.push_str(" · ");
+                                            label.push_str(ui_text(ids::DETAIL_ROUTE_DIFFERENT));
+                                        }
+                                        label.push('\n');
+                                        label.push_str(&media_source::delivery_preview(assessment));
+                                        let tracks = media_source::track_preview(
+                                            source,
+                                            &memory,
+                                            item.series_id.as_deref(),
+                                        );
+                                        if !tracks.is_empty() {
+                                            label.push('\n');
+                                            label.push_str(&tracks);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                assessment
+                                                    .capabilities
+                                                    .preferred_method()
+                                                    .is_some(),
+                                                egui::Button::selectable(option == picked, label),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked = option;
+                                        }
                                     }
                                 });
+                            with_access_name(
+                                combo.response,
+                                egui::Role::ComboBox,
+                                ids::DETAIL_VERSION_LABEL,
+                            );
                         });
                         if picked != index {
                             version_picked = Some(picked);
@@ -4852,6 +5097,24 @@ fn details_panel(
                         egui::CollapsingHeader::new(ui_text(ids::DETAIL_MEDIA_INFO))
                             .id_salt("detail_media_info")
                             .show(ui, |ui| {
+                                let assessment = kattri_client_core::playback_plan::assess_source(
+                                    source,
+                                    app.device_profile(),
+                                    app.playback_request_overrides(),
+                                );
+                                ui.label(format!(
+                                    "{}  {}",
+                                    ui_text(ids::DETAIL_ROUTE_PREVIEW),
+                                    media_source::delivery_preview(assessment)
+                                ));
+                                let tracks = media_source::track_preview(
+                                    source,
+                                    &app.series_language_memory(),
+                                    item.series_id.as_deref(),
+                                );
+                                if !tracks.is_empty() {
+                                    ui.label(tracks);
+                                }
                                 for line in media_source::summary_lines(source) {
                                     ui.label(RichText::new(line).size(12.0).color(colors.muted));
                                 }
@@ -5129,6 +5392,12 @@ fn details_panel(
                                     Some((series_view_id, series::SeriesPresentation::default()));
                             }
                             if let Some((_, presentation)) = state.as_mut() {
+                                presentation.set_hide_unwatched_spoilers(
+                                    app.settings
+                                        .settings()
+                                        .general
+                                        .hide_unwatched_episode_spoilers,
+                                );
                                 let response = presentation.show(
                                     ui,
                                     &app.series.seasons,
@@ -5160,6 +5429,38 @@ fn details_panel(
                                 ))
                                 .color(colors.danger),
                             );
+                        } else if !app.series.episodes.is_empty() {
+                            let selected_season =
+                                app.series.selected_season_id.as_deref().and_then(|id| {
+                                    app.series.seasons.iter().find(|season| season.id == id)
+                                });
+                            let is_specials = selected_season
+                                .and_then(|season| season.index_number)
+                                .is_some_and(|num| num == 0);
+                            if !is_specials {
+                                let episode_numbers: Vec<u32> = app
+                                    .series
+                                    .episodes
+                                    .iter()
+                                    .filter_map(|ep| ep.index_number)
+                                    .filter_map(|num| u32::try_from(num).ok())
+                                    .collect();
+                                if let Some(gaps) =
+                                    kattri_client_core::episode_gaps::detect_season_episode_gaps(
+                                        &episode_numbers,
+                                        None,
+                                    )
+                                {
+                                    let season_name =
+                                        selected_season.map(|season| season.name.as_str());
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(gaps.label(season_name))
+                                            .size(12.5)
+                                            .color(colors.muted),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -5392,6 +5693,81 @@ pub(crate) fn episode_display_label(episode: &jellyfin_api::BaseItemDto) -> Stri
 #[cfg(test)]
 mod catalog_layout_tests {
     use super::{GRID_GAP, grid_columns};
+
+    #[test]
+    fn virtual_rows_preserve_extent_widget_ids_and_keyboard_neighbours() {
+        use super::{CatalogView, LibrarySelection, MediaItem, poster_grid};
+        let media: Vec<_> = (0..151)
+            .map(|n| {
+                MediaItem::poster_from_api(
+                    serde_json::from_value(serde_json::json!({
+                        "Id": format!("id-{n}"), "Name": "Test", "Type": "Movie",
+                    }))
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let items: Vec<_> = media.iter().collect();
+        for list_layout in [false, true] {
+            for artwork_scale in [0.78, 1.0, 1.28] {
+                let ctx = egui::Context::default();
+                let draw = |clip: f32, focused: &str| {
+                    let mut entries = vec![];
+                    let mut bottom = 0.0;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(820.0, 80000.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            entries.clear();
+                            ui.set_clip_rect(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(820.0, clip),
+                            ));
+                            let mut view = CatalogView {
+                                colors: crate::theme::palette(),
+                                entries: &mut entries,
+                                selected_item_id: None,
+                                focused_item_id: Some(focused),
+                                visible_artwork: &mut vec![],
+                                list_layout,
+                                artwork_scale,
+                                hide_unwatched_spoilers: false,
+                                selection: &mut LibrarySelection::default(),
+                                show_play_actions: false,
+                                play_all_request: None,
+                            };
+                            poster_grid(ui, "Library", &items, &mut view);
+                            bottom = ui.cursor().top();
+                        },
+                    );
+                    output.textures_delta.clear();
+                    (entries, bottom)
+                };
+                let (full, extent) = draw(80000.0, "id-0");
+                assert_eq!(full.len(), media.len());
+                for index in [0, 74, 150] {
+                    let (rendered, height) = draw(600.0, &media[index].id);
+                    assert!(rendered.len() < media.len() / 2);
+                    assert!(
+                        (height - extent).abs() <= 1.0,
+                        "extent {height} vs {extent}"
+                    );
+                    for expected in full.iter().filter(|e| e.row.abs_diff(full[index].row) <= 1) {
+                        let entry = rendered.iter().find(|e| e.id == expected.id).unwrap();
+                        assert_eq!(entry.response.id, expected.response.id);
+                        assert!(
+                            (entry.response.rect.top() - expected.response.rect.top()).abs() <= 1.0
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn grid_columns_fits_whole_posters_and_never_returns_zero() {
@@ -6427,6 +6803,25 @@ fn grid_columns(width: f32, card_width: f32) -> usize {
 
 /// A library page: the title with its item count, then the posters in wrapping lines. Each line
 /// is its own focus row, so Up and Down move between lines and Left and Right along one.
+/// Reserve the same height and widget ID as a real row. Keep the focus target
+/// and its neighbours alive even when a wheel scroll moves them out of view.
+fn skip_catalog_row(ui: &mut egui::Ui, row: usize, focused: usize, height: f32) -> bool {
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let margin = height + ui.spacing().item_spacing.y + 14.0;
+    if row.abs_diff(focused) <= 1
+        || (top + height >= clip.top() - margin && top <= clip.bottom() + margin)
+    {
+        return false;
+    }
+    ui.allocate_space(egui::vec2(0.0, height));
+    true
+}
+
+fn catalog_list_height(scale: f32) -> f32 {
+    (80.0 * scale + 20.0).max(84.0)
+}
+
 fn poster_grid(
     ui: &mut egui::Ui,
     title: &str,
@@ -6472,10 +6867,18 @@ fn poster_grid(
     let mut clicked_item_id = None;
     let mut focused_card: Option<(usize, String)> = None;
     let selection_ids = || items.iter().map(|item| item.id.as_str());
+    let focus_index = view
+        .focused_item_id
+        .and_then(|id| items.iter().position(|item| item.id == id))
+        .unwrap_or(0);
+    let scale = view.artwork_scale.clamp(0.65, 1.55);
     if view.list_layout {
         let previous_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = LIST_ROW_GAP;
         for (row, item) in items.iter().enumerate() {
+            if skip_catalog_row(ui, row, focus_index, catalog_list_height(scale)) {
+                continue;
+            }
             if catalog_list_row(ui, item, row, view) {
                 apply_catalog_card_click(
                     ui,
@@ -6492,9 +6895,17 @@ fn poster_grid(
         }
         ui.spacing_mut().item_spacing.y = previous_spacing;
     } else {
-        let scale = view.artwork_scale.clamp(0.65, 1.55);
         let columns = grid_columns(ui.available_width(), artwork::CARD_WIDTH * scale);
         for (line, chunk) in items.chunks(columns).enumerate() {
+            if skip_catalog_row(
+                ui,
+                line,
+                focus_index / columns,
+                artwork::CARD_HEIGHT * scale,
+            ) {
+                ui.add_space(14.0);
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GRID_GAP;
                 for (offset, item) in chunk.iter().enumerate() {
@@ -6565,7 +6976,7 @@ fn catalog_list_row(
     let thumb_width = 58.0 * scale;
     let thumb_height = 80.0 * scale;
     let padding = 10.0;
-    let height = (thumb_height + padding * 2.0).max(84.0);
+    let height = catalog_list_height(scale);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
@@ -6631,15 +7042,21 @@ fn catalog_list_row(
                 1,
             ),
         ];
-        if let Some(overview) = item
-            .overview
-            .as_deref()
-            .map(str::trim)
-            .filter(|overview| !overview.is_empty())
-        {
+        let is_episode = item.kind == MediaKind::Episode;
+        if let Some(overview) = kattri_client_core::discovery_insights::spoiler_safe_overview(
+            item.overview.as_deref(),
+            is_episode,
+            item.played,
+            view.hide_unwatched_spoilers,
+        ) {
+            let display = if view.hide_unwatched_spoilers && is_episode && !item.played {
+                ui_text(ids::DISCOVERY_SPOILER_HIDDEN)
+            } else {
+                overview.as_str()
+            };
             lines.push(row::layout_text(
                 &painter,
-                overview,
+                display,
                 FontId::proportional(12.5),
                 view.colors.muted,
                 text_width,
@@ -6921,8 +7338,9 @@ fn move_media_focus(
         graph.focus(&active.id);
     }
 
-    let focused_in_content = entries.iter().any(|entry| entry.response.has_focus());
-    let focused_elsewhere = ctx.memory(|memory| memory.focused().is_some()) && !focused_in_content;
+    let focused_elsewhere = ctx
+        .memory(|memory| memory.focused())
+        .is_some_and(|id| !entries.iter().any(|entry| entry.response.id == id));
     if focused_elsewhere
         && !enter_content
         && (!focused_item_was_removed || ctx.egui_wants_keyboard_input())

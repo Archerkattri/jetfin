@@ -79,7 +79,7 @@ pub(crate) fn entries(item: &MediaItem) -> Vec<ItemMenuAction> {
         ];
     }
     let mut entries = vec![ItemMenuAction::Play];
-    if item.resumable {
+    if item.resumable == Some(true) {
         entries.push(ItemMenuAction::PlayFromStart);
     }
     entries.push(ItemMenuAction::PlayOn);
@@ -147,7 +147,7 @@ fn label(action: ItemMenuAction) -> &'static str {
         ItemMenuAction::Identify => ids::ITEM_MENU_IDENTIFY,
         ItemMenuAction::EditImages => ids::ITEM_MENU_EDIT_IMAGES,
         ItemMenuAction::SearchSubtitles => ids::ITEM_MENU_SEARCH_SUBTITLES,
-        ItemMenuAction::RemoveFromHome => "Remove from row",
+        ItemMenuAction::RemoveFromHome => ids::ITEM_MENU_REMOVE_FROM_HOME,
     })
 }
 

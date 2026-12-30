@@ -173,7 +173,13 @@ impl DevicesScreenState {
             RemoteControlKind::PlayItem => "Starting playback…",
             RemoteControlKind::Pause => "Pausing…",
             RemoteControlKind::Resume => "Resuming…",
+            RemoteControlKind::Stop => "Stopping…",
+            RemoteControlKind::NextTrack => "Skipping next…",
+            RemoteControlKind::PreviousTrack => "Skipping previous…",
             RemoteControlKind::Seek => "Seeking…",
+            RemoteControlKind::SetVolume => "Setting volume…",
+            RemoteControlKind::ToggleMute => "Toggling mute…",
+            RemoteControlKind::SendMessage => "Sending message…",
         })
     }
 
@@ -562,8 +568,41 @@ fn format_ticks(ticks: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+fn decode_device_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Ok(hi), Ok(lo)) = (
+                    std::str::from_utf8(&bytes[i + 1..i + 2]),
+                    std::str::from_utf8(&bytes[i + 2..i + 3]),
+                ) && let (Ok(h), Ok(l)) =
+                    (u8::from_str_radix(hi, 16), u8::from_str_radix(lo, 16))
+                {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.replace('+', " "))
+}
+
 fn display_name(session: &RemoteSession) -> String {
-    session
+    let raw = session
         .device_name
         .as_deref()
         .filter(|name| !name.trim().is_empty())
@@ -573,8 +612,8 @@ fn display_name(session: &RemoteSession) -> String {
                 .as_deref()
                 .filter(|client| !client.trim().is_empty())
         })
-        .unwrap_or("Unknown device")
-        .to_owned()
+        .unwrap_or("Unknown device");
+    decode_device_name(raw)
 }
 
 fn now_playing_label(session: &RemoteSession) -> Option<String> {
@@ -866,6 +905,20 @@ pub(crate) fn show(
                                 col += 1;
                             }
                             if session.controllable() && session.now_playing.is_some() {
+                                if action_button(
+                                    ui,
+                                    colors,
+                                    false,
+                                    controllable && !in_flight,
+                                    "Prev",
+                                )
+                                .clicked()
+                                {
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::PreviousTrack,
+                                    );
+                                }
                                 let response = action_button(
                                     ui,
                                     colors,
@@ -877,6 +930,34 @@ pub(crate) fn show(
                                     app.send_remote_control(
                                         target.clone(),
                                         DevicesScreenState::toggle_action(session),
+                                    );
+                                }
+                                if action_button(
+                                    ui,
+                                    colors,
+                                    false,
+                                    controllable && !in_flight,
+                                    "Stop",
+                                )
+                                .clicked()
+                                {
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::Stop,
+                                    );
+                                }
+                                if action_button(
+                                    ui,
+                                    colors,
+                                    false,
+                                    controllable && !in_flight,
+                                    "Next",
+                                )
+                                .clicked()
+                                {
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::NextTrack,
                                     );
                                 }
                                 col += 1;
@@ -942,6 +1023,135 @@ pub(crate) fn show(
                                 );
                             }
                         });
+
+                        if session.controllable() && !denied {
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let is_muted = session
+                                    .play_state
+                                    .as_ref()
+                                    .and_then(|s| s.is_muted)
+                                    .unwrap_or(false);
+                                if action_button(
+                                    ui,
+                                    colors,
+                                    false,
+                                    !in_flight,
+                                    if is_muted { "Unmute" } else { "Mute" },
+                                )
+                                .clicked()
+                                {
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::ToggleMute,
+                                    );
+                                }
+                                let vol_id = ui.scope_id().with(("device_vol", &target));
+                                let server_vol = session
+                                    .play_state
+                                    .as_ref()
+                                    .and_then(|s| s.volume_level)
+                                    .unwrap_or(100)
+                                    .clamp(0, 100)
+                                    as u8;
+                                let mut vol = ui
+                                    .ctx()
+                                    .data_mut(|d| d.get_temp::<u8>(vol_id))
+                                    .unwrap_or(server_vol);
+                                let vol_slider = ui.add_enabled(
+                                    !in_flight,
+                                    egui::Slider::new(&mut vol, 0..=100)
+                                        .suffix("%")
+                                        .text("Volume"),
+                                );
+                                slider_focused |= vol_slider.has_focus();
+                                if vol_slider.changed() {
+                                    ui.ctx().data_mut(|d| d.insert_temp(vol_id, vol));
+                                }
+                                if vol_slider.drag_stopped()
+                                    || (vol_slider.lost_focus() && vol != server_vol)
+                                {
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::SetVolume { volume: vol },
+                                    );
+                                }
+
+                                ui.add_space(8.0);
+                                let msg_id = ui.scope_id().with(("device_msg", &target));
+                                let mut msg = ui
+                                    .ctx()
+                                    .data_mut(|d| d.get_temp::<String>(msg_id))
+                                    .unwrap_or_default();
+                                let msg_edit = ui.add_enabled(
+                                    !in_flight,
+                                    egui::TextEdit::singleline(&mut msg)
+                                        .desired_width(180.0)
+                                        .hint_text("Send message to screen…"),
+                                );
+                                if msg_edit.changed() {
+                                    ui.ctx().data_mut(|d| d.insert_temp(msg_id, msg.clone()));
+                                }
+                                let send_clicked = action_button(
+                                    ui,
+                                    colors,
+                                    false,
+                                    !in_flight && !msg.trim().is_empty(),
+                                    "Send",
+                                )
+                                .clicked()
+                                    || (msg_edit.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        && !msg.trim().is_empty());
+                                if send_clicked {
+                                    let text = msg.trim().to_owned();
+                                    ui.ctx().data_mut(|d| d.insert_temp(msg_id, String::new()));
+                                    app.send_remote_control(
+                                        target.clone(),
+                                        RemoteControlAction::SendMessage {
+                                            header: "Jetfin".to_owned(),
+                                            text,
+                                        },
+                                    );
+                                }
+                            });
+
+                            let quick_picks: Vec<(String, String)> = app
+                                .home
+                                .media()
+                                .take(4)
+                                .map(|item| (item.id.clone(), item.title.clone()))
+                                .collect();
+                            if !quick_picks.is_empty() {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new("Quick cast:").small().color(colors.muted),
+                                    );
+                                    for (item_id, item_title) in quick_picks {
+                                        let short: String = item_title.chars().take(26).collect();
+                                        let label = if item_title.chars().count() > 26 {
+                                            format!("{short}…")
+                                        } else {
+                                            short
+                                        };
+                                        if action_button(ui, colors, false, !in_flight, &label)
+                                            .clicked()
+                                        {
+                                            app.send_remote_control(
+                                                target.clone(),
+                                                RemoteControlAction::PlayItem {
+                                                    item_id,
+                                                    start_position_ticks: None,
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
                     });
                 ui.add_space(12.0);
             }
@@ -1066,6 +1276,7 @@ mod tests {
                 position_ticks: Some(5 * 60 * 10_000_000),
                 is_paused: Some(paused),
                 can_seek: Some(can_seek),
+                ..RemotePlayState::default()
             }),
             ..remote_session(id, true)
         }

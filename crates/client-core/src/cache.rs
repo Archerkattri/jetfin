@@ -11,6 +11,23 @@ pub use kattri_settings::{BACKBUFFER_MB_MAX, CACHE_MB_MAX, CACHE_MB_MIN, READAHE
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
+pub(crate) const STREAM_MIN: i64 = 128 * 1024;
+pub(crate) const STREAM_DEFAULT: i64 = 4 * 1024 * 1024;
+pub(crate) const STREAM_MAX: i64 = 8 * 1024 * 1024;
+
+/// mpv reads through short forward seeks, including jumps to the MKV index.
+/// Leave at least a third of the file outside that window when practical.
+/// A remux or transcode has no reliable size even if its input has one.
+pub fn stream_buffer_option(file_bytes: Option<i64>) -> Result<ValidatedOption, MpvOptionError> {
+    // Round only to KiB. Power-of-two steps dropped too much history on
+    // small MP4 files and forced range restarts during repeated switches.
+    let bytes = file_bytes
+        .filter(|size| *size > 0)
+        .map(|size| (size / 1536 * 1024).clamp(STREAM_MIN, STREAM_MAX))
+        .unwrap_or(STREAM_DEFAULT);
+    validate("stream-buffer-size", OptionValue::Int(bytes))
+}
+
 /// The three buffer values as the settings file stores them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferSettings {
@@ -72,6 +89,26 @@ pub fn demuxer_options(settings: BufferSettings) -> Result<Vec<ValidatedOption>,
 mod tests {
     use super::*;
     use crate::mpv_options::{ValueKind, spec_for};
+
+    #[test]
+    fn stream_buffer_leaves_room_for_tail_seeks_and_resets_for_unknown_streams() {
+        for (size, expected) in [
+            (Some(i64::MAX), STREAM_MAX),
+            (Some(12_582_912), STREAM_MAX),
+            (Some(9_261_797), 6029 * 1024),
+            (Some(7_367_979), 4796 * 1024),
+            (Some(3_145_728), 2 * 1024 * 1024),
+            (Some(3_145_727), 2047 * 1024),
+            (Some(1), STREAM_MIN),
+            (Some(0), STREAM_DEFAULT),
+            (Some(-1), STREAM_DEFAULT),
+            (None, STREAM_DEFAULT),
+        ] {
+            let write = stream_buffer_option(size).unwrap();
+            assert_eq!(write.name, "stream-buffer-size");
+            assert_eq!(write.value, expected.to_string());
+        }
+    }
 
     #[test]
     fn clamp_pulls_each_value_into_its_range_at_both_ends() {

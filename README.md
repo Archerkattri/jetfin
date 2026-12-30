@@ -11,7 +11,8 @@
 
 <p align="center">
   <a href="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml"><img src="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=release" alt="Latest release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License: GPL-3.0-only"></a>
 </p>
 
@@ -201,6 +202,10 @@ brew install --cask archerkattri/jetfin/jetfin
 
 Each installer, APK and portable archive includes a matching `.sha256` sidecar file for verification. Windows MSIs are currently **unsigned** (SmartScreen warning expected); the macOS DMG is **ad-hoc signed** (not Apple-notarized).
 
+> **Stable vs. Dev / Nightly release channels:**
+> - **Stable** (default): tested releases published as GitHub **Latest** (for example `v1.0.15`). Stable installs never offer pre-release builds automatically.
+> - **Dev / Nightly** (opt-in): early pre-release builds marked **Pre-release** on [GitHub Releases](https://github.com/Archerkattri/jetfin/releases) (for example `v1.0.16-dev.1`). Switch anytime in **Settings → General → Updates → Release channel** (`Stable` or `Dev / Nightly`), or pass `-Channel nightly` to `scripts/update-jetfin.ps1`.
+>
 > **Updating from 1.0.12 or 1.0.13?** Run a 1.0.15 installer once to restore in-app updates. You can then use **Update now** in the banner or check for updates under **Settings → General → Updates** or **Settings → About → Updates**.
 >
 > Or run the one-time Windows updater from PowerShell — it downloads the latest MSI, verifies its SHA-256, and launches the installer:

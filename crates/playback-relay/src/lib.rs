@@ -15,7 +15,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdTcpListener},
     ops::Range,
     sync::{Arc, Mutex, OnceLock, mpsc},
-    thread,
     time::Duration,
 };
 
@@ -36,7 +35,7 @@ pub use reqwest::Client as HttpClient;
 use reqwest::redirect::Policy;
 use thiserror::Error;
 use tokio::{
-    runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle},
+    runtime::{Builder as RuntimeBuilder, Runtime},
     sync::watch,
     time::timeout,
 };
@@ -106,6 +105,7 @@ fn build_relay_http_client_with_timeout(
     let mut builder = HttpClient::builder()
         .redirect(Policy::none())
         .no_proxy()
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(read_idle);
     if let Some(pem) = custom_ca_pem {
@@ -146,46 +146,28 @@ fn pem_hash(pem: Option<&[u8]>) -> u64 {
 /// Rebuilding a runtime per playback discarded pooled connections and could reuse
 /// connections whose driver task belonged to a dead runtime.
 struct SharedRelayRuntime {
-    handle: RuntimeHandle,
+    runtime: Runtime,
     clients: Mutex<HashMap<RelayClientKey, HttpClient>>,
 }
 
 fn shared_relay_runtime() -> Result<&'static SharedRelayRuntime, RelayError> {
-    static SHARED_RUNTIME: OnceLock<Result<SharedRelayRuntime, RelayError>> = OnceLock::new();
-    let runtime = SHARED_RUNTIME.get_or_init(|| {
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-        let _runtime_thread = thread::Builder::new()
-            .name("jellyfin-playback-relay-runtime".to_owned())
-            .spawn(move || {
-                let runtime = match RuntimeBuilder::new_current_thread().enable_all().build() {
-                    Ok(runtime) => runtime,
-                    Err(_) => {
-                        let _ = ready_sender.send(Err(RelayError::RuntimeInitialization));
-                        return;
-                    }
-                };
-                let handle = runtime.handle().clone();
-                if ready_sender.send(Ok(handle)).is_err() {
-                    return;
-                }
-                runtime.block_on(std::future::pending::<()>());
+    // The workers drive their own I/O. Keeping the runtime here also keeps the
+    // connection pool alive without a third thread parked on a pending future.
+    static SHARED: OnceLock<io::Result<SharedRelayRuntime>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            let runtime = RuntimeBuilder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("jellyfin-playback-relay")
+                .enable_all()
+                .build()?;
+            Ok(SharedRelayRuntime {
+                runtime,
+                clients: Mutex::default(),
             })
-            .map_err(|_| RelayError::ThreadStartFailed)?;
-        match ready_receiver.recv() {
-            Ok(Ok(handle)) => Ok(SharedRelayRuntime {
-                handle,
-                clients: Mutex::new(HashMap::new()),
-            }),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(RelayError::ServerFailed),
-        }
-    });
-    match runtime {
-        Ok(runtime) => Ok(runtime),
-        Err(RelayError::RuntimeInitialization) => Err(RelayError::RuntimeInitialization),
-        Err(RelayError::ThreadStartFailed) => Err(RelayError::ThreadStartFailed),
-        Err(_) => Err(RelayError::ServerFailed),
-    }
+        })
+        .as_ref()
+        .map_err(|_| RelayError::RuntimeInitialization)
 }
 
 fn shared_relay_http_client(
@@ -193,22 +175,22 @@ fn shared_relay_http_client(
     custom_ca_pem: Option<&[u8]>,
     client_identity_pem: Option<&[u8]>,
 ) -> Result<HttpClient, RelayError> {
-    let runtime = shared_relay_runtime()?;
+    let shared = shared_relay_runtime()?;
     let key = RelayClientKey {
         read_idle,
         ca_hash: pem_hash(custom_ca_pem),
         identity_hash: pem_hash(client_identity_pem),
     };
-    if let Ok(clients) = runtime.clients.lock()
+    if let Ok(clients) = shared.clients.lock()
         && let Some(client) = clients.get(&key)
     {
         return Ok(client.clone());
     }
     let client = {
-        let _entered = runtime.handle.enter();
+        let _entered = shared.runtime.enter();
         build_relay_http_client_with_timeout(read_idle, custom_ca_pem, client_identity_pem)?
     };
-    let mut clients = runtime
+    let mut clients = shared
         .clients
         .lock()
         .map_err(|_| RelayError::ClientInitialization)?;
@@ -378,7 +360,7 @@ where
     listener
         .set_nonblocking(true)
         .map_err(|_| RelayError::BindFailed)?;
-    let runtime = shared_relay_runtime()?;
+    let shared = shared_relay_runtime()?;
     let client = match http {
         Some(client) => client,
         None => shared_relay_http_client(timeout_policy.read_idle, None, None)?,
@@ -388,7 +370,7 @@ where
     let (completion_sender, completion_receiver) = mpsc::sync_channel(1);
     let cancel_receiver = shutdown_sender.subscribe();
     let shutdown_receiver = shutdown_sender.subscribe();
-    let relay_task = runtime.handle.spawn(async move {
+    let relay_task = shared.runtime.spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {
             Ok(listener) => listener,
             Err(_) => {

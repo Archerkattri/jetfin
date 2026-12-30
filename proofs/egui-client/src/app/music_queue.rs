@@ -36,27 +36,10 @@ impl DerefMut for MusicQueue {
 
 impl MusicQueue {
     pub(super) fn fingerprint(&self) -> u64 {
-        *self.fingerprint.get_or_init(|| queue_fingerprint(self))
+        *self
+            .fingerprint
+            .get_or_init(|| self.queue.persistence_fingerprint())
     }
-}
-
-fn queue_fingerprint(queue: &Queue) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    queue.len().hash(&mut hasher);
-    queue.current_index().hash(&mut hasher);
-    queue.is_shuffled().hash(&mut hasher);
-    let repeat: u8 = match queue.repeat() {
-        jellyfin_api::session_reporting::RepeatMode::None => 0,
-        jellyfin_api::session_reporting::RepeatMode::All => 1,
-        jellyfin_api::session_reporting::RepeatMode::One => 2,
-    };
-    repeat.hash(&mut hasher);
-    for item in queue.items() {
-        item.id.hash(&mut hasher);
-        item.playlist_item_id.hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 #[cfg(test)]
@@ -72,11 +55,11 @@ mod tests {
         assert!(queue.fingerprint.get().is_none());
         assert_ne!(queue.fingerprint(), empty);
         queue.select(0).unwrap();
-        assert_eq!(queue.fingerprint(), queue_fingerprint(&queue));
+        assert_eq!(queue.fingerprint(), queue.persistence_fingerprint());
         queue.set_repeat(RepeatMode::All);
-        assert_eq!(queue.fingerprint(), queue_fingerprint(&queue));
+        assert_eq!(queue.fingerprint(), queue.persistence_fingerprint());
         queue.set_shuffle(true);
-        assert_eq!(queue.fingerprint(), queue_fingerprint(&queue));
+        assert_eq!(queue.fingerprint(), queue.persistence_fingerprint());
         let restored = Queue::decode(&queue.encode().unwrap()).unwrap();
         let saved = queue.fingerprint();
         *queue = Queue::new();
@@ -138,15 +121,15 @@ mod tests {
             queue.select(0).unwrap();
             queue.set_shuffle(true);
             let mut cached = MusicQueue::from(queue.clone());
-            assert_eq!(cached.fingerprint(), queue_fingerprint(&queue));
+            assert_eq!(cached.fingerprint(), queue.persistence_fingerprint());
             for mutate in [false, true] {
                 let iterations = 500_000 / n;
                 let before = median_ns(iterations, || {
                     if mutate {
                         toggle_repeat(&mut queue);
                     }
-                    black_box(queue_fingerprint(black_box(&queue)));
-                    black_box(queue_fingerprint(black_box(&queue)));
+                    black_box(black_box(&queue).persistence_fingerprint());
+                    black_box(black_box(&queue).persistence_fingerprint());
                 });
                 let after = median_ns(if mutate { iterations } else { 500_000 }, || {
                     if mutate {

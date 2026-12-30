@@ -243,6 +243,7 @@ fn fixture(ctx: &Context, dir: &Path, shot: &str) -> KattriApp {
                         position_ticks: Some(16420000000),
                         is_paused: Some(i == 1),
                         can_seek: Some(true),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })
@@ -262,6 +263,7 @@ fn fixture(ctx: &Context, dir: &Path, shot: &str) -> KattriApp {
                     job: kattri_client_core::downloads::DownloadJob::new(),
                     running: i == 0,
                     notice: None,
+                    readiness: kattri_downloads::manager::OfflineReadiness::NotComplete,
                     failure: None,
                 });
         }

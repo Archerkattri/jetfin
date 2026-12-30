@@ -142,6 +142,26 @@ impl DownloadOwner {
     }
 }
 
+/// Quick pre-departure readiness status for a saved download row.
+///
+/// Computed from the saved job state and a metadata check on the managed local artifact (no
+/// network access). Full SHA-256 verification still runs in [`DownloadManager::playable_download`]
+/// when the user presses Play.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OfflineReadiness {
+    /// File is present on disk with the expected size and passed server checksum verification.
+    ReadyVerified { bytes: u64 },
+    /// File is present on disk with the expected size (no server checksum was provided).
+    ReadyLocalOnly { bytes: u64 },
+    /// Job is marked committed, but the local file is missing or unreadable.
+    MissingOnDisk,
+    /// Job is marked committed, but the local file size no longer matches the recorded length.
+    SizeMismatch,
+    /// Job is queued, downloading, paused, verifying, cancelled, or failed.
+    #[default]
+    NotComplete,
+}
+
 /// What the UI shows for one job. Copied out of the manager, so it holds no handles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobView {
@@ -158,6 +178,7 @@ pub struct JobView {
     pub expected_total_length: Option<u64>,
     pub notice: Option<Notice>,
     pub verification: Option<Verification>,
+    pub readiness: OfflineReadiness,
     pub failure: Option<FailureReason>,
 }
 
@@ -430,6 +451,46 @@ impl DownloadManager {
         self.launch(shared, item_id, resumed, transfer, request_auth)
     }
 
+    fn inspect_offline_readiness(
+        &self,
+        state: DownloadState,
+        running: bool,
+        expected: Option<u64>,
+        durable_offset: u64,
+        temp_name: Option<&str>,
+        verification: Option<Verification>,
+    ) -> OfflineReadiness {
+        if running || state != DownloadState::Committed {
+            return OfflineReadiness::NotComplete;
+        }
+        let Some(expected_len) = expected.filter(|&len| len > 0 && len == durable_offset) else {
+            return OfflineReadiness::SizeMismatch;
+        };
+        let Some(temp_name) = temp_name else {
+            return OfflineReadiness::MissingOnDisk;
+        };
+        let Ok(path) = TempStore::new(self.dir.join(TEMP_SUBDIR)).existing_path(temp_name) else {
+            return OfflineReadiness::MissingOnDisk;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return OfflineReadiness::MissingOnDisk;
+        };
+        if !meta.file_type().is_file() {
+            return OfflineReadiness::MissingOnDisk;
+        }
+        if meta.len() != expected_len {
+            return OfflineReadiness::SizeMismatch;
+        }
+        match verification {
+            Some(Verification::Verified) => OfflineReadiness::ReadyVerified {
+                bytes: expected_len,
+            },
+            Some(Verification::Unverified) | None => OfflineReadiness::ReadyLocalOnly {
+                bytes: expected_len,
+            },
+        }
+    }
+
     /// Every job, sorted by item ID.
     pub fn list(&self) -> Vec<JobView> {
         let shared = lock(&self.shared);
@@ -442,16 +503,26 @@ impl DownloadManager {
                     .as_ref()
                     .and_then(|progress| progress.lock().ok()?.clone())
                     .unwrap_or_else(|| entry.job.snapshot().clone());
+                let running = entry.pause.is_some();
+                let readiness = self.inspect_offline_readiness(
+                    snapshot.state,
+                    running,
+                    snapshot.expected_total_length,
+                    snapshot.durable_offset,
+                    entry.temp_name.as_deref(),
+                    entry.verification,
+                );
                 JobView {
                     item_id: item_id.clone(),
                     server_id: entry.server_id.clone(),
                     user_id: entry.user_id.clone(),
                     state: snapshot.state,
-                    running: entry.pause.is_some(),
+                    running,
                     durable_offset: snapshot.durable_offset,
                     expected_total_length: snapshot.expected_total_length,
                     notice: entry.notice,
                     verification: entry.verification,
+                    readiness,
                     failure: entry.failure,
                 }
             })
@@ -2182,5 +2253,38 @@ mod tests {
             Err(PlaybackRefusal::UserMismatch),
             "the saved user survives a restart and still gates admission"
         );
+    }
+
+    #[test]
+    fn list_reports_offline_readiness_for_verified_missing_and_size_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let downloads = dir.path().join("downloads");
+        let manager = DownloadManager::open(&downloads).expect("open");
+        write_temp(&downloads, b"abcdef");
+        seed(
+            &manager,
+            "item-verified",
+            entry_in(
+                DownloadState::Committed,
+                Some(6),
+                6,
+                Some(Verification::Verified),
+                Some(TEMP_NAME),
+                false,
+            ),
+        );
+        let views = manager.list();
+        assert_eq!(
+            views[0].readiness,
+            OfflineReadiness::ReadyVerified { bytes: 6 }
+        );
+
+        // Truncating the file externally surfaces SizeMismatch immediately in list().
+        write_temp(&downloads, b"ab");
+        assert_eq!(manager.list()[0].readiness, OfflineReadiness::SizeMismatch);
+
+        // Removing the file externally surfaces MissingOnDisk immediately in list().
+        fs::remove_file(downloads.join(TEMP_SUBDIR).join(TEMP_NAME)).expect("remove");
+        assert_eq!(manager.list()[0].readiness, OfflineReadiness::MissingOnDisk);
     }
 }

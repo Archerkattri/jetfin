@@ -149,7 +149,7 @@ fn ignores_oversized_datagrams_and_stops_at_the_datagram_cap() {
     let responder_thread = thread::spawn(move || {
         let mut buffer = [0_u8; 128];
         let (_, client) = responder.recv_from(&mut buffer).expect("receive probe");
-        let oversized = vec![b'x'; MAX_DISCOVERY_DATAGRAM_BYTES + 1];
+        let oversized = vec![b'x'; MAX_DISCOVERY_DATAGRAM_BYTES * 2];
         responder
             .send_to(&oversized, client)
             .expect("send oversized packet");

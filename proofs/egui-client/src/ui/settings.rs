@@ -33,7 +33,17 @@ use crate::ui::settings_input;
 use crate::ui::settings_media;
 
 const STATE_ID: &str = "kattri_settings_page_state";
+const SHOW_ADVANCED_ID: &str = "kattri_settings_show_advanced";
 const REVEAL_PARENTAL: &str = "settings_reveal_parental";
+
+pub(crate) fn show_advanced(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(SHOW_ADVANCED_ID)))
+        .unwrap_or(false)
+}
+
+fn set_show_advanced(ctx: &egui::Context, advanced: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(SHOW_ADVANCED_ID), advanced));
+}
 const LIST_KEYS: [NavAction; 3] = [NavAction::Up, NavAction::Down, NavAction::Select];
 const ARROW_KEYS: [NavAction; 4] = [
     NavAction::Up,
@@ -468,6 +478,42 @@ pub(crate) fn show(
 fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     ui.set_max_width(ui.available_width().min(760.0));
     heading(ui, ui_text(ids::SETTINGS_HEADING_TITLE), colors);
+    ui.horizontal(|ui| {
+        let mut advanced = show_advanced(ui.ctx());
+        let normal_btn =
+            egui::Button::new(RichText::new("Normal").size(12.5).color(if !advanced {
+                colors.background
+            } else {
+                colors.text
+            }))
+            .fill(if !advanced {
+                colors.accent
+            } else {
+                colors.surface()
+            })
+            .stroke(colors.rim())
+            .corner_radius(egui::CornerRadius::same(14));
+        if ui.add(normal_btn).clicked() {
+            advanced = false;
+            set_show_advanced(ui.ctx(), false);
+        }
+        let adv_btn = egui::Button::new(RichText::new("Advanced").size(12.5).color(if advanced {
+            colors.background
+        } else {
+            colors.text
+        }))
+        .fill(if advanced {
+            colors.accent
+        } else {
+            colors.surface()
+        })
+        .stroke(colors.rim())
+        .corner_radius(egui::CornerRadius::same(14));
+        if ui.add(adv_btn).clicked() {
+            set_show_advanced(ui.ctx(), true);
+        }
+    });
+    ui.add_space(6.0);
     ui.label(
         RichText::new(ui_text(ids::SETTINGS_HELP_CHOOSE_CATEGORY))
             .size(14.0)
@@ -747,7 +793,7 @@ pub(super) fn choice<T: PartialEq + Clone>(
 
 /// The language choices the picker offers, from the shipped catalogs. A testing locale is
 /// labelled as such instead of pretending to be a translation.
-fn language_options() -> Vec<(kattri_settings::InterfaceLocale, &'static str)> {
+pub(super) fn language_options() -> Vec<(kattri_settings::InterfaceLocale, &'static str)> {
     crate::ui::localization::LOCALES
         .iter()
         .filter_map(|choice| {
@@ -1069,8 +1115,8 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         let backdrop_height = height_slider(
             ui,
             colors,
-            ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT,
-            ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP,
+            ui_text(ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT),
+            ui_text(ids::SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP),
             general.details_backdrop_height_percent(),
             52.0,
         );
@@ -1097,8 +1143,8 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         let hero_height = height_slider(
             ui,
             colors,
-            ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT,
-            ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP,
+            ui_text(ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT),
+            ui_text(ids::SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP),
             general.home_hero_height_percent(),
             64.0,
         );
@@ -1171,6 +1217,27 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             ui,
             colors,
             "When combined, the row uses the earliest enabled source position in the saved order.",
+            12.0,
+        );
+        ui.add_space(6.0);
+        ui.checkbox(
+            &mut general.hide_unwatched_episode_spoilers,
+            ui_text(ids::SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS),
+        );
+        muted(
+            ui,
+            colors,
+            ui_text(ids::SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS_HELP),
+            12.0,
+        );
+        ui.checkbox(
+            &mut general.personal_discovery_insights,
+            ui_text(ids::SETTINGS_GENERAL_PERSONAL_INSIGHTS),
+        );
+        muted(
+            ui,
+            colors,
+            ui_text(ids::SETTINGS_GENERAL_PERSONAL_INSIGHTS_HELP),
             12.0,
         );
         let order = normalized_home_section_order(&general.home_section_order);
@@ -1330,6 +1397,28 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             "Checks GitHub Releases on startup for new Jetfin versions.",
             12.0,
         );
+        ui.add_space(6.0);
+        let prev_channel = app.settings.settings().updates.channel;
+        choice(
+            ui,
+            ui_text(ids::UPDATE_CHANNEL_LABEL),
+            "updates_release_channel",
+            &mut app.settings.settings_mut().updates.channel,
+            &[
+                (
+                    kattri_settings::UpdateChannel::Stable,
+                    ui_text(ids::UPDATE_CHANNEL_STABLE),
+                ),
+                (
+                    kattri_settings::UpdateChannel::Nightly,
+                    ui_text(ids::UPDATE_CHANNEL_NIGHTLY),
+                ),
+            ],
+        );
+        muted(ui, colors, ui_text(ids::UPDATE_CHANNEL_HELP), 12.0);
+        if app.settings.settings().updates.channel != prev_channel && app.worker.is_some() {
+            app.check_releases();
+        }
         ui.add_space(8.0);
         super::update::show_install(ui, app, colors);
     });

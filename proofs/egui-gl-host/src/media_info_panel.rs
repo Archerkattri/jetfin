@@ -31,6 +31,10 @@ pub(crate) struct RuntimeDiagnostics<'a> {
     pub(crate) report_feedback: Option<&'a str>,
     /// Current delivery method, for example `Direct Play`. Shown and copied verbatim.
     pub(crate) delivery_method: Option<&'a str>,
+    /// Post-start comparison against the pre-play prediction. Never carries URLs or tokens.
+    pub(crate) delivery_verification: Option<&'a str>,
+    /// Independent client video decode status (`Hardware (...)` / `Software` / `Unknown`).
+    pub(crate) decoder_verification: Option<&'a str>,
     /// Physical width of the video framebuffer object, if known.
     pub(crate) fbo_width: Option<u32>,
     /// Physical height of the video framebuffer object, if known.
@@ -225,6 +229,22 @@ pub(crate) fn show(
                             .color(palette.text),
                     );
                 }
+                if let Some(check) = runtime.delivery_verification {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(check).color(palette.muted).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+                if let Some(decoder) = runtime.decoder_verification {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(decoder).color(palette.muted).size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
                 if let (Some(width), Some(height)) = (runtime.fbo_width, runtime.fbo_height) {
                     ui.label(
                         egui::RichText::new(format!("Video FBO: {width} x {height}"))
@@ -239,6 +259,15 @@ pub(crate) fn show(
                         if let Some(method) = runtime.delivery_method {
                             text.push_str("Delivery method: ");
                             text.push_str(method);
+                            text.push('\n');
+                        }
+                        if let Some(check) = runtime.delivery_verification {
+                            text.push_str("Delivery check: ");
+                            text.push_str(check);
+                            text.push('\n');
+                        }
+                        if let Some(decoder) = runtime.decoder_verification {
+                            text.push_str(decoder);
                             text.push('\n');
                         }
                         if let (Some(width), Some(height)) = (runtime.fbo_width, runtime.fbo_height)
@@ -447,6 +476,8 @@ mod tests {
             capability_warning: Some("Synthetic capability warning"),
             report_feedback: Some("Synthetic report feedback"),
             delivery_method: None,
+            delivery_verification: None,
+            decoder_verification: None,
             fbo_width: None,
             fbo_height: None,
         };

@@ -5,7 +5,10 @@
 //! copy, then transcoding. The caller still owns URL construction, stream
 //! authentication, and open-failure fallback.
 
-use jellyfin_api::{DeviceProfile, MediaSourceInfo, PlaybackInfoResponse, playback_container};
+use jellyfin_api::{
+    DeviceProfile, MediaSourceInfo, PlaybackInfoResponse, PlaybackRequestOverrides,
+    playback_container,
+};
 
 pub use crate::profile_match::{direct_play_match, direct_stream_profile_match};
 
@@ -209,6 +212,158 @@ pub fn playback_info_candidates_for_profile<'a>(
     playback_info_candidates_for_profile_with_cap(response, profile, StreamBitrateCap::default())
 }
 
+/// A local explanation of direct-play eligibility, not a server transcode reason.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectPlayConstraint {
+    ForcedTranscode,
+    BitrateCap,
+    Container,
+    Server,
+    Profile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceAssessment {
+    pub capabilities: PlaybackSourceCapabilities,
+    pub direct_play_constraint: Option<DirectPlayConstraint>,
+    pub bitrate_unknown_under_cap: bool,
+}
+
+/// Use the same checks for a version preview and the actual fallback order.
+/// Neither the source URL nor the server's free-form metadata leaves this function.
+pub fn assess_source(
+    source: &MediaSourceInfo,
+    profile: &DeviceProfile,
+    request: PlaybackRequestOverrides,
+) -> SourceAssessment {
+    let cap = StreamBitrateCap {
+        bits_per_second: request.max_streaming_bitrate,
+    };
+    let direct_play_profile_match = direct_play_match(profile, source);
+    let safe_container = source
+        .container
+        .as_deref()
+        .and_then(playback_container)
+        .is_some();
+    let over_cap = cap.blocks_direct(source);
+    let allow_direct = safe_container && !over_cap && !request.force_transcode;
+    let capabilities = PlaybackSourceCapabilities {
+        supports_direct_play: source.supports_direct_play && allow_direct,
+        supports_direct_stream: source.supports_direct_stream && allow_direct,
+        direct_stream_profile_match: direct_stream_profile_match(profile, source),
+        supports_transcoding: source.supports_transcoding,
+        direct_play_profile_match,
+        has_transcoding_url: source
+            .transcoding_url
+            .as_deref()
+            .is_some_and(|url| !url.trim().is_empty()),
+    };
+    let direct_play_constraint = if request.force_transcode {
+        Some(DirectPlayConstraint::ForcedTranscode)
+    } else if over_cap {
+        Some(DirectPlayConstraint::BitrateCap)
+    } else if !safe_container {
+        Some(DirectPlayConstraint::Container)
+    } else if !source.supports_direct_play {
+        Some(DirectPlayConstraint::Server)
+    } else if direct_play_profile_match != DirectPlayProfileMatch::ValidatedPass {
+        Some(DirectPlayConstraint::Profile)
+    } else {
+        None
+    };
+    SourceAssessment {
+        capabilities,
+        direct_play_constraint,
+        bitrate_unknown_under_cap: cap.bits_per_second.is_some_and(|bps| bps > 0)
+            && source.bitrate.is_none_or(|bps| bps <= 0),
+    }
+}
+
+/// Post-start comparison between pre-play prediction and observed delivery/decoding.
+///
+/// Server delivery method (`DirectPlay` / `DirectStream` / `Transcode`) and client video
+/// decoding (`hwdec`) are kept independent: a transcoded stream may still be hardware-decoded
+/// on the client, and a direct-played stream may software-decode. Missing reasons stay unknown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlaybackVerification {
+    pub delivery_summary: String,
+    pub decoder_summary: String,
+    pub matched_prediction: Option<bool>,
+    pub server_transcoding: Option<bool>,
+    pub hardware_decoding: Option<bool>,
+}
+
+fn playback_method_label(method: PlaybackMethod) -> &'static str {
+    match method {
+        PlaybackMethod::DirectPlay => "Direct Play",
+        PlaybackMethod::DirectStream => "Direct Stream",
+        PlaybackMethod::Transcode => "Transcoding",
+    }
+}
+
+fn sanitized_decoder_name(raw: Option<&str>) -> Option<&str> {
+    let text = raw?.trim();
+    if text.is_empty()
+        || text.len() > 32
+        || text.contains("://")
+        || !text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Compare the pre-play predicted method with the active runtime method and decoder.
+///
+/// Returns `None` only when neither an active delivery method nor a decoder value is available.
+pub fn verify_playback_delivery(
+    predicted: Option<PlaybackMethod>,
+    actual: Option<PlaybackMethod>,
+    hwdec_current: Option<&str>,
+) -> Option<PlaybackVerification> {
+    if actual.is_none() && sanitized_decoder_name(hwdec_current).is_none() {
+        return None;
+    }
+    let matched_prediction = match (predicted, actual) {
+        (Some(p), Some(a)) => Some(p == a),
+        _ => None,
+    };
+    let delivery_summary = match (predicted, actual) {
+        (Some(p), Some(a)) if p == a => format!(
+            "Verified: {} (matches pre-play check)",
+            playback_method_label(a)
+        ),
+        (Some(p), Some(a)) => format!(
+            "Changed after start: {} (predicted {})",
+            playback_method_label(a),
+            playback_method_label(p)
+        ),
+        (None, Some(a)) => format!("Actual: {}", playback_method_label(a)),
+        (Some(p), None) => format!(
+            "Predicted: {} (awaiting active stream)",
+            playback_method_label(p)
+        ),
+        (None, None) => "Delivery: Unknown".to_owned(),
+    };
+    let (hardware_decoding, decoder_summary) = match sanitized_decoder_name(hwdec_current) {
+        Some(name) if name.eq_ignore_ascii_case("no") || name.eq_ignore_ascii_case("none") => {
+            (Some(false), "Client decode: Software".to_owned())
+        }
+        Some(name) => (Some(true), format!("Client decode: Hardware ({name})")),
+        None => (None, "Client decode: Unknown".to_owned()),
+    };
+    let server_transcoding = actual.map(|m| m == PlaybackMethod::Transcode);
+    Some(PlaybackVerification {
+        delivery_summary,
+        decoder_summary,
+        matched_prediction,
+        server_transcoding,
+        hardware_decoding,
+    })
+}
+
 /// Cap-aware candidate enumeration. An explicit cap only blocks direct methods
 /// whose source bitrate is known to exceed it; transcoding remains eligible.
 pub fn playback_info_candidates_for_profile_with_cap<'a>(
@@ -216,34 +371,28 @@ pub fn playback_info_candidates_for_profile_with_cap<'a>(
     profile: &'a DeviceProfile,
     cap: StreamBitrateCap,
 ) -> impl Iterator<Item = PlaybackSelection> + 'a {
+    playback_info_candidates_for_request(
+        response,
+        profile,
+        PlaybackRequestOverrides {
+            max_streaming_bitrate: cap.bits_per_second,
+            force_transcode: false,
+        },
+    )
+}
+
+/// Keep startup, retries and the version picker on the same negotiation policy.
+pub fn playback_info_candidates_for_request<'a>(
+    response: &'a PlaybackInfoResponse,
+    profile: &'a DeviceProfile,
+    request: PlaybackRequestOverrides,
+) -> impl Iterator<Item = PlaybackSelection> + 'a {
     response
         .media_sources
         .iter()
         .enumerate()
         .flat_map(move |(source_index, media_source)| {
-            let direct_play_match = direct_play_match(profile, media_source);
-            let direct_stream_match = direct_stream_profile_match(profile, media_source);
-            let has_safe_container = media_source
-                .container
-                .as_deref()
-                .and_then(playback_container)
-                .is_some();
-            let direct_allowed = !cap.blocks_direct(media_source);
-            let capabilities = PlaybackSourceCapabilities {
-                supports_direct_play: media_source.supports_direct_play
-                    && has_safe_container
-                    && direct_allowed,
-                supports_direct_stream: media_source.supports_direct_stream
-                    && has_safe_container
-                    && direct_allowed,
-                direct_stream_profile_match: direct_stream_match,
-                supports_transcoding: media_source.supports_transcoding,
-                direct_play_profile_match: direct_play_match,
-                has_transcoding_url: media_source
-                    .transcoding_url
-                    .as_deref()
-                    .is_some_and(|url| !url.trim().is_empty()),
-            };
+            let capabilities = assess_source(media_source, profile, request).capabilities;
             [
                 (capabilities.supports_direct_play
                     && capabilities.direct_play_profile_match
@@ -267,6 +416,118 @@ pub fn playback_info_candidates_for_profile_with_cap<'a>(
 mod tests {
     use super::*;
     use jellyfin_api::baseline_device_profile;
+
+    #[test]
+    fn preview_explains_each_version_without_reordering_or_exposing_urls() {
+        let info: PlaybackInfoResponse = serde_json::from_value(serde_json::json!({
+            "MediaSources": [
+                {"Container":"mkv","Bitrate":30000000,"SupportsDirectPlay":true,
+                 "SupportsTranscoding":true,"TranscodingUrl":"/private-path"},
+                {"Container":"mp4","SupportsTranscoding":true,"TranscodingUrl":" "},
+                {"Container":"../invalid","SupportsDirectPlay":true}
+            ]
+        }))
+        .unwrap();
+        let profile = baseline_device_profile();
+        let cap = StreamBitrateCap {
+            bits_per_second: Some(15_000_000),
+        };
+        let assessments = info
+            .media_sources
+            .iter()
+            .map(|source| {
+                assess_source(
+                    source,
+                    &profile,
+                    PlaybackRequestOverrides {
+                        max_streaming_bitrate: cap.bits_per_second,
+                        force_transcode: false,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            assessments[0].direct_play_constraint,
+            Some(DirectPlayConstraint::BitrateCap)
+        );
+        assert_eq!(
+            assessments[0].capabilities.preferred_method(),
+            Some(PlaybackMethod::Transcode)
+        );
+        assert!(!assessments[0].bitrate_unknown_under_cap);
+        assert!(assessments[1].bitrate_unknown_under_cap);
+        assert_eq!(
+            assessments[1].direct_play_constraint,
+            Some(DirectPlayConstraint::Server)
+        );
+        assert_eq!(
+            assessments[2].direct_play_constraint,
+            Some(DirectPlayConstraint::Container)
+        );
+        assert!(!format!("{assessments:?}").contains("private-path"));
+        for (index, assessment) in assessments.iter().enumerate() {
+            let first = playback_info_candidates_for_profile_with_cap(&info, &profile, cap)
+                .find(|candidate| candidate.source_index == index);
+            assert_eq!(
+                assessment.capabilities.preferred_method(),
+                first.map(|c| c.method)
+            );
+        }
+    }
+
+    #[test]
+    fn post_start_verification_separates_server_delivery_from_client_decoder() {
+        let verified = verify_playback_delivery(
+            Some(PlaybackMethod::DirectPlay),
+            Some(PlaybackMethod::DirectPlay),
+            Some("d3d11va"),
+        )
+        .expect("verified");
+        assert_eq!(verified.matched_prediction, Some(true));
+        assert_eq!(verified.server_transcoding, Some(false));
+        assert_eq!(verified.hardware_decoding, Some(true));
+        assert_eq!(
+            verified.delivery_summary,
+            "Verified: Direct Play (matches pre-play check)"
+        );
+        assert_eq!(
+            verified.decoder_summary,
+            "Client decode: Hardware (d3d11va)"
+        );
+
+        let fallback = verify_playback_delivery(
+            Some(PlaybackMethod::DirectPlay),
+            Some(PlaybackMethod::Transcode),
+            Some("nvdec"),
+        )
+        .expect("fallback");
+        assert_eq!(fallback.matched_prediction, Some(false));
+        assert_eq!(fallback.server_transcoding, Some(true));
+        assert_eq!(fallback.hardware_decoding, Some(true));
+        assert_eq!(
+            fallback.delivery_summary,
+            "Changed after start: Transcoding (predicted Direct Play)"
+        );
+        assert_eq!(fallback.decoder_summary, "Client decode: Hardware (nvdec)");
+
+        let sw = verify_playback_delivery(None, Some(PlaybackMethod::DirectPlay), Some("no"))
+            .expect("sw");
+        assert_eq!(sw.matched_prediction, None);
+        assert_eq!(sw.hardware_decoding, Some(false));
+        assert_eq!(sw.decoder_summary, "Client decode: Software");
+
+        let redacted = verify_playback_delivery(
+            Some(PlaybackMethod::DirectPlay),
+            Some(PlaybackMethod::DirectPlay),
+            Some("https://secret.example/?api_key=abc"),
+        )
+        .expect("redacted");
+        assert_eq!(redacted.hardware_decoding, None);
+        assert_eq!(redacted.decoder_summary, "Client decode: Unknown");
+        assert!(!redacted.decoder_summary.contains("secret"));
+
+        assert!(verify_playback_delivery(None, None, None).is_none());
+    }
 
     #[derive(Clone, Copy)]
     struct Case {

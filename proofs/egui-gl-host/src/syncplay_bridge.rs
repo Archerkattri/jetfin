@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use kattri_client_core::syncplay::playback::{SyncHealthSummary, check_timeline_compatibility};
+
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Only observed player state may declare an entry ready or buffering.
@@ -120,6 +122,21 @@ impl SyncPlaybackBridge {
 
     pub fn retry_at(&self) -> Option<Instant> {
         self.target.as_ref()?.retry_at
+    }
+
+    /// Human-readable Watch Together synchronization health while attached to a group entry.
+    /// Returns `None` outside SyncPlay playback.
+    pub fn health_label(
+        &self,
+        buffering: bool,
+        local_runtime_ms: Option<i64>,
+        group_runtime_ms: Option<i64>,
+        drift_ms: Option<i64>,
+    ) -> Option<String> {
+        let target = self.target.as_ref()?;
+        let effective_buffering = buffering || target.last_sent == Some(true);
+        let timeline = check_timeline_compatibility(local_runtime_ms, group_runtime_ms);
+        Some(SyncHealthSummary::evaluate(effective_buffering, timeline, drift_ms).label())
     }
 }
 
@@ -255,5 +272,30 @@ mod tests {
         bridge.completed(30, false, now);
         assert!(bridge.poll(sample(4), now + RETRY_DELAY / 2).is_none());
         assert_eq!(bridge.poll(sample(4), now + RETRY_DELAY), Some(report));
+    }
+
+    #[test]
+    fn health_label_surfaces_buffering_drift_and_different_cut_only_while_joined() {
+        let mut bridge = SyncPlaybackBridge::default();
+        assert_eq!(bridge.health_label(false, None, None, None), None);
+        bridge.capture(4, Some((9, "entry-b".into())));
+        assert_eq!(
+            bridge.health_label(false, Some(5_400_000), Some(5_401_000), Some(25)),
+            Some("Watch Together · In sync".to_owned())
+        );
+        assert_eq!(
+            bridge.health_label(true, Some(5_400_000), Some(5_401_000), Some(25)),
+            Some("Watch Together · Waiting for buffer".to_owned())
+        );
+        assert_eq!(
+            bridge.health_label(false, Some(5_400_000), Some(5_401_000), Some(420)),
+            Some("Watch Together · Syncing (+420 ms drift)".to_owned())
+        );
+        assert_eq!(
+            bridge.health_label(false, Some(5_400_000), Some(5_800_000), Some(420)),
+            Some("Watch Together · Different cut detected (auto-sync paused)".to_owned())
+        );
+        bridge.clear();
+        assert_eq!(bridge.health_label(false, None, None, None), None);
     }
 }

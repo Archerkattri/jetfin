@@ -11,8 +11,10 @@ use image::{ImageReader, Limits};
 
 use crate::saved_profiles::ProfileAvatar;
 
-const MAX_AVATAR_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_AVATAR_DIMENSION: u32 = 1024;
+pub(crate) const MAX_AVATAR_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_PACK_ICONS: usize = 400;
+const MAX_AVATAR_DIMENSION: u32 = 4096;
+// The picker paints five columns and at most six rows at once.
 const MAX_CACHED_AVATAR_TEXTURES: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -30,22 +32,80 @@ pub(crate) const CHARACTER_AVATAR_PACKS: &[(&str, &str)] = &[
     ("playstation", "PlayStation"),
     ("one", "Xbox"),
     ("Steam", "Steam"),
-    ("Sonny", "Sony"),
+    ("sonny", "Sony"),
 ];
 
-pub(crate) fn local_avatar_pack_dir(pack: &str) -> Option<std::path::PathBuf> {
-    let safe_pack: String = pack
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    if safe_pack.is_empty() {
-        return None;
+pub(crate) fn pack_display_name(pack_id: &str) -> &str {
+    CHARACTER_AVATAR_PACKS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(pack_id))
+        .map_or(pack_id, |(_, label)| *label)
+}
+
+/// Natural numeric sort key so `dp-2.png` comes before `dp-10.png` and `dp-100.png`.
+pub(crate) fn natural_avatar_sort_key(path: &std::path::Path) -> (String, u64, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let digits_start = stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if digits_start < stem.len()
+        && let Ok(num) = stem[digits_start..].parse::<u64>()
+    {
+        return (stem[..digits_start].to_owned(), num, stem);
     }
+    (stem.clone(), u64::MAX, stem)
+}
+
+/// Format a human-readable tooltip label for a character pack avatar file.
+pub(crate) fn format_avatar_label(pack_id: &str, path: &std::path::Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Character");
+    let pack_name = pack_display_name(pack_id);
+    let prefix = format!("{}-", pack_id.to_ascii_lowercase());
+    if let Some(rest) = stem.to_ascii_lowercase().strip_prefix(&prefix)
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("{pack_name} #{rest}");
+    }
+    let cleaned = stem.replace(['-', '_'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        pack_name.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn local_avatar_pack_dir(pack: &str) -> Option<std::path::PathBuf> {
+    let (safe_pack, _) = CHARACTER_AVATAR_PACKS.iter().find(|(id, _)| *id == pack)?;
     #[cfg(not(any(target_os = "android", windows)))]
     let dirs = directories::ProjectDirs::from("", "Jellyfin", "Kattri")?;
     #[cfg(any(target_os = "android", windows))]
     let dirs = kattri_platform::app_dirs::AppDirs::get()?;
     Some(dirs.data_local_dir().join("avatars").join(safe_pack))
+}
+
+pub(crate) fn is_avatar_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .any(|v| ext.eq_ignore_ascii_case(v))
+        })
+}
+
+pub(crate) fn valid_avatar_header(reader: impl std::io::BufRead + std::io::Seek) -> bool {
+    let Ok(reader) = ImageReader::new(reader).with_guessed_format() else {
+        return false;
+    };
+    reader.into_dimensions().is_ok_and(|(width, height)| {
+        (1..=MAX_AVATAR_DIMENSION).contains(&width) && (1..=MAX_AVATAR_DIMENSION).contains(&height)
+    })
 }
 
 pub(crate) fn list_cached_pack_avatars(pack: &str) -> Vec<std::path::PathBuf> {
@@ -55,22 +115,18 @@ pub(crate) fn list_cached_pack_avatars(pack: &str) -> Vec<std::path::PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<std::path::PathBuf> = entries
+    let mut paths: Vec<_> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
-            path.is_file()
+            is_avatar_path(path)
                 && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("png")
-                            || ext.eq_ignore_ascii_case("jpg")
-                            || ext.eq_ignore_ascii_case("jpeg")
-                    })
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && (1..=MAX_AVATAR_FILE_BYTES).contains(&m.len()))
         })
+        .take(MAX_PACK_ICONS)
         .collect();
-    paths.sort();
+    paths.sort_by_cached_key(|p| natural_avatar_sort_key(p));
     paths
 }
 
@@ -120,21 +176,15 @@ pub(crate) const AVATAR_PRESETS: [AvatarPreset; 8] = [
 /// Bounded cache of custom profile photo textures keyed by file path.
 #[derive(Default)]
 pub(crate) struct AvatarTextureCache {
-    textures: HashMap<String, Option<TextureHandle>>,
+    textures: HashMap<String, (u64, Option<TextureHandle>)>,
+    clock: u64,
+    #[cfg(test)]
+    attempts: usize,
 }
 
 impl AvatarTextureCache {
     pub(crate) fn get_or_load(&mut self, ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Some(entry) = self.textures.get(trimmed) {
-            return entry.clone();
-        }
-        let loaded = load_bounded_avatar_texture(ctx, trimmed);
-        self.insert_bounded(trimmed.to_owned(), loaded.clone());
-        loaded
+        self.get_or_load_budgeted(ctx, path, &mut 1)
     }
 
     /// Loads at most one uncached texture per call budget, requesting a repaint if deferred.
@@ -148,7 +198,9 @@ impl AvatarTextureCache {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(entry) = self.textures.get(trimmed) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some((last_used, entry)) = self.textures.get_mut(trimmed) {
+            *last_used = self.clock;
             return entry.clone();
         }
         if *budget == 0 {
@@ -156,21 +208,54 @@ impl AvatarTextureCache {
             return None;
         }
         *budget -= 1;
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+        }
         let loaded = load_bounded_avatar_texture(ctx, trimmed);
-        self.insert_bounded(trimmed.to_owned(), loaded.clone());
+        if self.textures.len() >= MAX_CACHED_AVATAR_TEXTURES
+            && let Some(oldest) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, (tick, _))| tick)
+                .map(|(key, _)| key.clone())
+        {
+            self.textures.remove(&oldest);
+        }
+        self.textures
+            .insert(trimmed.to_owned(), (self.clock, loaded.clone()));
         loaded
     }
 
-    fn insert_bounded(&mut self, key: String, value: Option<TextureHandle>) {
-        if self.textures.len() >= MAX_CACHED_AVATAR_TEXTURES && !self.textures.contains_key(&key) {
-            self.textures.clear();
-        }
-        self.textures.insert(key, value);
+    pub(crate) fn retry_missing(&mut self) {
+        self.textures.retain(|_, (_, texture)| texture.is_some());
     }
 
     pub(crate) fn invalidate(&mut self, path: &str) {
         self.textures.remove(path.trim());
     }
+}
+
+// Crop before resizing. Scaling an entire 1 x 4096 image to cover a
+// 256 px square would allocate a 256 x 1,048,576 intermediate.
+fn avatar_thumbnail(image: image::DynamicImage) -> Option<image::RgbaImage> {
+    const SIDE: u32 = 256;
+    let (width, height) = (image.width(), image.height());
+    let side = width.min(height);
+    if side == 0 {
+        return None;
+    }
+    let square = if width == height {
+        image
+    } else {
+        image.crop_imm((width - side) / 2, (height - side) / 2, side, side)
+    };
+    let thumb = if side == SIDE {
+        square
+    } else {
+        square.resize_exact(SIDE, SIDE, image::imageops::FilterType::Lanczos3)
+    };
+    Some(thumb.into_rgba8())
 }
 
 fn load_bounded_avatar_texture(ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
@@ -186,13 +271,11 @@ fn load_bounded_avatar_texture(ctx: &egui::Context, path: &str) -> Option<Textur
         .with_guessed_format()
         .ok()?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_AVATAR_DIMENSION * 4);
-    limits.max_image_height = Some(MAX_AVATAR_DIMENSION * 4);
+    limits.max_image_width = Some(MAX_AVATAR_DIMENSION);
+    limits.max_image_height = Some(MAX_AVATAR_DIMENSION);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
-    let thumb = image.resize_to_fill(256, 256, image::imageops::FilterType::Triangle);
-    let rgba = thumb.to_rgba8();
+    let rgba = avatar_thumbnail(reader.decode().ok()?)?;
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
@@ -513,4 +596,79 @@ pub(crate) fn avatar_card(
         label_color,
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_sort_accepts_unicode_before_any_numeric_suffix() {
+        for prefix in ["dp-", "é", "東京", "𐐀"] {
+            for n in [0, 1, 9, 10, 100, 400] {
+                let file = format!("{prefix}{n}.png");
+                let (base, number, _) = natural_avatar_sort_key(std::path::Path::new(&file));
+                assert_eq!((base.as_str(), number), (prefix, n));
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_picker_stops_decoding_even_when_pack_exceeds_cache() {
+        use crate::app::KattriApp;
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        app.avatar_picker_open = true;
+        // Missing images exercise the negative cache without real user files or GPU uploads.
+        let paths = (0..400)
+            .map(|n| std::env::temp_dir().join(format!("jetfin-absent-avatar-{n}.png")))
+            .collect();
+        app.avatar_pack_paths.insert("dp".to_owned(), paths);
+        let mut warm = 0;
+        let start = std::time::Instant::now();
+        for frame in 0..40 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 960.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                super::super::avatar_picker_window(ui.ctx(), &mut app, crate::theme::palette());
+            });
+            output.textures_delta.clear();
+            if frame == 19 {
+                warm = app.avatar_cache.attempts;
+            }
+        }
+        eprintln!(
+            "picker 400 items, 40 frames: {:?}, attempts at 20 and 40 frames: {warm}, {}",
+            start.elapsed(),
+            app.avatar_cache.attempts
+        );
+        assert!(warm > 0);
+        assert_eq!(
+            warm, app.avatar_cache.attempts,
+            "offscreen cells keep requesting repaints"
+        );
+    }
+
+    #[test]
+    fn thumbnail_samples_the_center_even_at_extreme_aspect_ratios() {
+        use image::{DynamicImage, Rgba, RgbaImage};
+
+        assert!(avatar_thumbnail(DynamicImage::new_rgba8(0, 1)).is_none());
+        for (w, h) in [(1, 4096), (4096, 1), (256, 256), (257, 256), (256, 257)] {
+            let mut input = RgbaImage::new(w, h);
+            let side = w.min(h);
+            let origin = ((w - side) / 2, (h - side) / 2);
+            let color = Rgba([15, 125, 245, 255]);
+            for x in origin.0..origin.0 + side {
+                for y in origin.1..origin.1 + side {
+                    input.put_pixel(x, y, color);
+                }
+            }
+            let thumb = avatar_thumbnail(DynamicImage::ImageRgba8(input)).unwrap();
+            assert_eq!(thumb.dimensions(), (256, 256));
+            assert!(thumb.pixels().all(|p| *p == color));
+        }
+    }
 }

@@ -159,6 +159,226 @@ impl SubtitleSyncCalibration {
 /// Largest subtitle offset in either direction, in milliseconds (M2-11). Product choice.
 pub const SUB_OFFSET_LIMIT_MS: i32 = 5_000;
 
+/// Minimum speech separation between two drift-calibration anchors so tap jitter does not
+/// produce an unreliable linear slope.
+pub const MIN_DRIFT_ANCHOR_SPAN: Duration = Duration::from_secs(60);
+
+/// Tightest and widest accepted subtitle speed multipliers for linear framerate drift
+/// (covers 23.976 / 24 / 25 / 29.97 / 30 fps ratios while rejecting different cuts).
+pub const SUB_SPEED_MIN: f64 = 0.90;
+pub const SUB_SPEED_MAX: f64 = 1.10;
+
+/// Speed delta below which drift is treated as a pure constant offset rather than linear skew.
+const LINEAR_DRIFT_DEADBAND: f64 = 0.0005;
+
+/// One matched speech/subtitle observation used by two-anchor drift calibration.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct DriftAnchor {
+    pub voice_heard: Duration,
+    pub text_seen: Duration,
+}
+
+impl DriftAnchor {
+    pub const fn new(voice_heard: Duration, text_seen: Duration) -> Self {
+        Self {
+            voice_heard,
+            text_seen,
+        }
+    }
+
+    pub fn offset(self) -> SignedDuration {
+        SignedDuration::difference(self.voice_heard, self.text_seen)
+    }
+}
+
+/// Whether two anchors indicate a constant delay or a linear framerate/clock drift.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DriftCalibrationKind {
+    FixedOffset,
+    LinearDrift,
+}
+
+/// Reason a two-anchor drift fit was declined instead of applying an unreliable correction.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DriftCalibrationError {
+    /// The two anchors are too close in time to distinguish drift from tap jitter.
+    AnchorsTooClose,
+    /// Subtitle timestamps did not advance monotonically between the two anchors.
+    NonMonotonicAnchors,
+    /// Implied speed ratio is outside `SUB_SPEED_MIN..=SUB_SPEED_MAX` (likely a different cut).
+    SkewTooLarge,
+    /// Computed base delay exceeds the allowlisted `sub-delay` bounds.
+    DelayOutOfRange,
+}
+
+impl std::fmt::Display for DriftCalibrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            Self::AnchorsTooClose => {
+                "capture two subtitle anchors at least 60 seconds apart to measure drift"
+            }
+            Self::NonMonotonicAnchors => {
+                "subtitle timestamps moved backwards between anchors; check if this is a different edit"
+            }
+            Self::SkewTooLarge => {
+                "implied subtitle speed drift exceeds 10%; this looks like a different cut rather than linear drift"
+            }
+            Self::DelayOutOfRange => "computed subtitle delay exceeds the allowed +/-5 s range",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for DriftCalibrationError {}
+
+/// Solved linear subtitle timing adjustment (`displayed = sub_time * sub_speed + sub_delay`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DriftCalibration {
+    pub kind: DriftCalibrationKind,
+    pub sub_speed: f64,
+    pub sub_delay_seconds: f64,
+    pub anchor_span: Duration,
+}
+
+impl DriftCalibration {
+    /// Fit a fixed offset or linear drift from two anchors, declining uncertain or different-cut
+    /// pairs. Anchors may be supplied in either chronological order.
+    pub fn from_anchors(
+        first: DriftAnchor,
+        second: DriftAnchor,
+    ) -> Result<Self, DriftCalibrationError> {
+        let (early, late) = if first.voice_heard <= second.voice_heard {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let voice_span = late.voice_heard.saturating_sub(early.voice_heard);
+        if voice_span < MIN_DRIFT_ANCHOR_SPAN {
+            return Err(DriftCalibrationError::AnchorsTooClose);
+        }
+        if late.text_seen <= early.text_seen {
+            return Err(DriftCalibrationError::NonMonotonicAnchors);
+        }
+        let text_span = late.text_seen.saturating_sub(early.text_seen);
+        let raw_speed = voice_span.as_secs_f64() / text_span.as_secs_f64();
+        if !raw_speed.is_finite() || !(SUB_SPEED_MIN..=SUB_SPEED_MAX).contains(&raw_speed) {
+            return Err(DriftCalibrationError::SkewTooLarge);
+        }
+        let (kind, sub_speed, sub_delay_seconds) = if (raw_speed - 1.0).abs()
+            < LINEAR_DRIFT_DEADBAND
+        {
+            let avg_delay =
+                0.5 * (early.offset().as_seconds_f64() + late.offset().as_seconds_f64());
+            (DriftCalibrationKind::FixedOffset, 1.0, avg_delay)
+        } else {
+            let delay = early.voice_heard.as_secs_f64() - early.text_seen.as_secs_f64() * raw_speed;
+            (DriftCalibrationKind::LinearDrift, raw_speed, delay)
+        };
+        let limit_secs = f64::from(SUB_OFFSET_LIMIT_MS) / 1000.0;
+        if !sub_delay_seconds.is_finite() || sub_delay_seconds.abs() > limit_secs {
+            return Err(DriftCalibrationError::DelayOutOfRange);
+        }
+        Ok(Self {
+            kind,
+            sub_speed,
+            sub_delay_seconds,
+            anchor_span: voice_span,
+        })
+    }
+
+    /// Validated `sub-speed` option value for libmpv.
+    pub fn mpv_sub_speed(self) -> Result<f64, MpvOptionError> {
+        validate("sub-speed", OptionValue::Float(self.sub_speed))?;
+        Ok(self.sub_speed)
+    }
+
+    /// Validated `sub-delay` option value for libmpv.
+    pub fn mpv_sub_delay_seconds(self) -> Result<f64, MpvOptionError> {
+        validate("sub-delay", OptionValue::Float(self.sub_delay_seconds))?;
+        Ok(self.sub_delay_seconds)
+    }
+
+    /// Concise preview line for the OSD before committing or reverting.
+    pub fn preview_text(self) -> String {
+        let delay_ms = (self.sub_delay_seconds * 1000.0).round() as i64;
+        match self.kind {
+            DriftCalibrationKind::FixedOffset => {
+                format!("Fixed offset {:+} ms (1.0000x)", delay_ms)
+            }
+            DriftCalibrationKind::LinearDrift => {
+                format!("Linear drift {:.4}x, {:+} ms", self.sub_speed, delay_ms)
+            }
+        }
+    }
+}
+
+/// Stateful two-anchor drift calibrator with reversible preview.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TwoAnchorDriftCalibrator {
+    first: Option<DriftAnchor>,
+    preview: Option<DriftCalibration>,
+    previous_delay_seconds: f64,
+    previous_speed: f64,
+}
+
+impl TwoAnchorDriftCalibrator {
+    pub const fn new() -> Self {
+        Self {
+            first: None,
+            preview: None,
+            previous_delay_seconds: 0.0,
+            previous_speed: 1.0,
+        }
+    }
+
+    pub const fn first_anchor(&self) -> Option<DriftAnchor> {
+        self.first
+    }
+
+    pub const fn preview(&self) -> Option<DriftCalibration> {
+        self.preview
+    }
+
+    /// Record an anchor. The first anchor arms the calibrator; the second computes a reversible
+    /// preview against `(current_delay_seconds, current_speed)`.
+    pub fn record_anchor(
+        &mut self,
+        anchor: DriftAnchor,
+        current_delay_seconds: f64,
+        current_speed: f64,
+    ) -> Result<Option<DriftCalibration>, DriftCalibrationError> {
+        let Some(first) = self.first else {
+            self.first = Some(anchor);
+            self.preview = None;
+            return Ok(None);
+        };
+        let solved = DriftCalibration::from_anchors(first, anchor)?;
+        self.previous_delay_seconds = current_delay_seconds;
+        self.previous_speed = current_speed;
+        self.preview = Some(solved);
+        Ok(Some(solved))
+    }
+
+    /// Revert an active preview and return the prior `(sub-delay, sub-speed)` pair.
+    pub fn revert_preview(&mut self) -> Option<(f64, f64)> {
+        self.preview.take()?;
+        self.first = None;
+        Some((self.previous_delay_seconds, self.previous_speed))
+    }
+
+    /// Accept the active preview and clear the anchor buffer.
+    pub fn commit_preview(&mut self) -> Option<DriftCalibration> {
+        let solved = self.preview.take()?;
+        self.first = None;
+        Some(solved)
+    }
+
+    pub fn reset(&mut self) {
+        self.first = None;
+        self.preview = None;
+    }
+}
+
 /// Size of one `[` / `]` nudge, in milliseconds (M2-11 requirement 2).
 pub const FINE_STEP_MS: i32 = 50;
 
@@ -425,5 +645,71 @@ mod offset_tests {
             SubtitleOffset::from_millis_clamped(-500).osd_text(),
             "-500 ms"
         );
+    }
+
+    #[test]
+    fn two_anchor_calibration_solves_pal_ntsc_linear_drift_and_fixed_offset() {
+        // 23.976 fps subtitles played against a 25.000 fps video: speed ratio ~ 0.95904.
+        let a1 = DriftAnchor::new(Duration::from_secs(100), Duration::from_millis(104_271));
+        let a2 = DriftAnchor::new(Duration::from_secs(1000), Duration::from_millis(1_042_708));
+        let solved = DriftCalibration::from_anchors(a1, a2).expect("linear drift");
+        assert_eq!(solved.kind, DriftCalibrationKind::LinearDrift);
+        assert!((solved.sub_speed - 0.95904).abs() < 0.0002, "{solved:?}");
+        assert!(solved.sub_delay_seconds.abs() < 0.02, "{solved:?}");
+        assert!(solved.mpv_sub_speed().is_ok());
+        assert!(solved.mpv_sub_delay_seconds().is_ok());
+        assert!(solved.preview_text().contains("Linear drift"));
+
+        // Reversed anchor order produces the exact same fit.
+        let reversed = DriftCalibration::from_anchors(a2, a1).expect("reversed");
+        assert_eq!(reversed.kind, solved.kind);
+        assert!((reversed.sub_speed - solved.sub_speed).abs() < 1e-9);
+
+        // Constant +1.2 s offset with no drift classifies as FixedOffset.
+        let f1 = DriftAnchor::new(Duration::from_millis(101_200), Duration::from_secs(100));
+        let f2 = DriftAnchor::new(Duration::from_millis(701_200), Duration::from_secs(700));
+        let fixed = DriftCalibration::from_anchors(f1, f2).expect("fixed offset");
+        assert_eq!(fixed.kind, DriftCalibrationKind::FixedOffset);
+        assert_eq!(fixed.sub_speed, 1.0);
+        assert!((fixed.sub_delay_seconds - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_anchor_calibration_declines_close_non_monotonic_and_different_edit_pairs() {
+        let too_close = DriftCalibration::from_anchors(
+            DriftAnchor::new(Duration::from_secs(100), Duration::from_secs(100)),
+            DriftAnchor::new(Duration::from_secs(130), Duration::from_secs(131)),
+        );
+        assert_eq!(too_close, Err(DriftCalibrationError::AnchorsTooClose));
+
+        let non_mono = DriftCalibration::from_anchors(
+            DriftAnchor::new(Duration::from_secs(100), Duration::from_secs(500)),
+            DriftAnchor::new(Duration::from_secs(300), Duration::from_secs(400)),
+        );
+        assert_eq!(non_mono, Err(DriftCalibrationError::NonMonotonicAnchors));
+
+        // 25% jump (commercial break / director's cut) must be declined.
+        let diff_cut = DriftCalibration::from_anchors(
+            DriftAnchor::new(Duration::from_secs(100), Duration::from_secs(100)),
+            DriftAnchor::new(Duration::from_secs(300), Duration::from_secs(240)),
+        );
+        assert_eq!(diff_cut, Err(DriftCalibrationError::SkewTooLarge));
+    }
+
+    #[test]
+    fn two_anchor_calibrator_supports_reversible_preview() {
+        let mut cal = TwoAnchorDriftCalibrator::new();
+        let a1 = DriftAnchor::new(Duration::from_secs(100), Duration::from_millis(104_271));
+        let a2 = DriftAnchor::new(Duration::from_secs(1000), Duration::from_millis(1_042_708));
+        assert_eq!(cal.record_anchor(a1, 0.25, 1.0), Ok(None));
+        assert!(cal.first_anchor().is_some());
+        let preview = cal
+            .record_anchor(a2, 0.25, 1.0)
+            .expect("valid")
+            .expect("preview");
+        assert_eq!(preview.kind, DriftCalibrationKind::LinearDrift);
+        assert_eq!(cal.revert_preview(), Some((0.25, 1.0)));
+        assert!(cal.preview().is_none());
+        assert!(cal.first_anchor().is_none());
     }
 }

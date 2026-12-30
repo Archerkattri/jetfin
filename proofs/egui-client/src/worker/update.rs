@@ -296,6 +296,7 @@ pub(crate) enum ReleaseInstallStatus {
     Idle,
     Installing {
         version: String,
+        stage: crate::worker::release_check::ReleaseInstallStage,
     },
     Launched {
         version: String,
@@ -336,8 +337,31 @@ impl UpdateState {
 
     pub(crate) fn begin_release_install(&mut self, version: String) -> u64 {
         self.release_install_request_id = self.release_install_request_id.wrapping_add(1);
-        self.release_install = ReleaseInstallStatus::Installing { version };
+        self.release_install = ReleaseInstallStatus::Installing {
+            version,
+            stage: crate::worker::release_check::ReleaseInstallStage::CheckingChecksum,
+        };
         self.release_install_request_id
+    }
+
+    fn installing(&self, request_id: u64, version: &str) -> bool {
+        self.release_install_request_id == request_id
+            && matches!(&self.release_install, ReleaseInstallStatus::Installing { version: active, .. } if active == version)
+    }
+
+    pub(crate) fn update_release_install_progress(
+        &mut self,
+        request_id: u64,
+        version: String,
+        stage: crate::worker::release_check::ReleaseInstallStage,
+    ) {
+        if self.installing(request_id, &version)
+            && let ReleaseInstallStatus::Installing { stage: current, .. } =
+                &mut self.release_install
+            && stage.can_follow(current)
+        {
+            *current = stage;
+        }
     }
 
     pub(crate) fn finish_release_install(
@@ -349,7 +373,11 @@ impl UpdateState {
             crate::worker::release_check::ReleaseInstallError,
         >,
     ) {
-        if request_id != self.release_install_request_id {
+        if !self.installing(request_id, &version)
+            || result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.version != version)
+        {
             return;
         }
         match result {
@@ -384,7 +412,9 @@ impl UpdateState {
             crate::worker::release_check::ReleaseCheckError,
         >,
     ) {
-        if request_id != self.release_request_id {
+        if request_id != self.release_request_id
+            || self.release_check != ReleaseCheckStatus::Checking
+        {
             return;
         }
         self.release_check = match result {
@@ -767,6 +797,85 @@ mod tests {
         ApplyRequest, UpdateOutcome, UpdateState, UpdateStatus, apply_blocking, host_target,
         prepare, rollback_blocking,
     };
+
+    #[test]
+    fn install_progress_cannot_regress_or_cross_versions() {
+        use super::ReleaseInstallStatus;
+        use crate::worker::release_check::ReleaseInstallStage::*;
+        let stages = [
+            CheckingChecksum,
+            Downloading {
+                downloaded_bytes: 1,
+                total_bytes: None,
+            },
+            Downloading {
+                downloaded_bytes: 2,
+                total_bytes: Some(2),
+            },
+            Verifying,
+            Installing,
+        ];
+        for (index, current) in stages.iter().enumerate() {
+            for (next_index, next) in stages.iter().enumerate() {
+                let mut state = UpdateState::default();
+                let id = state.begin_release_install("v".into());
+                state.update_release_install_progress(id, "v".into(), current.clone());
+                state.update_release_install_progress(id, "other".into(), Installing);
+                state.update_release_install_progress(id, "v".into(), next.clone());
+                assert_eq!(
+                    state.release_install,
+                    ReleaseInstallStatus::Installing {
+                        version: "v".into(),
+                        stage: stages[index.max(next_index)].clone()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_matching_install_completion_can_request_exit() {
+        use crate::worker::release_check::{ReleaseInstallError, ReleaseInstallOutcome};
+        for event_id in [0, 1, 2] {
+            for version in ["current", "other"] {
+                for payload in ["current", "other"] {
+                    for failed_first in [false, true] {
+                        let mut state = UpdateState::default();
+                        let id = state.begin_release_install("current".into());
+                        if failed_first {
+                            state.finish_release_install(
+                                id,
+                                "current".into(),
+                                Err(ReleaseInstallError::Network),
+                            );
+                        }
+                        let before = state.release_install.clone();
+                        let complete = || {
+                            Ok(ReleaseInstallOutcome {
+                                version: payload.into(),
+                                should_exit: true,
+                                launched_installer: true,
+                            })
+                        };
+                        let accepted = !failed_first
+                            && id == event_id
+                            && version == "current"
+                            && payload == version;
+                        state.finish_release_install(event_id, version.into(), complete());
+                        assert_eq!(std::mem::take(&mut state.quit_requested), accepted);
+                        if !accepted {
+                            assert_eq!(state.release_install, before);
+                        }
+                        state.finish_release_install(event_id, version.into(), complete());
+                        assert!(
+                            !state.quit_requested,
+                            "duplicate completion requested another exit"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn stale_release_check_results_are_ignored() {

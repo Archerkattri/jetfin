@@ -24,7 +24,8 @@ const ARTWORK_CONCURRENCY: usize = 4;
 const STREAM_LAUNCH_KEY: usize = MEDIA_REQUESTS_READ_KEY + 1;
 const XRAY_SUPPORT_KEY: usize = STREAM_LAUNCH_KEY + 1;
 const XRAY_TIMELINE_KEY: usize = XRAY_SUPPORT_KEY + 1;
-const READ_KEYS: usize = XRAY_TIMELINE_KEY + 1;
+const AVATAR_PACK_KEY: usize = XRAY_TIMELINE_KEY + 1;
+const READ_KEYS: usize = AVATAR_PACK_KEY + 1;
 /// One read key for every Requests list load. A newer load (or a service
 /// reconfiguration) supersedes queued and running older loads.
 const MEDIA_REQUESTS_READ_KEY: usize = 40;
@@ -78,11 +79,11 @@ struct Ticket {
 
 impl Ticket {
     fn is_process_read(self) -> bool {
-        self.lane == Lane::Read && self.key == Some(RELEASE_CHECK_KEY)
+        self.lane == Lane::Read && matches!(self.key, Some(RELEASE_CHECK_KEY | AVATAR_PACK_KEY))
     }
 
     fn is_background_read(self) -> bool {
-        self.lane == Lane::Read && matches!(self.key, Some(3..=7 | RELEASE_CHECK_KEY | 39))
+        self.is_process_read() || (self.lane == Lane::Read && matches!(self.key, Some(3..=7 | 39)))
     }
 }
 
@@ -287,10 +288,18 @@ impl WorkerCommand {
                 item_id: item_id.clone(),
                 result: Err(super::SubtitleRequestError::Failed),
             }),
-            Self::CheckLatestRelease { request_id } => Some(WorkerEvent::ReleaseCheckFinished {
-                request_id: *request_id,
-                result: Err(super::release_check::ReleaseCheckError::Network),
-            }),
+            Self::CheckLatestRelease { request_id, .. } => {
+                Some(WorkerEvent::ReleaseCheckFinished {
+                    request_id: *request_id,
+                    result: Err(super::release_check::ReleaseCheckError::Network),
+                })
+            }
+            Self::FetchCharacterAvatarPack { request_id, .. } => {
+                Some(WorkerEvent::CharacterAvatarPackFailed {
+                    request_id: *request_id,
+                    message: "Avatar download interrupted. Try syncing again.".to_owned(),
+                })
+            }
             Self::InstallRelease {
                 request_id,
                 version,
@@ -313,6 +322,7 @@ impl WorkerCommand {
                 Some(STREAM_LAUNCH_KEY)
             }
             Self::CheckLatestRelease { .. } => Some(RELEASE_CHECK_KEY),
+            Self::FetchCharacterAvatarPack { .. } => Some(AVATAR_PACK_KEY),
             Self::CheckServer { .. } => Some(0),
             Self::FetchItems { .. } => Some(1),
             // A tab load and a catalog page are the same navigation read: a newer one supersedes
@@ -553,16 +563,14 @@ impl CommandQueue {
     }
 
     pub(super) fn cancel_navigation_reads(&self) {
+        const NAVIGATION: [usize; 14] = [1, 2, 8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26];
         if let Ok(mut state) = self.state.lock() {
-            for key in [1, 2, 8, 9, 10, 11, 19, 20, 21, 22, 23, 24, 25, 26] {
+            for key in NAVIGATION {
                 state.versions[key] = state.versions[key].wrapping_add(1);
             }
-            state.reads.retain(|entry| {
-                !matches!(
-                    entry.ticket.key,
-                    Some(1 | 2 | 8 | 9 | 10 | 11 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26)
-                )
-            });
+            state
+                .reads
+                .retain(|entry| entry.ticket.key.is_none_or(|k| !NAVIGATION.contains(&k)));
         }
         self.wake.notify_one();
     }
@@ -636,7 +644,7 @@ impl CommandQueue {
     pub(super) fn current_session(&self, epoch: Epoch) -> bool {
         self.state
             .lock()
-            .is_ok_and(|state| !state.closing && state.session_epoch == epoch)
+            .is_ok_and(|state| !state.closing && epoch.is_current_for(state.session_epoch))
     }
 
     fn current(&self, ticket: Ticket) -> bool {
@@ -1192,10 +1200,41 @@ mod photo_cancellation_tests {
     }
 
     #[test]
+    fn avatar_sync_never_queues_behind_playback_controls_or_outlives_a_newer_pack() {
+        let queue = CommandQueue::default();
+        let mut previous = None;
+        for request_id in 0..100 {
+            let sync = WorkerCommand::FetchCharacterAvatarPack {
+                request_id,
+                pack: ["dp", "nf"][request_id as usize % 2].into(),
+            };
+            queue.send(sync).unwrap();
+            assert_eq!(queue.control_len(), 0);
+            if let Some(ticket) = previous {
+                assert!(!queue.current(ticket));
+            }
+            if request_id % 2 == 1 {
+                assert!(queue.pop_read(false, false).is_none());
+                let job = queue.pop_read(true, false).unwrap();
+                assert!(
+                    matches!(job.command, WorkerCommand::FetchCharacterAvatarPack { request_id: n, .. } if n == request_id)
+                );
+                assert!(queue.pop_read(true, false).is_none());
+                queue.cancel_navigation_reads();
+                assert!(queue.current(job.ticket));
+                previous = Some(job.ticket);
+            }
+        }
+    }
+
+    #[test]
     fn release_check_survives_session_boundary_and_home_rows_stay_background() {
         let queue = CommandQueue::default();
         queue
-            .send(WorkerCommand::CheckLatestRelease { request_id: 1 })
+            .send(WorkerCommand::CheckLatestRelease {
+                request_id: 1,
+                channel: kattri_settings::UpdateChannel::Stable,
+            })
             .unwrap();
         queue
             .send(WorkerCommand::Disconnect {
@@ -1209,7 +1248,15 @@ mod photo_cancellation_tests {
             MEDIA_REQUESTS_READ_KEY,
             RELEASE_CHECK_KEY,
             STREAM_LAUNCH_KEY,
+            AVATAR_PACK_KEY,
+            XRAY_SUPPORT_KEY,
+            XRAY_TIMELINE_KEY,
         ]);
+        assert_eq!(
+            keys.len(),
+            6,
+            "independent reads must not cancel one another"
+        );
         for kind in [
             super::super::HomeCatalogKind::Libraries,
             super::super::HomeCatalogKind::Collections,
@@ -1242,19 +1289,31 @@ mod photo_cancellation_tests {
     fn release_checks_are_coalesced_reads_and_cancellation_finishes_request() {
         let queue = CommandQueue::default();
         queue
-            .send(WorkerCommand::CheckLatestRelease { request_id: 1 })
+            .send(WorkerCommand::CheckLatestRelease {
+                request_id: 1,
+                channel: kattri_settings::UpdateChannel::Stable,
+            })
             .expect("queue first release check");
         queue
-            .send(WorkerCommand::CheckLatestRelease { request_id: 2 })
+            .send(WorkerCommand::CheckLatestRelease {
+                request_id: 2,
+                channel: kattri_settings::UpdateChannel::Nightly,
+            })
             .expect("queue newer release check");
         let commands = queue.take_commands_for_test();
         assert_eq!(commands.len(), 1);
         assert!(matches!(
             commands.first(),
-            Some(WorkerCommand::CheckLatestRelease { request_id: 2 })
+            Some(WorkerCommand::CheckLatestRelease {
+                request_id: 2,
+                channel: kattri_settings::UpdateChannel::Nightly,
+            })
         ));
-        let cancelled =
-            WorkerCommand::CheckLatestRelease { request_id: 3 }.cancellation_event(false);
+        let cancelled = WorkerCommand::CheckLatestRelease {
+            request_id: 3,
+            channel: kattri_settings::UpdateChannel::Stable,
+        }
+        .cancellation_event(false);
         assert!(matches!(
             cancelled,
             Some(WorkerEvent::ReleaseCheckFinished { request_id: 3, .. })

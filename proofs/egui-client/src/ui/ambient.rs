@@ -182,7 +182,7 @@ fn transition_alpha(now: f64, changed_at: f64, reduced_motion: bool) -> f32 {
     if reduced_motion {
         1.0
     } else {
-        ((now - changed_at).max(0.0) as f32 / 0.3).clamp(0.0, 1.0)
+        ((now - changed_at).max(0.0) as f32 / 0.4).clamp(0.0, 1.0)
     }
 }
 
@@ -224,10 +224,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn crossfade_finishes_in_300_ms_and_reduced_motion_is_instant() {
+    fn crossfade_finishes_in_400_ms_and_reduced_motion_is_instant() {
         assert_eq!(transition_alpha(10.0, 10.0, false), 0.0);
-        assert_eq!(transition_alpha(10.15, 10.0, false), 0.5);
-        assert_eq!(transition_alpha(10.3, 10.0, false), 1.0);
+        assert_eq!(transition_alpha(10.2, 10.0, false), 0.5);
+        assert_eq!(transition_alpha(10.4, 10.0, false), 1.0);
         assert_eq!(transition_alpha(10.0, 10.0, true), 1.0);
     }
 

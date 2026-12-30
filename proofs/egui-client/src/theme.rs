@@ -285,14 +285,11 @@ fn palette_for_customization(preset: ThemePreset, custom: CustomTheme) -> Palett
 /// Open-licensed interface font.
 const UI_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter.ttf");
 
-/// Install Inter, egui's proportional font, and the small system fallbacks used for Arabic,
-/// Hebrew, Cyrillic and symbols. Large CJK font collections load lazily when server text needs
-/// them instead of retaining 20+ MiB at every startup.
+/// Discover missing glyphs where egui lays them out. Local files and typed text
+/// do not necessarily arrive in a server event. Share the OS font index, while
+/// each egui context retains its own glyph atlas and discovered faces.
 pub fn install_fonts(ctx: &egui::Context) {
-    install_fonts_with(ctx, false);
-}
-
-fn install_fonts_with(ctx: &egui::Context, include_large: bool) {
+    static SYSTEM: OnceLock<Arc<egui_system_font_provider::SystemFontProvider>> = OnceLock::new();
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "inter".to_owned(),
@@ -310,143 +307,10 @@ fn install_fonts_with(ctx: &egui::Context, include_large: bool) {
             proportional.push(fallback);
         }
     }
-    install_system_fallback_fonts(&mut fonts, false);
-    if include_large {
-        install_system_fallback_fonts(&mut fonts, true);
-    }
     ctx.set_fonts(fonts);
-}
-
-static LARGE_FALLBACKS_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the large CJK fallback set has been installed for this process.
-pub fn large_fallback_fonts_enabled() -> bool {
-    LARGE_FALLBACKS_ENABLED.load(Ordering::Acquire)
-}
-
-/// True when `text` contains script ranges normally covered by the large CJK font
-/// collections (Han, Hiragana, Katakana, Hangul, compatibility and extension blocks).
-pub fn needs_large_fallback(text: &str) -> bool {
-    text.chars().any(|character| {
-        matches!(
-            character as u32,
-            0x1100..=0x11FF
-                | 0x2E80..=0x2FFF
-                | 0x3000..=0x30FF
-                | 0x3100..=0x31FF
-                | 0x3200..=0x9FFF
-                | 0xA960..=0xA97F
-                | 0xAC00..=0xD7AF
-                | 0xF900..=0xFAFF
-                | 0xFE30..=0xFE4F
-                | 0xFF00..=0xFFEF
-                | 0x20000..=0x2FA1F
-        )
-    })
-}
-
-/// Retain the chosen large fallback fonts once, when the UI first displays CJK text.
-/// Reinstalling the font definitions resets egui's glyph atlas once; subsequent calls are no-ops.
-pub fn install_large_fallback_fonts(ctx: &egui::Context) -> bool {
-    if LARGE_FALLBACKS_ENABLED.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    install_fonts_with(ctx, true);
-    true
-}
-
-fn install_system_fallback_fonts(fonts: &mut egui::FontDefinitions, large: bool) {
-    for (key, font_data) in system_fallback_fonts(large) {
-        fonts.font_data.insert(key.clone(), Arc::clone(font_data));
-        // Latin/Arabic fonts must not crowd out CJK or symbol fallbacks, and monospace text
-        // needs the same fallback coverage as proportional text.
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            if let Some(fonts_in_family) = fonts.families.get_mut(&family)
-                && !fonts_in_family.contains(key)
-            {
-                fonts_in_family.push(key.clone());
-            }
-        }
-    }
-}
-
-fn system_fallback_fonts(large: bool) -> &'static Vec<(String, Arc<egui::FontData>)> {
-    static SMALL: OnceLock<Vec<(String, Arc<egui::FontData>)>> = OnceLock::new();
-    static LARGE: OnceLock<Vec<(String, Arc<egui::FontData>)>> = OnceLock::new();
-    if large {
-        LARGE.get_or_init(|| load_fallback_fonts(true))
-    } else {
-        SMALL.get_or_init(|| load_fallback_fonts(false))
-    }
-}
-
-fn load_fallback_fonts(large: bool) -> Vec<(String, Arc<egui::FontData>)> {
-    const MAX_FALLBACK_FONT_BYTES: u64 = 24 * 1024 * 1024;
-    /// Font collections above this size are treated as CJK/large fallbacks and loaded on demand.
-    const SMALL_FONT_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
-    const MAX_SMALL_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-    const MAX_LARGE_TOTAL_BYTES: u64 = 24 * 1024 * 1024;
-    #[cfg(target_os = "windows")]
-    let candidates: &[&str] = &[
-        r"C:\Windows\Fonts\tahoma.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\YuGothR.ttc",
-    ];
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/System/Library/Fonts/SFArabic.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    ];
-    #[cfg(target_os = "android")]
-    let candidates: &[&str] = &[
-        "/system/fonts/NotoSansArabic-Regular.ttf",
-        // Android 12+ ships NotoNaskhArabic rather than NotoSansArabic.
-        "/system/fonts/NotoNaskhArabic-Regular.ttf",
-        "/system/fonts/NotoSansCJK-Regular.ttc",
-        "/system/fonts/Roboto-Regular.ttf",
-    ];
-    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-    let candidates: &[&str] = &[
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    #[cfg(not(any(target_os = "windows", unix)))]
-    let candidates: &[&str] = &[];
-
-    let mut loaded = Vec::new();
-    let mut total_bytes = 0_u64;
-    let (total_limit, per_font_limit) = if large {
-        (MAX_LARGE_TOTAL_BYTES, MAX_FALLBACK_FONT_BYTES)
-    } else {
-        (MAX_SMALL_TOTAL_BYTES, SMALL_FONT_LIMIT_BYTES)
-    };
-    for (idx, path) in candidates.iter().enumerate() {
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() == 0
-            || meta.len() > per_font_limit
-            || total_bytes.saturating_add(meta.len()) > total_limit
-        {
-            continue;
-        }
-        if large != (meta.len() > SMALL_FONT_LIMIT_BYTES) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        total_bytes = total_bytes.saturating_add(meta.len());
-        loaded.push((
-            format!("sys_fallback_{idx}"),
-            Arc::new(egui::FontData::from_owned(bytes)),
-        ));
-    }
-    loaded
+    let provider =
+        SYSTEM.get_or_init(|| Arc::new(egui_system_font_provider::SystemFontProvider::new()));
+    ctx.set_font_providers(vec![provider.clone()]);
 }
 
 /// Apply the active profile's General settings, including its optional theme colors.

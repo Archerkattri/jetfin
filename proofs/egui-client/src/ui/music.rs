@@ -29,7 +29,7 @@ pub struct MusicQueueInput<'a> {
 /// User intent emitted by this presentation. The caller owns all effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MusicAction {
-    PlayNow { item_id: String },
+    PlayNow { queue_index: usize, item_id: String },
     PlayNext { item_id: String },
     AddToQueue { item_id: String },
     Remove { queue_index: usize, item_id: String },
@@ -158,7 +158,7 @@ pub fn show(ui: &mut egui::Ui, input: MusicQueueInput<'_>) -> MusicQueueResponse
         .id_salt("music_queue_tracks")
         .show(ui, |ui| {
             for (index, track) in input.ordered_tracks.iter().enumerate() {
-                let current = current_id == Some(track.id.as_str());
+                let current = input.queue.current_index() == Some(index);
                 let title = display_name(input.track_names, &track.id).to_owned();
                 let accessible_title = if current {
                     ui_text_args(ids::MUSIC_QUEUE_CURRENT_TRACK, &[("title", title.as_str())])
@@ -191,6 +191,7 @@ pub fn show(ui: &mut egui::Ui, input: MusicQueueInput<'_>) -> MusicQueueResponse
                             &format!("play:{index}"),
                             play,
                             MusicAction::PlayNow {
+                                queue_index: index,
                                 item_id: item_id.clone(),
                             },
                         );
@@ -498,6 +499,7 @@ mod tests {
             (
                 "Play now",
                 MusicAction::PlayNow {
+                    queue_index: 0,
                     item_id: "track-a".to_owned(),
                 },
             ),

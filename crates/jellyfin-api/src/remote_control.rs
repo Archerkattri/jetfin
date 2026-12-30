@@ -92,6 +92,8 @@ pub struct RemotePlayState {
     pub position_ticks: Option<i64>,
     pub is_paused: Option<bool>,
     pub can_seek: Option<bool>,
+    pub volume_level: Option<i32>,
+    pub is_muted: Option<bool>,
 }
 
 impl JellyfinClient {
@@ -182,6 +184,93 @@ impl JellyfinClient {
             Some(position),
         )
         .await
+    }
+
+    /// Stop playback on another session (`POST /Sessions/{id}/Playing/Stop`).
+    pub async fn remote_stop(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+    ) -> Result<(), ApiError> {
+        self.send_playstate(session, target_session_id, PlaystateCommand::Stop, None)
+            .await
+    }
+
+    /// Skip to the next item on another session (`POST /Sessions/{id}/Playing/NextTrack`).
+    pub async fn remote_next_track(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+    ) -> Result<(), ApiError> {
+        self.send_playstate(
+            session,
+            target_session_id,
+            PlaystateCommand::NextTrack,
+            None,
+        )
+        .await
+    }
+
+    /// Skip to the previous item on another session (`POST /Sessions/{id}/Playing/PreviousTrack`).
+    pub async fn remote_previous_track(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+    ) -> Result<(), ApiError> {
+        self.send_playstate(
+            session,
+            target_session_id,
+            PlaystateCommand::PreviousTrack,
+            None,
+        )
+        .await
+    }
+
+    /// Set volume (0..=100) on another session (`POST /Sessions/{id}/Command`).
+    pub async fn remote_set_volume(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+        volume: u8,
+    ) -> Result<(), ApiError> {
+        validate_remote_target(session, target_session_id)?;
+        let url = self.endpoint(&["Sessions", target_session_id, "Command"]);
+        let body = serde_json::json!({
+            "Name": "SetVolume",
+            "Arguments": { "Volume": volume.min(100).to_string() },
+        });
+        let request = self.http.request(Method::POST, url).json(&body);
+        let request = self.add_metadata(request, Some(session.access_token.as_str()));
+        let response = request.send().await.map_err(crate::transport_error)?;
+        command_status(response)
+    }
+
+    /// Toggle mute on another session (`POST /Sessions/{id}/Command`).
+    pub async fn remote_toggle_mute(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+    ) -> Result<(), ApiError> {
+        validate_remote_target(session, target_session_id)?;
+        let url = self.endpoint(&["Sessions", target_session_id, "Command"]);
+        let body = serde_json::json!({ "Name": "ToggleMute" });
+        let request = self.http.request(Method::POST, url).json(&body);
+        let request = self.add_metadata(request, Some(session.access_token.as_str()));
+        let response = request.send().await.map_err(crate::transport_error)?;
+        command_status(response)
+    }
+
+    /// Display a short on-screen message on another session (`POST /Sessions/{id}/Message`).
+    pub async fn remote_send_message(
+        &self,
+        session: &Session,
+        target_session_id: &str,
+        header: &str,
+        text: &str,
+    ) -> Result<(), ApiError> {
+        validate_remote_target(session, target_session_id)?;
+        self.send_session_message(session, target_session_id, header, text)
+            .await
     }
 
     async fn send_playstate(

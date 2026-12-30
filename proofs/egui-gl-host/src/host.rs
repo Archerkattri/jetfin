@@ -1103,13 +1103,17 @@ impl<'session> GlHost<'session> {
         );
         // The picker closes this window once the replacement process has started. egui-winit
         // reports that request as a viewport input event, not as a window event.
-        if self.kattri_app.take_quit_for_update()
+        let quit_for_update = self.kattri_app.take_quit_for_update();
+        if quit_for_update
             || input
                 .viewport()
                 .events
                 .iter()
                 .any(|event| matches!(event, egui::ViewportEvent::Close))
         {
+            if quit_for_update {
+                self.save_window_geometry(event_loop);
+            }
             self.begin_close();
             if self.advance_close() {
                 event_loop.exit();
@@ -1351,10 +1355,24 @@ impl<'session> GlHost<'session> {
         let video_target_size = self.video_target.as_ref().map(VideoTarget::size);
         let video_texture_id = self.video_texture_id;
         let blur_texture_id = self.blur_texture_id;
-        let playback_status = self.mpv.delivery_label().map_or_else(
+        let syncplay_health = self.sync_play_bridge.health_label(
+            self.mpv.is_buffering_paused(),
+            self.mpv
+                .controls_snapshot()
+                .duration_seconds
+                .filter(|secs| secs.is_finite() && *secs > 0.0)
+                .map(|secs| (secs * 1000.0).round() as i64),
+            None,
+            None,
+        );
+        let mut playback_status = self.mpv.delivery_label().map_or_else(
             || self.mpv.status().to_owned(),
             |delivery| format!("{} · Jellyfin: {delivery}", self.mpv.status()),
         );
+        if let Some(health) = syncplay_health.as_deref() {
+            playback_status.push_str(" · ");
+            playback_status.push_str(health);
+        }
         let capability_warning = self
             .mpv
             .capability_warning()
@@ -1524,6 +1542,9 @@ impl<'session> GlHost<'session> {
             .kattri_app
             .playback_report_feedback()
             .map(str::to_owned);
+        let playback_verification = self
+            .mpv
+            .playback_verification(self.kattri_app.predicted_play_method_for_playing());
         let runtime_diagnostics = media_info_panel::RuntimeDiagnostics {
             status: &playback_status,
             capability_warning: self
@@ -1532,6 +1553,12 @@ impl<'session> GlHost<'session> {
                 .or(capability_warning.as_deref()),
             report_feedback: playback_report_feedback.as_deref(),
             delivery_method: self.mpv.delivery_label(),
+            delivery_verification: playback_verification
+                .as_ref()
+                .map(|v| v.delivery_summary.as_str()),
+            decoder_verification: playback_verification
+                .as_ref()
+                .map(|v| v.decoder_summary.as_str()),
             fbo_width: self.video_target.as_ref().map(|target| target.size()[0]),
             fbo_height: self.video_target.as_ref().map(|target| target.size()[1]),
         };
@@ -2312,6 +2339,7 @@ impl<'session> GlHost<'session> {
                 self.xray.clear_timeline();
             }
             let series_id = playback.series_id().map(str::to_owned);
+            let direct_file_bytes = playback.direct_file_bytes();
             let default_embedded_subtitle_ordinal = playback.default_embedded_subtitle_ordinal();
             let external_subtitles = playback.take_external_subtitles();
             let replacement_subtitle_stream_index = subtitle_replacement
@@ -2341,6 +2369,7 @@ impl<'session> GlHost<'session> {
                         report_metadata,
                         resume_position_ticks,
                         RelayLoadOptions {
+                            direct_file_bytes,
                             generation: self.kattri_app.playback_start_generation(),
                             preserve_paused,
                             preserve_report: quality_replacement,
@@ -3740,6 +3769,7 @@ fn osd_controls(
     // Reads happen before the skipper takes a mutable borrow of the host for the draw.
     let subtitle_selected = mpv.subtitle_track_selected();
     let subtitle_delay_seconds = mpv.subtitle_delay_seconds();
+    let drift_state = mpv.drift_ui_state();
     let (sync_feedback_text, sync_feedback_tone) = {
         let (msg, tone) = mpv.sync_feedback().display();
         (msg.to_owned(), tone)
@@ -3755,6 +3785,9 @@ fn osd_controls(
     let mut sync_marker = None;
     let mut delay_nudge: Option<f64> = None;
     let mut reset_delay = false;
+    let mut record_drift_anchor = false;
+    let mut commit_drift = false;
+    let mut revert_drift = false;
     // Live TV has no item subtitles to search for.
     let subtitle_search_available =
         kattri_app.can_manage_subtitles() && playing_item_id.is_some() && !live_stream_active;
@@ -3804,7 +3837,13 @@ fn osd_controls(
             }
             let delay_text = subtitle_delay_seconds.map_or_else(
                 || "Delay: --".to_owned(),
-                |secs| format!("Delay: {secs:+.2}s"),
+                |secs| {
+                    if (drift_state.speed - 1.0).abs() > 0.0004 {
+                        format!("Delay: {secs:+.2}s · Speed: {:.4}x", drift_state.speed)
+                    } else {
+                        format!("Delay: {secs:+.2}s")
+                    }
+                },
             );
             ui.label(
                 egui::RichText::new(delay_text)
@@ -3878,6 +3917,54 @@ fn osd_controls(
                     reset_delay = true;
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(preview) = drift_state.preview_text.as_deref() {
+                    ui.label(
+                        egui::RichText::new(preview)
+                            .size(11.5)
+                            .color(palette.accent),
+                    );
+                    if player_controls::overlay_button_styled(
+                        ui,
+                        "Apply drift",
+                        true,
+                        subtitle_selected,
+                        osd.opacity,
+                    )
+                    .clicked()
+                    {
+                        commit_drift = true;
+                    }
+                    if player_controls::overlay_button_styled(
+                        ui,
+                        "Revert",
+                        false,
+                        subtitle_selected,
+                        osd.opacity,
+                    )
+                    .clicked()
+                    {
+                        revert_drift = true;
+                    }
+                } else {
+                    let anchor_label = if drift_state.has_first_anchor {
+                        "Drift anchor 2"
+                    } else {
+                        "Drift anchor 1"
+                    };
+                    if player_controls::overlay_button_styled(
+                        ui,
+                        anchor_label,
+                        false,
+                        subtitle_selected,
+                        osd.opacity,
+                    )
+                    .clicked()
+                    {
+                        record_drift_anchor = true;
+                    }
+                }
+            });
             if subtitle_search_available
                 && player_controls::overlay_button_styled(
                     ui,
@@ -3911,6 +3998,15 @@ fn osd_controls(
     }
     if reset_delay {
         mpv.reset_subtitle_delay();
+    }
+    if record_drift_anchor {
+        mpv.record_drift_anchor();
+    }
+    if commit_drift {
+        mpv.commit_drift_preview();
+    }
+    if revert_drift {
+        mpv.revert_drift_preview();
     }
     if search_subtitles && let Some(item_id) = playing_item_id.as_deref() {
         kattri_app.open_subtitle_search(item_id, true);
@@ -6275,6 +6371,8 @@ mod tests {
             capability_warning: Some("Synthetic capability warning"),
             report_feedback: None,
             delivery_method: None,
+            delivery_verification: None,
+            decoder_verification: None,
             fbo_width: None,
             fbo_height: None,
         };

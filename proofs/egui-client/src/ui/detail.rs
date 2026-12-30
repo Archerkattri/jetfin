@@ -94,6 +94,10 @@ pub struct DetailPanel {
     logo: Option<egui::load::SizedTexture>,
     /// Viewer height preference for the header backdrop, 45-100% of the shipped height.
     backdrop_height_percent: LayoutHeightPercent,
+    /// Hide plot summaries on unwatched episodes until watched or explicitly revealed.
+    hide_unwatched_spoilers: bool,
+    /// Item ID whose hidden episode summary the viewer explicitly revealed in this view.
+    revealed_spoiler_item_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -114,6 +118,11 @@ impl DetailPanel {
     /// Set the header backdrop height preference, 45-100% of the shipped responsive height.
     pub fn set_backdrop_height_percent(&mut self, percent: LayoutHeightPercent) {
         self.backdrop_height_percent = percent;
+    }
+
+    /// Hide plot summaries on unwatched episodes until watched or explicitly revealed.
+    pub fn set_hide_unwatched_spoilers(&mut self, hide: bool) {
+        self.hide_unwatched_spoilers = hide;
     }
 
     /// Returns and clears any chapter seek requested by clicking a chapter card.
@@ -390,15 +399,41 @@ impl DetailPanel {
             });
         }
 
-        if let Some(overview) = item
-            .overview
-            .as_deref()
-            .map(str::trim)
-            .filter(|overview| !overview.is_empty())
-        {
+        let is_episode = item.item_type.as_deref() == Some("Episode");
+        let is_played = item
+            .user_data
+            .as_ref()
+            .and_then(|data| data.played)
+            .unwrap_or(false);
+        let spoiler_revealed = self.revealed_spoiler_item_id.as_deref() == Some(item.id.as_str());
+        let hide_spoiler = self.hide_unwatched_spoilers && !spoiler_revealed;
+        if let Some(overview) = kattri_client_core::discovery_insights::spoiler_safe_overview(
+            item.overview.as_deref(),
+            is_episode,
+            is_played,
+            hide_spoiler,
+        ) {
             ui.scope(|ui| {
                 ui.set_max_width(width.min(860.0));
-                self.show_overview_for(ui, &item.id, overview);
+                if hide_spoiler && is_episode && !is_played {
+                    ui.add_space(14.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(ui_text(ids::DISCOVERY_SPOILER_HIDDEN))
+                                .italics()
+                                .size(OVERVIEW_FONT_SIZE)
+                                .color(colors.muted),
+                        );
+                        if ui
+                            .small_button(ui_text(ids::DISCOVERY_REVEAL_SUMMARY))
+                            .clicked()
+                        {
+                            self.revealed_spoiler_item_id = Some(item.id.clone());
+                        }
+                    });
+                } else {
+                    self.show_overview_for(ui, &item.id, &overview);
+                }
             });
         }
         let person_id = show_crew_credits(ui, item, width);
@@ -877,7 +912,24 @@ fn metadata_labels(item: &BaseItemDto) -> Vec<String> {
         .user_data
         .as_ref()
         .and_then(|user_data| user_data.playback_position_ticks);
-    if let Some(ends_at) = format_ends_at(item.run_time_ticks, position_ticks) {
+    let show_ends_at = !matches!(
+        item.item_type.as_deref(),
+        Some(
+            "Series"
+                | "Season"
+                | "BoxSet"
+                | "MusicAlbum"
+                | "MusicArtist"
+                | "Playlist"
+                | "Folder"
+                | "CollectionFolder"
+                | "Person"
+                | "Book"
+                | "Photo"
+                | "PhotoAlbum"
+        )
+    );
+    if show_ends_at && let Some(ends_at) = format_ends_at(item.run_time_ticks, position_ticks) {
         labels.push(ends_at);
     }
     labels
@@ -1174,6 +1226,41 @@ mod tests {
         }))
         .expect("fixture parses");
         assert!(metadata_labels(&unrated).is_empty());
+    }
+
+    #[test]
+    fn metadata_omits_ends_at_for_series_and_containers() {
+        let series: BaseItemDto = serde_json::from_value(json!({
+            "Id": "series-1",
+            "Name": "Example Series",
+            "Type": "Series",
+            "ProductionYear": 2026,
+            "RunTimeTicks": 27_000_000_000i64
+        }))
+        .expect("series fixture parses");
+        let series_labels = metadata_labels(&series);
+        assert!(
+            !series_labels
+                .iter()
+                .any(|label| label.starts_with("Ends at")),
+            "Series should not show Ends at: {series_labels:?}"
+        );
+
+        let movie: BaseItemDto = serde_json::from_value(json!({
+            "Id": "movie-1",
+            "Name": "Example Movie",
+            "Type": "Movie",
+            "ProductionYear": 2026,
+            "RunTimeTicks": 54_000_000_000i64
+        }))
+        .expect("movie fixture parses");
+        let movie_labels = metadata_labels(&movie);
+        assert!(
+            movie_labels
+                .iter()
+                .any(|label| label.starts_with("Ends at")),
+            "Movie should keep Ends at: {movie_labels:?}"
+        );
     }
 
     #[test]

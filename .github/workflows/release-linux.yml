@@ -463,6 +463,53 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Linux ARM64 Debian package for 64-bit Raspberry Pi OS (Pi 4/5), Debian 13+ arm64,
+  # and Ubuntu 24.04+ arm64. Depends on system libmpv2 so Raspberry Pi uses its native
+  # hardware-accelerated V4L2/DRM-PRIME libmpv build.
+  deb-arm64:
+    name: deb (arm64 / Raspberry Pi)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install pinned Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+
+      - name: Install build and packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libudev-dev dpkg-dev file
+
+      - name: Build release binary (arm64)
+        run: cargo build --release --locked -p egui-gl-host-proof --bin jellyfin-kattri
+
+      - name: Build arm64 deb package
+        env:
+          KATTRI_RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$KATTRI_RELEASE_VERSION" != "" && "$KATTRI_RELEASE_VERSION" != "v$VERSION" ]]; then
+            echo "error: tag $KATTRI_RELEASE_VERSION does not match workspace version $VERSION" >&2
+            exit 1
+          fi
+          DEB_VERSION="${VERSION//-/\~}"
+          bash packaging/linux/deb/build-arm64-deb.sh "$VERSION" target/release/jellyfin-kattri dist/linux-arm64
+          dpkg-deb --info "dist/linux-arm64/kattri_${DEB_VERSION}-1_arm64.deb"
+          file target/release/jellyfin-kattri
+
+      - name: Upload arm64 deb
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kattri-linux-arm64-deb
+          path: |
+            dist/linux-arm64/kattri_*_arm64.deb
+            dist/linux-arm64/kattri_*_arm64.deb.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   # Flatpak bundle (M5-10). It builds offline from Cargo.lock: flatpak-cargo-generator writes
   # cargo-sources.json next to the manifest, then flatpak-builder installs the pinned runtime
   # and SDK from Flathub and builds with the Rust release pinned in the manifest.

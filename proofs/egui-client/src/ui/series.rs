@@ -15,6 +15,7 @@ const TICKS_PER_MINUTE: i64 = 10_000_000 * 60;
 #[derive(Debug, Default)]
 pub struct SeriesPresentation {
     selected_season_id: Option<String>,
+    hide_unwatched_spoilers: bool,
 }
 
 /// User-visible result of drawing the series presentation.
@@ -38,6 +39,11 @@ pub struct EpisodePageState {
 }
 
 impl SeriesPresentation {
+    /// Hide plot summaries for unwatched episodes in the season list.
+    pub fn set_hide_unwatched_spoilers(&mut self, hide: bool) {
+        self.hide_unwatched_spoilers = hide;
+    }
+
     /// Draws season tabs and the episodes belonging to the selected season.
     pub fn show(
         &mut self,
@@ -127,7 +133,12 @@ impl SeriesPresentation {
             } else {
                 ui.add_space(4.0);
                 for episode in matching_episodes {
-                    match episode_row(ui, episode, thumbnails.get(&episode.id)) {
+                    match episode_row(
+                        ui,
+                        episode,
+                        thumbnails.get(&episode.id),
+                        self.hide_unwatched_spoilers,
+                    ) {
                         Some(EpisodeRowAction::Play) => {
                             activated_episode_id = Some(episode.id.clone());
                         }
@@ -248,6 +259,7 @@ fn episode_row(
     ui: &mut Ui,
     episode: &BaseItemDto,
     thumbnail: Option<&egui::TextureHandle>,
+    hide_unwatched_spoilers: bool,
 ) -> Option<EpisodeRowAction> {
     let colors = crate::theme::active_palette();
     let thumb_radius = crate::theme::corner_radius(crate::theme::RADIUS_CONTROL);
@@ -371,18 +383,22 @@ fn episode_row(
                                 }
                             });
                         });
-                        if let Some(overview) = episode
-                            .overview
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|overview| !overview.is_empty())
+                        let played = is_played(episode);
+                        if let Some(overview) =
+                            kattri_client_core::discovery_insights::spoiler_safe_overview(
+                                episode.overview.as_deref(),
+                                true,
+                                played,
+                                hide_unwatched_spoilers,
+                            )
                         {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(overview).size(12.5).color(colors.muted),
-                                )
-                                .truncate(),
-                            );
+                            let mut text = if hide_unwatched_spoilers && !played {
+                                RichText::new(ui_text(ids::DISCOVERY_SPOILER_HIDDEN)).italics()
+                            } else {
+                                RichText::new(overview)
+                            };
+                            text = text.size(12.5).color(colors.muted);
+                            ui.add(egui::Label::new(text).truncate());
                         }
                     });
                 });
@@ -667,6 +683,72 @@ mod tests {
         assert_eq!(
             format_runtime(Some(65 * TICKS_PER_MINUTE)),
             Some("1h 5m".into())
+        );
+    }
+
+    #[test]
+    fn unwatched_episode_overview_is_hidden_when_spoiler_guard_enabled() {
+        let season: BaseItemDto = serde_json::from_value(json!({
+            "Id": "s1", "Name": "Season 1", "Type": "Season", "IndexNumber": 1
+        }))
+        .expect("valid season fixture");
+        let unwatched: BaseItemDto = serde_json::from_value(json!({
+            "Id": "e1",
+            "Name": "Finale",
+            "Type": "Episode",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 1,
+            "Overview": "Secret ending twist revealed here.",
+            "UserData": { "Played": false }
+        }))
+        .expect("valid unwatched episode fixture");
+        let watched: BaseItemDto = serde_json::from_value(json!({
+            "Id": "e2",
+            "Name": "Pilot",
+            "Type": "Episode",
+            "ParentIndexNumber": 1,
+            "IndexNumber": 2,
+            "Overview": "Opening pilot summary.",
+            "UserData": { "Played": true }
+        }))
+        .expect("valid watched episode fixture");
+
+        let episodes = [unwatched, watched];
+        let mut component = SeriesPresentation::default();
+        component.set_hide_unwatched_spoilers(true);
+        let context = egui::Context::default();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                component.show(
+                    ui,
+                    std::slice::from_ref(&season),
+                    &episodes,
+                    &std::collections::HashMap::new(),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let labels = text_shapes(&output);
+        assert!(
+            !labels.iter().any(|l| l.contains("Secret ending twist")),
+            "unwatched episode spoiler should be hidden: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Plot summary hidden until watched")),
+            "spoiler placeholder should appear: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("Opening pilot summary")),
+            "watched episode overview should remain visible: {labels:?}"
         );
     }
 }

@@ -278,7 +278,7 @@ impl TvKeyboard {
                                 .truncate(),
                             );
                         });
-                        let selected_fg = contrast_text(colors.accent);
+                        let selected_fg = jellyfin_egui_client::readable_on(colors.accent);
                         for i in 0..=KEYS.len() {
                             ui.horizontal(|ui| {
                                 for (j, label) in (*self.row(i)).into_iter().enumerate() {
@@ -311,16 +311,6 @@ impl TvKeyboard {
                 frame_response.response.rect
             })
             .inner
-    }
-}
-
-#[cfg(any(target_os = "android", test))]
-fn contrast_text(bg: egui::Color32) -> egui::Color32 {
-    let luma = (u32::from(bg.r()) * 299 + u32::from(bg.g()) * 587 + u32::from(bg.b()) * 114) / 1000;
-    if luma > 140 {
-        egui::Color32::BLACK
-    } else {
-        egui::Color32::WHITE
     }
 }
 
@@ -381,13 +371,16 @@ mod tests {
 
     #[test]
     fn contrast_text_handles_bright_surfaces_without_overflow() {
-        assert_eq!(contrast_text(egui::Color32::WHITE), egui::Color32::BLACK);
         assert_eq!(
-            contrast_text(egui::Color32::from_rgb(0xF5, 0xF7, 0xFA)),
+            jellyfin_egui_client::readable_on(egui::Color32::WHITE),
             egui::Color32::BLACK
         );
         assert_eq!(
-            contrast_text(egui::Color32::from_rgb(0x9A, 0x12, 0x18)),
+            jellyfin_egui_client::readable_on(egui::Color32::from_rgb(0xF5, 0xF7, 0xFA)),
+            egui::Color32::BLACK
+        );
+        assert_eq!(
+            jellyfin_egui_client::readable_on(egui::Color32::from_rgb(0x9A, 0x12, 0x18)),
             egui::Color32::WHITE
         );
     }

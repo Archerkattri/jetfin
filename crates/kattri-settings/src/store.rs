@@ -684,6 +684,14 @@ mod tests {
                 subtitle_language: Some("eng".to_owned()),
                 subtitle_title: Some("English".to_owned()),
                 subtitle_disabled: false,
+                audio_roles: crate::schema::TrackAccessibility {
+                    visual_impaired: true,
+                    ..Default::default()
+                },
+                subtitle_roles: crate::schema::TrackAccessibility {
+                    hearing_impaired: true,
+                    ..Default::default()
+                },
             },
             SeriesLanguageSetting {
                 series_id: "1123456789abcdef0123456789abcdef".to_owned(),

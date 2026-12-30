@@ -4,7 +4,7 @@ use crate::theme::{self, Palette};
 use egui::{Align2, Color32, FontId, Rect, Response, RichText, Stroke, Ui, pos2, vec2};
 use kattri_i18n::ids;
 
-pub(super) fn footer(root: &mut Ui, colors: Palette) {
+pub(super) fn footer(root: &mut Ui, colors: Palette, app: &mut crate::app::KattriApp) {
     egui::Panel::bottom("connect-footer")
         .exact_size(64.0)
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
@@ -24,6 +24,25 @@ pub(super) fn footer(root: &mut Ui, colors: Palette) {
                     .clicked()
                 {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                // Let viewers choose their language before entering a server.
+                let mut locale = app.settings.settings().general.interface_locale().clone();
+                super::settings::choice(
+                    ui,
+                    ui_text(ids::SETTINGS_GENERAL_LANGUAGE),
+                    "connect_language",
+                    &mut locale,
+                    &super::settings::language_options(),
+                );
+                if &locale != app.settings.settings().general.interface_locale() {
+                    let before = app.settings.settings().clone();
+                    super::install_locale(locale.as_str());
+                    app.settings
+                        .settings_mut()
+                        .general
+                        .set_interface_locale(locale);
+                    app.settings.save_if_changed(&before);
+                    ui.ctx().request_repaint();
                 }
             });
         });
@@ -66,12 +85,50 @@ pub(super) fn primary(ui: &mut Ui, colors: Palette, label: &str) -> Response {
     response
 }
 
-pub(super) fn saved_server(ui: &mut Ui, colors: Palette, name: &str, url: &str) -> Response {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SavedServerAction {
+    None,
+    Connect,
+    Remove,
+}
+
+pub(super) fn saved_server(
+    ui: &mut Ui,
+    colors: Palette,
+    name: &str,
+    url: &str,
+) -> SavedServerAction {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), egui::Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 64.0), egui::Sense::hover());
+    let remove_size = 28.0;
+    let remove_center = pos2(
+        direction::end_x(rect, 12.0 + remove_size * 0.5),
+        rect.center().y,
+    );
+    let remove_rect = Rect::from_center_size(remove_center, vec2(remove_size, remove_size));
+    let remove_id = ui.scope_id().with(("saved_server_remove", url));
+    let remove_response = ui
+        .interact(remove_rect, remove_id, egui::Sense::click())
+        .on_hover_text("Remove saved server");
+    remove_response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Remove saved server {name}"),
+        )
+    });
+
+    let connect_rect = if direction::is_rtl() {
+        Rect::from_min_max(pos2(remove_rect.right() + 6.0, rect.top()), rect.max)
+    } else {
+        Rect::from_min_max(rect.min, pos2(remove_rect.left() - 6.0, rect.bottom()))
+    };
+    let connect_id = ui.scope_id().with(("saved_server_connect", url));
+    let response = ui.interact(connect_rect, connect_id, egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}  {url}"))
     });
+
     let painter = ui.painter_at(rect);
     let hover = response.hovered() || response.has_focus();
     painter.rect_filled(rect, 11, if hover { colors.hover } else { colors.inset() });
@@ -92,10 +149,10 @@ pub(super) fn saved_server(ui: &mut Ui, colors: Palette, name: &str, url: &str) 
         .size()
         .x
         + 24.0;
-    let mut text_width = width - 30.0;
+    let mut text_width = width - 30.0 - remove_size - 10.0;
     if text_width > button_width + 128.0 {
         let center = pos2(
-            direction::end_x(rect, 14.0 + button_width * 0.5),
+            direction::end_x(rect, 12.0 + remove_size + 8.0 + button_width * 0.5),
             rect.center().y,
         );
         let button = Rect::from_center_size(center, vec2(button_width, 30.0));
@@ -104,6 +161,42 @@ pub(super) fn saved_server(ui: &mut Ui, colors: Palette, name: &str, url: &str) 
         painter.text(center, Align2::CENTER_CENTER, action, font, colors.text);
         text_width -= button_width + 12.0;
     }
+
+    // Minimal subtle remove button at the trailing edge.
+    let remove_hot = remove_response.hovered() || remove_response.has_focus();
+    if remove_hot {
+        painter.rect_filled(remove_rect, 7, colors.danger.gamma_multiply(0.18));
+    }
+    if remove_response.has_focus() {
+        painter.rect_stroke(
+            remove_rect,
+            7,
+            Stroke::new(1.5, colors.focus),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let cross_color = if remove_hot {
+        colors.danger
+    } else {
+        colors.muted.gamma_multiply(0.75)
+    };
+    let half = 4.5;
+    let cross_stroke = Stroke::new(1.6, cross_color);
+    painter.line_segment(
+        [
+            remove_center + vec2(-half, -half),
+            remove_center + vec2(half, half),
+        ],
+        cross_stroke,
+    );
+    painter.line_segment(
+        [
+            remove_center + vec2(-half, half),
+            remove_center + vec2(half, -half),
+        ],
+        cross_stroke,
+    );
+
     let x = direction::start_box_left(rect, 15.0, text_width);
     for (text, size, color, offset) in [
         (name, 16.0, colors.text, -10.0),
@@ -128,7 +221,13 @@ pub(super) fn saved_server(ui: &mut Ui, colors: Palette, name: &str, url: &str) 
             color,
         );
     }
-    response
+    if remove_response.clicked() {
+        SavedServerAction::Remove
+    } else if response.clicked() {
+        SavedServerAction::Connect
+    } else {
+        SavedServerAction::None
+    }
 }
 
 pub(super) fn address(ui: &mut Ui, colors: Palette, address: &mut String, height: f32) -> Response {

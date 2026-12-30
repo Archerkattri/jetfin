@@ -71,8 +71,8 @@ jobs:
           } else {
             $version = $workspaceVersion
           }
-          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-            throw "Tag '$env:KATTRI_TAG' does not give a numeric version (expected vX.Y.Z)."
+          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$env:KATTRI_TAG' does not give a valid SemVer version (expected vX.Y.Z or vX.Y.Z-prerelease)."
           }
           "KATTRI_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 

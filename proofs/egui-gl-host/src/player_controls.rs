@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use egui::accesskit::{Action, ActionData};
 use egui::{Color32, RichText, Role, Sense, WidgetInfo};
+use jellyfin_egui_client::PlayerLabel;
 use kattri_client_core::controls::PlaybackSpeed;
 use kattri_client_core::segments::{
     SegmentError, SegmentKind, SegmentSkipper, SkipDecision, SkipSettings,
@@ -677,10 +678,10 @@ impl PlaybackPopover {
     fn label(self) -> &'static str {
         match self {
             Self::Speed => "Speed",
-            Self::Audio => "Audio",
-            Self::Subtitles => "Subtitles",
-            Self::Video => "Video",
-            Self::Playback => "More",
+            Self::Audio => PlayerLabel::Audio.text(),
+            Self::Subtitles => PlayerLabel::Subtitles.text(),
+            Self::Video => PlayerLabel::Video.text(),
+            Self::Playback => PlayerLabel::More.text(),
         }
     }
 }
@@ -1089,8 +1090,9 @@ pub fn draw_center_play(
                 faded(Color32::WHITE, opacity),
             );
             focus_ring(ui, &response, egui::CornerRadius::same(42), opacity);
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Play"));
-            clicked = response.on_hover_text("Play").clicked();
+            let label = PlayerLabel::Play.text();
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+            clicked = response.on_hover_text(label).clicked();
         });
     clicked
 }
@@ -2024,7 +2026,7 @@ fn audio_popover_contents(
     opening: bool,
     opacity: f32,
 ) -> Option<PlayerControlAction> {
-    settings_heading(ui, "Audio", opacity);
+    settings_heading(ui, PlayerLabel::Audio.text(), opacity);
     let restore = settings_row(
         ui,
         "Restore sound on default device",
@@ -2081,7 +2083,7 @@ fn subtitles_popover_contents(
     opacity: f32,
     extra: Option<impl FnOnce(&mut egui::Ui)>,
 ) -> Option<PlayerControlAction> {
-    settings_heading(ui, "Subtitle track", opacity);
+    settings_heading(ui, PlayerLabel::Subtitles.text(), opacity);
     let mut chosen = None;
     let mut first_row = true;
     if let Some(tracks) = view.burn_in_subtitle_tracks {
@@ -2139,7 +2141,7 @@ fn subtitles_popover_contents(
         settings_heading(ui, "Secondary subtitles", opacity);
         if settings_row(
             ui,
-            "Off",
+            PlayerLabel::Off.text(),
             secondary_choice_selected(view.secondary_selected, None),
             true,
             opacity,
@@ -3270,8 +3272,8 @@ fn format_time(time: Duration) -> String {
 
 fn transport_icon(paused: Option<bool>) -> (OsdIcon, &'static str) {
     match paused {
-        Some(true) => (OsdIcon::Play, "Play"),
-        Some(false) => (OsdIcon::Pause, "Pause"),
+        Some(true) => (OsdIcon::Play, PlayerLabel::Play.text()),
+        Some(false) => (OsdIcon::Pause, PlayerLabel::Pause.text()),
         None => (OsdIcon::Play, "Playback state unavailable"),
     }
 }

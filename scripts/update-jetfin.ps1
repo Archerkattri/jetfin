@@ -1,5 +1,7 @@
 param(
     [string]$Version = "",
+    [ValidateSet("stable", "nightly")]
+    [string]$Channel = "stable",
     [switch]$DryRun
 )
 
@@ -10,12 +12,18 @@ $headers = @{ "User-Agent" = "Jetfin-Update" }
 if ($Version) {
     $tag = $Version.TrimStart("v")
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/v$tag" -Headers $headers
+} elseif ($Channel -eq "nightly") {
+    $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=20" -Headers $headers
+    $release = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
+    if (-not $release) {
+        throw "No published release found for the nightly channel."
+    }
 } else {
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers $headers
 }
 
-if ($release.draft -or $release.prerelease) {
-    throw "Refusing to update to a draft or prerelease build."
+if ($release.draft -or ($Channel -eq "stable" -and $release.prerelease)) {
+    throw "Refusing to update to a draft or prerelease build on the stable channel. Pass -Channel nightly to opt in."
 }
 
 $version = $release.tag_name.TrimStart("v")

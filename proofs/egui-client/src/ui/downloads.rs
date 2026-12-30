@@ -11,6 +11,7 @@ use egui::{RichText, Ui};
 #[cfg(test)]
 use kattri_client_core::downloads::DownloadTransitionError;
 use kattri_client_core::downloads::{DownloadJob, DownloadState};
+use kattri_downloads::manager::OfflineReadiness;
 use kattri_downloads::messages::Notice;
 use kattri_i18n::ids;
 
@@ -28,8 +29,17 @@ const SIGN_OUT_HINT: &str = "Sign out to play this download";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadAction {
     Play,
+    Verify,
     Pause,
     Resume,
+}
+
+/// On-demand full SHA-256 verification state for one committed download row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VerifyStatus<'a> {
+    Checking,
+    Verified,
+    Failed(&'a str),
 }
 
 /// The saved owner of the row a control belongs to. Owned, because an intent outlives the row.
@@ -68,6 +78,10 @@ pub(crate) struct DownloadRow<'a> {
     /// True while a transfer thread owns the job.
     pub running: bool,
     pub notice: Option<Notice>,
+    /// Pre-departure readiness check for offline playback.
+    pub readiness: OfflineReadiness,
+    /// On-demand local SHA-256 check state triggered by "Verify offline file".
+    pub verify_status: Option<VerifyStatus<'a>>,
     /// Exact failure text, shown when a job is in `Failed`.
     pub failure: Option<&'static str>,
 }
@@ -165,8 +179,8 @@ pub(crate) fn apply_action(
     action: DownloadAction,
 ) -> Result<(), DownloadTransitionError> {
     match action {
-        // Play hands the file to the player; it does not change the job.
-        DownloadAction::Play => Ok(()),
+        // Play and Verify inspect the file without changing the job.
+        DownloadAction::Play | DownloadAction::Verify => Ok(()),
         DownloadAction::Pause => job.pause(),
         DownloadAction::Resume => match job.snapshot().state {
             DownloadState::Queued => Ok(()),
@@ -210,6 +224,89 @@ pub(crate) fn play_hint(
     }
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
+}
+
+/// Human-readable pre-departure readiness line for one download row.
+pub(crate) fn readiness_label(
+    readiness: OfflineReadiness,
+    job: &DownloadJob,
+) -> Option<(String, bool)> {
+    match readiness {
+        OfflineReadiness::ReadyVerified { bytes } => Some((
+            format!("Ready offline · Verified · {}", format_bytes(bytes)),
+            false,
+        )),
+        OfflineReadiness::ReadyLocalOnly { bytes } => Some((
+            format!("Ready offline · Local file · {}", format_bytes(bytes)),
+            false,
+        )),
+        OfflineReadiness::MissingOnDisk => Some((
+            "Local file missing — download again before going offline".to_owned(),
+            true,
+        )),
+        OfflineReadiness::SizeMismatch => Some((
+            "Local file size changed — re-download to verify before going offline".to_owned(),
+            true,
+        )),
+        OfflineReadiness::NotComplete => {
+            let snap = job.snapshot();
+            match (snap.durable_offset, snap.expected_total_length) {
+                (done, Some(total)) if total > 0 && done > 0 => {
+                    let pct = ((done.min(total) as f64 / total as f64) * 100.0).round() as u32;
+                    Some((
+                        format!(
+                            "{}% · {} / {}",
+                            pct,
+                            format_bytes(done),
+                            format_bytes(total)
+                        ),
+                        false,
+                    ))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Header summary showing how many saved items are ready for offline playback right now.
+pub(crate) fn offline_summary(rows: &[DownloadRow<'_>]) -> String {
+    let total = rows.len();
+    let ready = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.readiness,
+                OfflineReadiness::ReadyVerified { .. } | OfflineReadiness::ReadyLocalOnly { .. }
+            )
+        })
+        .count();
+    let damaged = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.readiness,
+                OfflineReadiness::MissingOnDisk | OfflineReadiness::SizeMismatch
+            )
+        })
+        .count();
+    if damaged > 0 {
+        format!("{ready} of {total} ready offline · {damaged} need attention")
+    } else {
+        format!("{ready} of {total} ready offline")
+    }
+}
+
 pub(crate) fn show(
     ui: &mut Ui,
     rows: &[DownloadRow<'_>],
@@ -226,9 +323,16 @@ pub(crate) fn show(
                     .size(28.0),
             );
             ui.label(
-                RichText::new("Offline movies and episodes saved on this device.")
-                    .color(colors.muted)
-                    .size(13.0),
+                RichText::new(if rows.is_empty() {
+                    "Offline movies and episodes saved on this device.".to_owned()
+                } else {
+                    format!(
+                        "Offline movies and episodes saved on this device · {}",
+                        offline_summary(rows)
+                    )
+                })
+                .color(colors.muted)
+                .size(13.0),
             );
         });
     });
@@ -280,6 +384,13 @@ pub(crate) fn show(
                                 .color(colors.muted)
                                 .size(12.0),
                         );
+                        if let Some((text, is_error)) = readiness_label(row.readiness, row.job) {
+                            ui.label(
+                                RichText::new(text)
+                                    .color(if is_error { colors.danger } else { colors.text })
+                                    .size(12.0),
+                            );
+                        }
                     });
                     ui.add_space(theme::SPACE_SM);
                     if ui
@@ -295,6 +406,27 @@ pub(crate) fn show(
                             action: DownloadAction::Play,
                             owner: owner.clone(),
                         });
+                    }
+                    if controls.play && hint.is_none() {
+                        let checking = matches!(row.verify_status, Some(VerifyStatus::Checking));
+                        let verify_label = if checking {
+                            ui_text(ids::DOWNLOADS_CHECKING)
+                        } else {
+                            ui_text(ids::DOWNLOADS_CHECK)
+                        };
+                        if ui
+                            .add_enabled(
+                                !checking,
+                                egui::Button::new(verify_label).corner_radius(control_radius),
+                            )
+                            .clicked()
+                        {
+                            intents.push(DownloadIntent {
+                                id: row.id.to_owned(),
+                                action: DownloadAction::Verify,
+                                owner: owner.clone(),
+                            });
+                        }
                     }
                     if ui
                         .add_enabled(
@@ -327,6 +459,27 @@ pub(crate) fn show(
                 });
                 if let Some(hint) = hint {
                     ui.label(RichText::new(hint).size(12.5).color(colors.muted));
+                }
+                if let Some(verify) = row.verify_status {
+                    match verify {
+                        VerifyStatus::Checking => {
+                            ui.label(
+                                RichText::new(ui_text(ids::DOWNLOADS_CHECKING))
+                                    .size(12.5)
+                                    .color(colors.muted),
+                            );
+                        }
+                        VerifyStatus::Verified => {
+                            ui.label(
+                                RichText::new(ui_text(ids::DOWNLOADS_CHECKED))
+                                    .size(12.5)
+                                    .color(colors.text),
+                            );
+                        }
+                        VerifyStatus::Failed(message) => {
+                            ui.label(RichText::new(message).size(12.5).color(colors.danger));
+                        }
+                    }
                 }
                 if let Some(notice) = status.notice {
                     ui.label(RichText::new(notice).size(12.5).color(colors.muted));
@@ -534,6 +687,75 @@ mod tests {
         let long = "a".repeat(MAX_TITLE_CHARS + 44);
         assert_eq!(display_title(&long).chars().count(), MAX_TITLE_CHARS);
         assert_eq!(display_title("Short"), "Short");
+    }
+
+    #[test]
+    fn readiness_labels_and_summary_surface_verified_missing_and_damaged_files() {
+        let job = DownloadJob::new();
+        let (verified, err) = readiness_label(
+            OfflineReadiness::ReadyVerified {
+                bytes: 2 * 1024 * 1024 * 1024,
+            },
+            &job,
+        )
+        .expect("verified");
+        assert!(!err);
+        assert!(
+            verified.contains("Ready offline")
+                && verified.contains("Verified")
+                && verified.contains("2.0 GB")
+        );
+
+        let (local, err) = readiness_label(
+            OfflineReadiness::ReadyLocalOnly {
+                bytes: 512 * 1024 * 1024,
+            },
+            &job,
+        )
+        .expect("local");
+        assert!(!err);
+        assert!(local.contains("Local file") && local.contains("512.0 MB"));
+
+        let (missing, err) =
+            readiness_label(OfflineReadiness::MissingOnDisk, &job).expect("missing");
+        assert!(err);
+        assert!(missing.contains("missing"));
+
+        let (mismatch, err) =
+            readiness_label(OfflineReadiness::SizeMismatch, &job).expect("mismatch");
+        assert!(err);
+        assert!(mismatch.contains("size changed"));
+
+        let rows = [
+            DownloadRow {
+                id: "1",
+                title: "A",
+                server_id: "s",
+                user_id: Some("u"),
+                job: &job,
+                running: false,
+                notice: None,
+                readiness: OfflineReadiness::ReadyVerified { bytes: 1024 },
+                verify_status: None,
+                failure: None,
+            },
+            DownloadRow {
+                id: "2",
+                title: "B",
+                server_id: "s",
+                user_id: Some("u"),
+                job: &job,
+                running: false,
+                notice: None,
+                readiness: OfflineReadiness::MissingOnDisk,
+                verify_status: None,
+                failure: None,
+            },
+        ];
+        assert_eq!(
+            offline_summary(&rows),
+            "1 of 2 ready offline · 1 need attention"
+        );
     }
 
     /// A restored job whose body finished: `Verifying` with every byte durable.

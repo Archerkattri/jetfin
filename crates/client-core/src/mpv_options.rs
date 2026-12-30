@@ -38,7 +38,7 @@ use crate::cache::{
     BACKBUFFER_MB_MAX, CACHE_MB_MAX, CACHE_MB_MIN, READAHEAD_SECS_MAX, mib_to_bytes,
 };
 use crate::subtitle_style::{FONT_SIZE_PT_MAX, FONT_SIZE_PT_MIN, size_and_color_options};
-use crate::subtitle_sync::SUB_OFFSET_LIMIT_MS;
+use crate::subtitle_sync::{SUB_OFFSET_LIMIT_MS, SUB_SPEED_MAX, SUB_SPEED_MIN};
 use crate::volume::VOLUME_BOOST_MAX_PERCENT;
 
 /// Longest text value the allowlist accepts, in bytes.
@@ -282,6 +282,15 @@ pub const ALLOWLIST: &[OptionSpec] = &[
     },
     // --- Playback buffers and cache (M2-06) ----------------------------------------------
     OptionSpec {
+        name: "stream-buffer-size",
+        kind: ValueKind::Int {
+            min: crate::cache::STREAM_MIN,
+            max: crate::cache::STREAM_MAX,
+        },
+        owner: "playback stream buffer (M2-06)",
+        default: OptionValue::Int(crate::cache::STREAM_DEFAULT),
+    },
+    OptionSpec {
         // Bytes. Settings hold MiB, 16..=4096 (legacy PlayerComponent.cpp:1638). The range
         // comes from crate::cache so the limits live in one place.
         name: "demuxer-max-bytes",
@@ -412,6 +421,17 @@ pub const ALLOWLIST: &[OptionSpec] = &[
         },
         owner: "subtitles.offset (M2-11)",
         default: OptionValue::Float(0.0),
+    },
+    OptionSpec {
+        // Subtitle timestamp multiplier for two-anchor framerate drift correction (e.g., 23.976
+        // <-> 25 fps). Bounded to ±10% around 1.0 to refuse edit mismatches.
+        name: "sub-speed",
+        kind: ValueKind::Float {
+            min: SUB_SPEED_MIN,
+            max: SUB_SPEED_MAX,
+        },
+        owner: "subtitles.drift (two-anchor)",
+        default: OptionValue::Float(1.0),
     },
     // --- Video decode and sync (M2-22) and video layout (M2-15, M2-17 area) -------------
     OptionSpec {

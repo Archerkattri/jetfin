@@ -21,8 +21,8 @@ use std::fmt;
 
 /// Identifies one generation of session-bound work.
 ///
-/// The value is opaque. Compare epochs with [`Epoch::is_current_for`] or `==`; do not do arithmetic
-/// on it, because only the owner of the session knows when a new generation starts.
+/// Use [`Epoch::is_current_for`] to validate work. Equality alone cannot
+/// distinguish two sessions after the counter is exhausted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Epoch(u64);
 
@@ -37,9 +37,8 @@ impl Epoch {
     /// The successor epoch. Call this exactly when the session identity changes: sign-in,
     /// reconnect to a new session record, or sign-out.
     ///
-    /// The counter saturates instead of wrapping. A saturated epoch compares equal to itself, so
-    /// the worst case is that the boundary stops distinguishing generations after `u64::MAX` bumps,
-    /// never that a stale generation is silently accepted as current.
+    /// The counter saturates instead of wrapping. The final value is reserved
+    /// for exhaustion and never authorizes a result.
     pub fn next(self) -> Self {
         Self(self.0.saturating_add(1))
     }
@@ -50,7 +49,7 @@ impl Epoch {
     /// *newer* epoch cannot exist for a caller holding `current`, and accepting it would let a
     /// mis-tagged result jump the queue, so it is refused too.
     pub fn is_current_for(self, current: Self) -> bool {
-        self == current
+        current.0 != u64::MAX && self == current
     }
 
     /// The raw counter, for logging and tests. Not for arithmetic.
@@ -194,8 +193,9 @@ mod tests {
     #[test]
     fn accept_drops_work_from_every_previous_epoch() {
         let mut current = Epoch::FIRST;
-        let stale: Vec<Epoch> = (0..5).map(|_| current).collect();
+        let mut stale = Vec::new();
         for _ in 0..5 {
+            stale.push(current);
             current = current.next();
         }
         for issued in stale {
@@ -229,20 +229,23 @@ mod tests {
     }
 
     #[test]
-    fn a_saturated_epoch_stays_current_with_itself_instead_of_wrapping() {
-        let mut epoch = Epoch::FIRST;
-        for _ in 0..70 {
-            epoch = epoch.next();
+    fn exhausted_epochs_do_not_wrap_or_accept_ambiguous_work() {
+        for n in [0, 1, 70, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+            let issued = Epoch(n);
+            let next = issued.next();
+            assert!(next >= issued);
+            assert_eq!(issued.is_current_for(issued), n != u64::MAX);
+            let tag = Tagged::new(issued, ());
+            assert_eq!(accept(next, tag), None);
+            assert_eq!(
+                classify(next, &tag),
+                BoundaryOutcome::Stale {
+                    issued,
+                    current: next
+                }
+            );
         }
-        assert!(epoch.get() > 1);
-        // Saturation: repeated bumps never wrap back to a value an old tag could match.
-        let mut last = epoch;
-        for _ in 0..3 {
-            let next = last.next();
-            assert!(next >= last);
-            last = next;
-        }
-        assert!(last.is_current_for(last));
+        assert_eq!(Epoch(u64::MAX).next(), Epoch(u64::MAX));
     }
 
     #[test]

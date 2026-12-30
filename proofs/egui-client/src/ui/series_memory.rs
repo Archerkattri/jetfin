@@ -39,21 +39,22 @@ pub(crate) fn series_rows(records: &[SeriesLanguageRecord]) -> Vec<SeriesRow> {
 }
 
 fn summary(record: &SeriesLanguageRecord) -> String {
-    let audio = record
-        .audio_language
-        .as_deref()
-        .unwrap_or(ui_text(ids::MEMORY_LANGUAGE_DEFAULT));
+    let name = |tag: Option<&str>| {
+        tag.and_then(kattri_client_core::LanguageCode::parse)
+            .map_or_else(
+                || ui_text(ids::MEMORY_LANGUAGE_DEFAULT).to_owned(),
+                |code| code.display_name(),
+            )
+    };
+    let audio = name(record.audio_language.as_deref());
     let subtitles = if record.subtitle_disabled {
-        ui_text(ids::MEMORY_LANGUAGE_OFF)
+        ui_text(ids::MEMORY_LANGUAGE_OFF).to_owned()
     } else {
-        record
-            .subtitle_language
-            .as_deref()
-            .unwrap_or(ui_text(ids::MEMORY_LANGUAGE_DEFAULT))
+        name(record.subtitle_language.as_deref())
     };
     ui_text_args(
         ids::MEMORY_SUMMARY,
-        &[("audio", audio), ("subtitles", subtitles)],
+        &[("audio", &audio), ("subtitles", &subtitles)],
     )
 }
 
@@ -506,6 +507,7 @@ mod tests {
             subtitle_language: subtitle.map(str::to_owned),
             subtitle_title: None,
             subtitle_disabled: off,
+            ..Default::default()
         }
     }
 
@@ -528,10 +530,10 @@ mod tests {
     #[test]
     fn summary_names_each_choice_and_its_defaults() {
         let off = record(SERIES_A, Some("ja"), None, true);
-        assert_eq!(summary(&off), "Audio: ja   Subtitles: off");
+        assert_eq!(summary(&off), "Audio: 日本語 / Japanese   Subtitles: off");
 
         let subtitles = record(SERIES_A, None, Some("en"), false);
-        assert_eq!(summary(&subtitles), "Audio: default   Subtitles: en");
+        assert_eq!(summary(&subtitles), "Audio: default   Subtitles: English");
 
         let nothing_set = record(SERIES_A, None, None, false);
         assert_eq!(summary(&nothing_set), "Audio: default   Subtitles: default");
@@ -581,7 +583,16 @@ mod tests {
         let rows = listed_rows(state);
         assert_eq!(rows.len(), 1, "the recorded series is listed once");
         assert_eq!(rows[0].series_id, SERIES_A);
-        assert_eq!(rows[0].summary, "Audio: jpn   Subtitles: default");
+        assert_eq!(
+            rows[0].summary,
+            "Audio: 日本語 / Japanese   Subtitles: default"
+        );
+        assert_eq!(
+            state.settings().series_languages[0]
+                .audio_language
+                .as_deref(),
+            Some("jpn")
+        );
     }
 
     #[test]

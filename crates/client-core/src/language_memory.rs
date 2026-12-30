@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use kattri_settings::SeriesLanguageSetting;
+use kattri_settings::schema::TrackAccessibility;
 
 /// Most series entries kept. The least recently recorded entry is evicted first.
 pub const MAX_SERIES_ENTRIES: usize = 500;
@@ -55,10 +56,8 @@ impl SeriesId {
     }
 }
 
-/// Supported track languages as `(canonical ISO 639-2/T code, English name)`.
-///
-/// The canonical code is what [`LanguageCode::canonical_iso639_2`] returns for every equivalent
-/// ISO 639-1 and ISO 639-2/B code in the same row of [`ISO639_EQUIVALENCES`].
+/// Original quick choices, retained for callers that present a short list.
+/// Track recognition and display use the full ISO registry independently.
 pub const SUPPORTED_TRACK_LANGUAGES: &[(&str, &str)] = &[
     ("eng", "English"),
     ("ukr", "Ukrainian"),
@@ -100,8 +99,8 @@ pub const SUPPORTED_TRACK_LANGUAGES: &[(&str, &str)] = &[
     ("fas", "Persian"),
 ];
 
-/// ISO 639-1, ISO 639-2/B, and ISO 639-2/T equivalence classes. The first element of each row is
-/// the canonical ISO 639-2/T code; every alias in the row maps to that canonical code.
+/// Compatibility cases for existing series preferences.
+#[cfg(test)]
 const ISO639_EQUIVALENCES: &[(&str, &[&str])] = &[
     ("eng", &["en", "eng"]),
     ("ukr", &["uk", "ukr"]),
@@ -143,38 +142,115 @@ const ISO639_EQUIVALENCES: &[(&str, &[&str])] = &[
     ("fas", &["fa", "fas", "per"]),
 ];
 
-/// An ISO 639 language code: two or three ASCII letters, stored in lowercase.
+/// An ISO 639 track language with optional script and region, stored in lowercase.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct LanguageCode(String);
 
 impl LanguageCode {
-    /// Accept a two- or three-letter code. ISO 639-2 `und` (undetermined) and `zxx` (no linguistic
-    /// content) name no language, so remembering them would match unrelated tracks; they are refused.
+    /// Indeterminate and non-linguistic tracks must never select unrelated tracks.
     pub fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        let lowered = trimmed.to_ascii_lowercase();
-        let well_formed =
-            (2..=3).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_alphabetic());
-        let names_a_language = !matches!(lowered.as_str(), "und" | "zxx");
-        (well_formed && names_a_language).then_some(Self(lowered))
+        if !kattri_settings::schema::is_track_language_tag(trimmed) {
+            return None;
+        }
+        let code = Self(trimmed.replace('_', "-").to_ascii_lowercase());
+        (!matches!(code.parts().0, "und" | "zxx")).then_some(code)
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Canonical ISO 639-2/T code when this code belongs to the equivalence table, otherwise this
-    /// code unchanged.
+    fn parts(&self) -> (&str, &str) {
+        self.0.split_once('-').unwrap_or((&self.0, ""))
+    }
+
+    fn language(&self) -> Option<isolang::Language> {
+        // The bibliographic spellings still occur in Matroska and Jellyfin metadata.
+        let code = match self.parts().0 {
+            "alb" => "sqi",
+            "arm" => "hye",
+            "baq" => "eus",
+            "bur" => "mya",
+            "chi" => "zho",
+            "cze" => "ces",
+            "dut" => "nld",
+            "fre" => "fra",
+            "geo" => "kat",
+            "ger" => "deu",
+            "gre" => "ell",
+            "ice" => "isl",
+            "mac" => "mkd",
+            "mao" => "mri",
+            "may" => "msa",
+            "per" => "fas",
+            "rum" => "ron",
+            "slo" => "slk",
+            "tib" => "bod",
+            "wel" => "cym",
+            code => code,
+        };
+        isolang::Language::from_639_1(code).or_else(|| isolang::Language::from_639_3(code))
+    }
+
+    /// Native and English names when available. Keep regional variants distinguishable.
+    pub fn display_name(&self) -> String {
+        let Some(language) = self.language() else {
+            return self.0.clone();
+        };
+        let english = language.to_name();
+        let mut name = match language.to_autonym().map(str::trim) {
+            Some(local) if !local.is_empty() && !local.eq_ignore_ascii_case(english) => {
+                format!("{local} / {english}")
+            }
+            _ => english.to_owned(),
+        };
+        let (_, suffix) = self.parts();
+        if !suffix.is_empty() {
+            name.push_str(" (");
+            name.push_str(&suffix.to_ascii_uppercase());
+            name.push(')');
+        }
+        name
+    }
+
+    /// Base code for language matching, preserving historical Norwegian grouping.
     pub fn canonical_iso639_2(&self) -> &str {
-        ISO639_EQUIVALENCES
-            .iter()
-            .find(|entry| entry.1.contains(&self.0.as_str()))
-            .map_or(self.as_str(), |entry| entry.0)
+        match self.language().map(|lang| lang.to_639_3()) {
+            Some("nob" | "nno") => "nor",
+            Some(code) => code,
+            None => self.parts().0,
+        }
     }
 
     /// True when both codes name the same language according to ISO 639-1/2 equivalence.
     pub fn matches(&self, other: &Self) -> bool {
         self.canonical_iso639_2() == other.canonical_iso639_2()
+    }
+
+    /// An unqualified preference accepts any variant of the same language.
+    pub fn matches_exact_variant(&self, offered: &Self) -> bool {
+        self.preference(offered) == Some(0)
+    }
+
+    // Prefer exact variants over an unqualified fallback, then other regions.
+    // An explicitly different writing system is not an acceptable subtitle fallback.
+    fn preference(&self, candidate: &Self) -> Option<u8> {
+        if !self.matches(candidate) {
+            return None;
+        }
+        let wanted = self.parts().1;
+        let offered = candidate.parts().1;
+        let script = |suffix: &str| suffix.split('-').next().is_some_and(|s| s.len() == 4);
+        if wanted.is_empty() || wanted == offered {
+            Some(0)
+        } else if script(wanted) && script(offered) {
+            (wanted[..4] == offered[..4]).then_some(1)
+        } else if offered.is_empty() {
+            Some(2)
+        } else {
+            Some(3)
+        }
     }
 }
 
@@ -192,6 +268,7 @@ fn sanitize_title(raw: Option<&str>) -> Option<String> {
 pub struct TrackLanguage {
     language: Option<LanguageCode>,
     title: Option<String>,
+    accessibility: TrackAccessibility,
 }
 
 impl TrackLanguage {
@@ -201,7 +278,22 @@ impl TrackLanguage {
         Self {
             language: language.and_then(LanguageCode::parse),
             title: sanitize_title(title),
+            accessibility: TrackAccessibility::default(),
         }
+    }
+
+    pub fn with_accessibility(
+        mut self,
+        forced: bool,
+        hearing_impaired: bool,
+        visual_impaired: bool,
+    ) -> Self {
+        self.accessibility = TrackAccessibility {
+            forced,
+            hearing_impaired,
+            visual_impaired,
+        };
+        self
     }
 
     pub fn language(&self) -> Option<&LanguageCode> {
@@ -274,20 +366,15 @@ fn pick_matching_language(
     tracks: &[AudioTrackCandidate],
     language: &LanguageCode,
 ) -> Option<usize> {
-    let mut flagged_match = None;
-    for (index, track) in tracks.iter().enumerate() {
-        let Some(track_language) = track.language.as_ref() else {
-            continue;
-        };
-        if !track_language.matches(language) {
-            continue;
-        }
-        if is_clean_audio(track) {
-            return Some(index);
-        }
-        flagged_match.get_or_insert(index);
-    }
-    flagged_match
+    tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            let rank = language.preference(track.language.as_ref()?)?;
+            Some((!is_clean_audio(track), rank, index))
+        })
+        .min()
+        .map(|(_, _, index)| index)
 }
 
 /// Choose the default audio track for an item that has no remembered series language.
@@ -329,6 +416,7 @@ pub fn choose_default_audio_fallback(
 struct StoredTrack {
     language: LanguageCode,
     title: Option<String>,
+    accessibility: TrackAccessibility,
 }
 
 /// What is remembered for one series.
@@ -403,6 +491,8 @@ pub struct SeriesLanguageRecord {
     pub subtitle_language: Option<String>,
     pub subtitle_title: Option<String>,
     pub subtitle_disabled: bool,
+    pub audio_roles: TrackAccessibility,
+    pub subtitle_roles: TrackAccessibility,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -418,23 +508,27 @@ pub struct SeriesLanguageMemory {
     clock: u64,
 }
 
-/// Pick the first track in server order with the stored language. A track whose title equals the
-/// stored title wins over an earlier track with the same language.
-fn pick_index(stored: &StoredTrack, tracks: &[TrackLanguage]) -> Option<usize> {
-    let mut first_match = None;
-    for (index, track) in tracks.iter().enumerate() {
-        let Some(track_language) = track.language.as_ref() else {
-            continue;
-        };
-        if !track_language.matches(&stored.language) {
-            continue;
-        }
-        if stored.title.is_some() && track.title.as_deref() == stored.title.as_deref() {
-            return Some(index);
-        }
-        first_match.get_or_insert(index);
-    }
-    first_match
+/// Roles survive renamed and reordered tracks. Language alone cannot turn a
+/// forced-signs choice into full subtitles, or dialogue into commentary.
+fn pick_index(stored: &StoredTrack, tracks: &[TrackLanguage], audio: bool) -> Option<usize> {
+    let commentary = title_indicates_commentary(stored.title.as_deref());
+    let dubbed = title_indicates_dub(stored.title.as_deref());
+    tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, track)| {
+            if track.accessibility != stored.accessibility
+                || (audio && title_indicates_commentary(track.title()) != commentary)
+            {
+                return None;
+            }
+            let rank = stored.language.preference(track.language.as_ref()?)?;
+            let title_match = stored.title.is_some() && track.title == stored.title;
+            let dub_mismatch = audio && title_indicates_dub(track.title()) != dubbed;
+            Some((rank, !title_match, dub_mismatch, index))
+        })
+        .min()
+        .map(|(_, _, _, index)| index)
 }
 
 impl SeriesLanguageMemory {
@@ -450,6 +544,7 @@ impl SeriesLanguageMemory {
         let stored = StoredTrack {
             language,
             title: track.title.clone(),
+            accessibility: track.accessibility,
         };
         self.upsert(id, |entry| entry.audio = Some(stored));
         RecordOutcome::Stored
@@ -471,6 +566,7 @@ impl SeriesLanguageMemory {
         let stored = StoredTrack {
             language,
             title: track.title.clone(),
+            accessibility: track.accessibility,
         };
         self.upsert(id, |entry| {
             entry.subtitle = Some(stored);
@@ -496,7 +592,7 @@ impl SeriesLanguageMemory {
     pub fn choose_audio(&self, series: &str, tracks: &[TrackLanguage]) -> AudioChoice {
         self.entry_for(series)
             .and_then(|entry| entry.audio.as_ref())
-            .and_then(|stored| pick_index(stored, tracks))
+            .and_then(|stored| pick_index(stored, tracks, true))
             .map_or(AudioChoice::KeepDefault, AudioChoice::Track)
     }
 
@@ -511,7 +607,7 @@ impl SeriesLanguageMemory {
         entry
             .subtitle
             .as_ref()
-            .and_then(|stored| pick_index(stored, tracks))
+            .and_then(|stored| pick_index(stored, tracks, false))
             .map_or(SubtitleChoice::KeepDefault, SubtitleChoice::Track)
     }
 
@@ -554,6 +650,18 @@ impl SeriesLanguageMemory {
                     .map(|c| c.as_str().to_owned()),
                 subtitle_title: slot.entry.subtitle.as_ref().and_then(|t| t.title.clone()),
                 subtitle_disabled: slot.entry.subtitle_disabled,
+                audio_roles: slot
+                    .entry
+                    .audio
+                    .as_ref()
+                    .map(|t| t.accessibility)
+                    .unwrap_or_default(),
+                subtitle_roles: slot
+                    .entry
+                    .subtitle
+                    .as_ref()
+                    .map(|t| t.accessibility)
+                    .unwrap_or_default(),
             })
             .collect()
     }
@@ -569,6 +677,8 @@ impl SeriesLanguageMemory {
                 subtitle_language: record.subtitle_language,
                 subtitle_title: record.subtitle_title,
                 subtitle_disabled: record.subtitle_disabled,
+                audio_roles: record.audio_roles,
+                subtitle_roles: record.subtitle_roles,
             })
             .collect()
     }
@@ -586,6 +696,8 @@ impl SeriesLanguageMemory {
             subtitle_language: record.subtitle_language,
             subtitle_title: record.subtitle_title,
             subtitle_disabled: record.subtitle_disabled,
+            audio_roles: record.audio_roles,
+            subtitle_roles: record.subtitle_roles,
         }))
     }
 
@@ -607,6 +719,7 @@ impl SeriesLanguageMemory {
                     .map(|language| StoredTrack {
                         language,
                         title: sanitize_title(record.audio_title.as_deref()),
+                        accessibility: record.audio_roles,
                     });
                 let subtitle_disabled = record.subtitle_disabled;
                 let subtitle = if subtitle_disabled {
@@ -619,6 +732,7 @@ impl SeriesLanguageMemory {
                         .map(|language| StoredTrack {
                             language,
                             title: sanitize_title(record.subtitle_title.as_deref()),
+                            accessibility: record.subtitle_roles,
                         })
                 };
                 let entry = SeriesLanguageEntry {
@@ -702,6 +816,83 @@ mod tests {
         assert!(SeriesId::parse("0123456789abcdef0123456789abcdef0").is_none());
         assert!(SeriesId::parse("00000000000000000000000000000000").is_none());
         assert!(SeriesId::parse("01234567_89ab-cdef-0123-456789abcdef").is_none());
+    }
+
+    #[test]
+    fn registry_names_and_equivalences_cover_media_languages() {
+        let mut total = 0;
+        let mut native = 0;
+        for language in isolang::languages() {
+            let raw = language.to_639_3();
+            if matches!(raw, "und" | "zxx") {
+                continue;
+            }
+            let parsed = code(raw);
+            let label = parsed.display_name();
+            assert!(!label.trim().is_empty(), "{raw}");
+            assert!(!label.chars().any(char::is_control), "{raw}");
+            if let Some(short) = language.to_639_1() {
+                assert!(parsed.matches(&code(short)), "{raw} and {short}");
+            }
+            if let Some(name) = language.to_autonym().filter(|s| !s.trim().is_empty()) {
+                assert!(
+                    label.to_lowercase().contains(&name.trim().to_lowercase()),
+                    "{raw}"
+                );
+                native += 1;
+            }
+            total += 1;
+        }
+        println!("Named languages {total}, with autonyms {native}");
+        assert!(total > 7000 && native > 100);
+        assert!(code("wel").matches(&code("cy")));
+        assert!(code("tib").matches(&code("bo")));
+        assert!(code("pa").matches(&code("pan")));
+        assert!(code("ja").display_name().contains("日本語"));
+        assert_eq!(code("qzz").display_name(), "qzz");
+    }
+
+    #[test]
+    fn script_and_region_survive_series_settings_and_rank_before_generic_tracks() {
+        let mut memory = SeriesLanguageMemory::default();
+        memory.record_audio(Some(EPISODE_1), &track("pt_BR"));
+        memory.record_subtitle(Some(EPISODE_1), &track("zh-Hant-TW"));
+        let settings = kattri_settings::Settings {
+            series_languages: memory.to_settings_records(),
+            ..Default::default()
+        };
+        let text = kattri_settings::to_toml_string(&settings).expect("valid track tags");
+        let settings = kattri_settings::load_from_str(&text).expect("read track tags");
+        let memory = SeriesLanguageMemory::from_settings_records(settings.series_languages);
+        assert_eq!(
+            memory.choose_audio(EPISODE_1, &[track("pt-PT"), track("por"), track("por-BR")]),
+            AudioChoice::Track(2)
+        );
+        assert_eq!(
+            memory.choose_subtitle(
+                EPISODE_1,
+                &[track("zh-Hans"), track("chi"), track("zho-Hant")]
+            ),
+            SubtitleChoice::Track(2)
+        );
+        assert_eq!(
+            memory.choose_subtitle(EPISODE_1, &[track("zh-Hans")]),
+            SubtitleChoice::KeepDefault
+        );
+        assert!(code("es-419").display_name().contains("419"));
+        for invalid in [
+            "und-US",
+            "zxx",
+            "en-",
+            "ja--JP",
+            "zh-1234",
+            "en-US-GB",
+            "en/US",
+            "es-4190",
+            "pa-\u{202e}",
+        ] {
+            assert!(LanguageCode::parse(invalid).is_none(), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -804,6 +995,48 @@ mod tests {
                 .entry_for(EPISODE_1)
                 .expect("test entry must parse")
                 .subtitle_disabled()
+        );
+    }
+
+    #[test]
+    fn remembered_roles_survive_restart_reordering_and_renaming() {
+        let mut memory = SeriesLanguageMemory::default();
+        let audio = titled("eng", "Narrated").with_accessibility(false, false, true);
+        let signs = titled("eng", "Signs").with_accessibility(true, false, false);
+        memory.record_audio(Some(EPISODE_1), &audio);
+        memory.record_subtitle(Some(EPISODE_1), &signs);
+        let mut restored =
+            SeriesLanguageMemory::from_settings_records(memory.to_settings_records());
+        let plain = track("en");
+        let sdh = track("en").with_accessibility(false, true, false);
+        assert_eq!(
+            restored.choose_subtitle(EPISODE_1, &[plain.clone(), sdh.clone()]),
+            SubtitleChoice::KeepDefault
+        );
+        assert_eq!(
+            restored.choose_subtitle(EPISODE_1, &[plain.clone(), sdh.clone(), signs]),
+            SubtitleChoice::Track(2)
+        );
+        assert_eq!(
+            restored.choose_audio(
+                EPISODE_1,
+                &[
+                    plain.clone(),
+                    track("en").with_accessibility(false, false, true)
+                ]
+            ),
+            AudioChoice::Track(1)
+        );
+        restored.record_audio(Some(EPISODE_1), &plain);
+        restored.record_subtitle(Some(EPISODE_1), &sdh);
+        let restored = SeriesLanguageMemory::from_settings_records(restored.to_settings_records());
+        assert_eq!(
+            restored.choose_audio(EPISODE_1, &[titled("en", "Commentary"), plain.clone()]),
+            AudioChoice::Track(1)
+        );
+        assert_eq!(
+            restored.choose_subtitle(EPISODE_1, &[plain, sdh]),
+            SubtitleChoice::Track(1)
         );
     }
 

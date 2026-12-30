@@ -6,6 +6,7 @@ use kattri_i18n::ids;
 
 /// Width of a poster card in a shelf or grid, in points.
 pub const CARD_WIDTH: f32 = 150.0;
+pub(super) const CARD_HEIGHT: f32 = 266.0;
 
 pub fn media_card(
     ui: &mut egui::Ui,
@@ -27,7 +28,7 @@ pub fn media_card_scaled(
     let scale = scale.clamp(0.65, 1.55);
     let width = CARD_WIDTH * scale;
     // Room for a two-line title and one muted meta line, so long titles wrap instead of losing text.
-    let height = 266.0 * scale;
+    let height = CARD_HEIGHT * scale;
     let poster_height = 188.0 * scale;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
     let art_rect = Rect::from_min_size(rect.min, egui::vec2(width, poster_height));

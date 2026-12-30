@@ -14,7 +14,7 @@ use jellyfin_api::{Session, SessionAuthorization};
 use kattri_client_core::downloads::{DownloadJob, DownloadSnapshot, DownloadState, Validators};
 use kattri_downloads::driver::FailureReason;
 use kattri_downloads::manager::{
-    DownloadManager, DownloadOwner, JobView, ManagerError, PlaybackRefusal,
+    DownloadManager, DownloadOwner, JobView, ManagerError, OfflineReadiness, PlaybackRefusal,
 };
 use kattri_downloads::messages::{Notice, failure_message, playback_message};
 
@@ -41,8 +41,18 @@ pub struct DownloadRow {
     /// A transfer thread owns the job. The page shows it as downloading and offers pause.
     pub running: bool,
     pub notice: Option<Notice>,
+    /// Pre-departure readiness check from the download manager (local file & verification).
+    pub readiness: OfflineReadiness,
     /// Exact reason a transfer failed, so the row can show it after a restart.
     pub failure: Option<FailureReason>,
+}
+
+/// On-demand full SHA-256 verification status stored in memory per item ID.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VerifyOutcome {
+    Checking,
+    Verified,
+    Failed(String),
 }
 
 /// Download state the app keeps between worker events.
@@ -51,6 +61,7 @@ pub struct DownloadsState {
     pub rows: Vec<DownloadRow>,
     /// Titles live only in memory, so the job list file never holds them.
     titles: HashMap<String, String>,
+    verify_outcomes: HashMap<String, (u64, VerifyOutcome)>,
     pub opened: bool,
     pub error: Option<String>,
     pub last_refresh: Option<Instant>,
@@ -74,6 +85,31 @@ impl DownloadsState {
 
     pub fn remember_title(&mut self, item_id: &str, title: &str) {
         self.titles.insert(item_id.to_owned(), title.to_owned());
+    }
+
+    pub fn mark_verifying(&mut self, item_id: &str, request_id: u64) {
+        self.verify_outcomes
+            .insert(item_id.to_owned(), (request_id, VerifyOutcome::Checking));
+    }
+
+    pub fn mark_verify_result(&mut self, item_id: &str, request_id: u64, error: Option<String>) {
+        if let Some((expected_id, _)) = self.verify_outcomes.get(item_id)
+            && *expected_id != request_id
+        {
+            return;
+        }
+        let outcome = match error {
+            None => VerifyOutcome::Verified,
+            Some(message) => VerifyOutcome::Failed(message),
+        };
+        self.verify_outcomes
+            .insert(item_id.to_owned(), (request_id, outcome));
+    }
+
+    pub fn verify_outcome(&self, item_id: &str) -> Option<&VerifyOutcome> {
+        self.verify_outcomes
+            .get(item_id)
+            .map(|(_, outcome)| outcome)
     }
 
     /// The page's title for a row. Read by the page once it is routed.
@@ -122,6 +158,7 @@ fn row_from_view(view: &JobView) -> DownloadRow {
         job: DownloadJob::from_snapshot(snapshot).unwrap_or_default(),
         running: view.running,
         notice: view.notice,
+        readiness: view.readiness,
         failure: view.failure,
     }
 }
@@ -157,6 +194,36 @@ pub(crate) fn play_event(
             verification: download.verification,
         },
         Err(refusal) => play_failed(request_id, item_id, playback_message(refusal)),
+    }
+}
+
+/// Verifies one committed download locally (full SHA-256 + owner/size check) without
+/// touching the player or any network connection.
+pub(crate) fn verify_event(
+    manager: Option<&DownloadManager>,
+    request_id: u64,
+    item_id: &str,
+    owner: &DownloadOwner,
+) -> WorkerEvent {
+    let error = match manager {
+        None => Some(NOT_OPEN_MESSAGE.to_owned()),
+        Some(manager) => match manager.playable_download(item_id, owner) {
+            Ok(_) => None,
+            Err(refusal) => Some(playback_message(refusal).to_owned()),
+        },
+    };
+    WorkerEvent::DownloadVerified {
+        request_id,
+        item_id: item_id.to_owned(),
+        error,
+    }
+}
+
+pub(crate) fn verify_failed(request_id: u64, item_id: &str, message: &str) -> WorkerEvent {
+    WorkerEvent::DownloadVerified {
+        request_id,
+        item_id: item_id.to_owned(),
+        error: Some(message.to_owned()),
     }
 }
 
@@ -277,6 +344,11 @@ pub(super) fn command_for_intent(intent: &DownloadIntent, request_id: u64) -> Wo
             item_id: intent.id.clone(),
             row_owner: saved_owner(&intent.owner),
         },
+        DownloadAction::Verify => WorkerCommand::DownloadVerify {
+            request_id,
+            item_id: intent.id.clone(),
+            row_owner: saved_owner(&intent.owner),
+        },
         DownloadAction::Pause => WorkerCommand::DownloadPause {
             item_id: intent.id.clone(),
         },
@@ -354,6 +426,7 @@ mod tests {
             expected_total_length,
             notice,
             verification: None,
+            readiness: OfflineReadiness::NotComplete,
             failure: None,
         }
     }

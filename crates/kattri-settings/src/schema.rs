@@ -64,6 +64,44 @@ pub struct Settings {
     pub play_on_devices: Vec<PlayOnDeviceSetting>,
 }
 
+/// Track tags can carry a script and a region, e.g. zh-Hant-TW or es-419.
+/// Do not accept arbitrary text, private extensions or filenames in the store.
+pub fn is_track_language_tag(tag: &str) -> bool {
+    if !(2..=12).contains(&tag.len()) {
+        return false;
+    }
+    let mut parts = tag.split(['-', '_']);
+    let letters = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+    if !parts
+        .next()
+        .is_some_and(|s| (2..=3).contains(&s.len()) && letters(s))
+    {
+        return false;
+    }
+    let mut region = parts.next();
+    if region.is_some_and(|s| s.len() == 4 && letters(s)) {
+        region = parts.next();
+    }
+    region.is_none_or(|s| {
+        (s.len() == 2 && letters(s)) || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none()
+}
+
+/// Accessibility flags from the chosen track. Older profiles have no flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackAccessibility {
+    pub forced: bool,
+    pub hearing_impaired: bool,
+    pub visual_impaired: bool,
+}
+
+impl TrackAccessibility {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One validated persisted per-series language preference (M2-10).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +112,10 @@ pub struct SeriesLanguageSetting {
     pub subtitle_language: Option<String>,
     pub subtitle_title: Option<String>,
     pub subtitle_disabled: bool,
+    #[serde(skip_serializing_if = "TrackAccessibility::is_empty")]
+    pub audio_roles: TrackAccessibility,
+    #[serde(skip_serializing_if = "TrackAccessibility::is_empty")]
+    pub subtitle_roles: TrackAccessibility,
 }
 
 /// A locally hidden Home series. This stores identifiers only; titles and server URLs are not
@@ -382,8 +424,20 @@ pub struct GeneralSettings {
     /// Optional details backdrop height, as a percentage of the responsive shipped height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details_backdrop_height_pct: Option<LayoutHeightPercent>,
+    /// Hide plot summaries on unwatched episodes until watched or revealed. Omitted while off so
+    /// version 3 documents stay unchanged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_unwatched_episode_spoilers: bool,
+    /// Opt-in personal discovery insights (explainable recommendations + watch summary) scoped
+    /// strictly to the active user and parental rating ceiling. Omitted while off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub personal_discovery_insights: bool,
     #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
     pub unknown: toml::Table,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for GeneralSettings {
@@ -422,6 +476,8 @@ impl Default for GeneralSettings {
             home_hero_rotation_seconds: 8,
             home_hero_height_pct: None,
             details_backdrop_height_pct: None,
+            hide_unwatched_episode_spoilers: false,
+            personal_discovery_insights: false,
             unknown: toml::Table::new(),
         }
     }
@@ -1101,13 +1157,10 @@ impl Settings {
                     record.subtitle_language.as_deref(),
                 ),
             ] {
-                if language.is_some_and(|value| {
-                    !(2..=3).contains(&value.len())
-                        || !value.bytes().all(|byte| byte.is_ascii_alphabetic())
-                }) {
+                if language.is_some_and(|value| !is_track_language_tag(value)) {
                     return Err(invalid(
                         field,
-                        "must be a two- or three-letter ISO 639 code",
+                        "expected an ISO 639 code with optional script and region",
                     ));
                 }
             }
@@ -1131,6 +1184,18 @@ impl Settings {
                         "must be printable text of at most 128 characters",
                     ));
                 }
+            }
+            if record.audio_language.is_none() && !record.audio_roles.is_empty() {
+                return Err(invalid(
+                    "series_languages.audio_roles",
+                    "requires an audio language",
+                ));
+            }
+            if record.subtitle_language.is_none() && !record.subtitle_roles.is_empty() {
+                return Err(invalid(
+                    "series_languages.subtitle_roles",
+                    "requires a subtitle language",
+                ));
             }
             if record.audio_language.is_none() && record.audio_title.is_some() {
                 return Err(invalid(
@@ -1676,7 +1741,7 @@ impl Default for PlaybackSettings {
             default_speed: 1.0,
             seek_step_seconds: 10,
             cache_mb: 32,
-            demuxer_backbuffer_mb: 16,
+            demuxer_backbuffer_mb: 32,
             demuxer_readahead_secs: 5,
             skip_intro: false,
             skip_outro: false,
@@ -2317,10 +2382,31 @@ pub struct PluginSettings {
 }
 
 /// Update checks (legacy `main.checkForUpdates`). The updater itself is M4.
+/// Release channel queried by the GitHub Releases update checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Tested stable releases only (GitHub `/releases/latest`, non-prerelease).
+    #[default]
+    Stable,
+    /// Includes dev and nightly pre-releases alongside newer stable releases.
+    #[serde(alias = "dev", alias = "beta")]
+    Nightly,
+}
+
+impl UpdateChannel {
+    fn is_stable(&self) -> bool {
+        matches!(self, Self::Stable)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateSettings {
     pub check_for_updates: bool,
+    /// Release channel for update checks. Omitted when `Stable` so version 3 files keep their shape.
+    #[serde(default, skip_serializing_if = "UpdateChannel::is_stable")]
+    pub channel: UpdateChannel,
     #[serde(rename = "_unknown", skip_serializing_if = "toml::Table::is_empty")]
     pub unknown: toml::Table,
 }
@@ -2329,6 +2415,7 @@ impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             check_for_updates: true,
+            channel: UpdateChannel::Stable,
             unknown: toml::Table::new(),
         }
     }
@@ -3178,5 +3265,59 @@ mod external_player_tests {
         );
         let reparsed: PlaybackSettings = toml::from_str(&text).expect("playback settings reparse");
         assert!(reparsed.external_player_takes_mpv_options);
+    }
+
+    #[test]
+    fn discovery_privacy_flags_default_off_and_omit_when_false() {
+        let defaults = super::GeneralSettings::default();
+        assert!(!defaults.hide_unwatched_episode_spoilers);
+        assert!(!defaults.personal_discovery_insights);
+        let serialized = toml::to_string(&defaults).expect("default general settings serialize");
+        assert!(
+            !serialized.contains("hide_unwatched_episode_spoilers"),
+            "default false should be omitted: {serialized}"
+        );
+        assert!(
+            !serialized.contains("personal_discovery_insights"),
+            "default false should be omitted: {serialized}"
+        );
+
+        let mut enabled = defaults;
+        enabled.hide_unwatched_episode_spoilers = true;
+        enabled.personal_discovery_insights = true;
+        let saved = toml::to_string(&enabled).expect("enabled general settings serialize");
+        assert!(saved.contains("hide_unwatched_episode_spoilers = true"));
+        assert!(saved.contains("personal_discovery_insights = true"));
+        let reparsed: super::GeneralSettings =
+            toml::from_str(&saved).expect("enabled general settings reparse");
+        assert!(reparsed.hide_unwatched_episode_spoilers);
+        assert!(reparsed.personal_discovery_insights);
+    }
+
+    #[test]
+    fn update_channel_defaults_to_stable_omits_default_and_accepts_aliases() {
+        let defaults = super::UpdateSettings::default();
+        assert_eq!(defaults.channel, super::UpdateChannel::Stable);
+        let serialized = toml::to_string(&defaults).expect("default updates serialize");
+        assert!(
+            !serialized.contains("channel"),
+            "default stable channel should be omitted: {serialized}"
+        );
+
+        let nightly = super::UpdateSettings {
+            channel: super::UpdateChannel::Nightly,
+            ..defaults
+        };
+        let saved = toml::to_string(&nightly).expect("nightly updates serialize");
+        assert!(saved.contains("channel = \"nightly\""), "{saved}");
+        let reparsed: super::UpdateSettings =
+            toml::from_str(&saved).expect("nightly updates reparse");
+        assert_eq!(reparsed.channel, super::UpdateChannel::Nightly);
+
+        for alias in ["dev", "beta", "nightly"] {
+            let parsed: super::UpdateSettings =
+                toml::from_str(&format!("channel = \"{alias}\"\n")).expect("alias parses");
+            assert_eq!(parsed.channel, super::UpdateChannel::Nightly);
+        }
     }
 }

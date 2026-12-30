@@ -25,7 +25,7 @@ pub use app::{
 };
 
 pub use kattri_client_core::playback_reporting::PlaybackReportAction;
-pub use theme::{Palette, active_palette};
+pub use theme::{Palette, active_palette, readable_on};
 pub use trickplay::SeekThumbnail;
 pub use ui::profile_picker::RestartRequest;
 pub use ui::{live_tv, music};
@@ -50,4 +50,33 @@ pub use worker::{DownloadedSubtitle, PreparedPlayback};
 /// Label of the player's Search subtitles entry, from the UI catalog.
 pub fn search_subtitles_label() -> &'static str {
     ui::ui_text(kattri_i18n::ids::ITEM_MENU_SEARCH_SUBTITLES)
+}
+
+/// Player captions shared by the native host and the settings pages.
+#[derive(Clone, Copy)]
+pub enum PlayerLabel {
+    Play,
+    Pause,
+    Audio,
+    Subtitles,
+    Video,
+    More,
+    Automatic,
+    Off,
+}
+
+impl PlayerLabel {
+    pub fn text(self) -> &'static str {
+        use kattri_i18n::ids;
+        ui::ui_text(match self {
+            Self::Play => ids::PLAYBACK_BUTTON_PLAY,
+            Self::Pause => ids::SETTINGS_ACTION_PAUSE,
+            Self::Audio => ids::SETTINGS_TAB_AUDIO,
+            Self::Subtitles => ids::SETTINGS_TAB_SUBTITLES,
+            Self::Video => ids::SETTINGS_TAB_VIDEO,
+            Self::More => ids::SHELL_NAV_MORE,
+            Self::Automatic => ids::SETTINGS_MEDIA_LAYOUT_AUTO,
+            Self::Off => ids::SETTINGS_GENERAL_BACKDROP_OFF,
+        })
+    }
 }

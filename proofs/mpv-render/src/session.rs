@@ -55,7 +55,6 @@ fn worker_reply_error(error: mpsc::RecvTimeoutError) -> MpvError {
 const MPV_ERROR_INVALID_PARAMETER: std::ffi::c_int = -4;
 
 const WORKER_QUEUE_CAPACITY: usize = 128;
-const MAX_IN_FLIGHT_TRACK_READS: usize = 64;
 const MAX_TRACK_TEXT_BYTES: usize = 4096;
 const MAX_STORED_TRACK_INVENTORIES: usize = 32;
 const MAX_STORED_CAPABILITY_SNAPSHOTS: usize = 8;
@@ -1475,289 +1474,44 @@ enum SessionMode {
     SoftwareNull,
 }
 
-#[derive(Clone, Copy)]
-enum TrackField {
-    Id,
-    Kind,
-    Title,
-    Language,
-    Codec,
-    Decoder,
-    Selected,
-    External,
-    Default,
-    Forced,
-    VisualImpaired,
-    HearingImpaired,
-    Channels,
-    SampleRate,
-}
-
-impl TrackField {
-    const fn property_name(self) -> &'static str {
-        match self {
-            Self::Id => "id",
-            Self::Kind => "type",
-            Self::Title => "title",
-            Self::Language => "lang",
-            Self::Codec => "codec",
-            Self::Decoder => "decoder",
-            Self::Selected => "selected",
-            Self::External => "external",
-            Self::Default => "default",
-            Self::Forced => "forced",
-            Self::VisualImpaired => "visual-impaired",
-            Self::HearingImpaired => "hearing-impaired",
-            Self::Channels => "demux-channels",
-            Self::SampleRate => "demux-samplerate",
-        }
-    }
-
-    const fn format(self) -> i32 {
-        match self {
-            Self::Id | Self::SampleRate => MPV_FORMAT_INT64,
-            Self::Kind
-            | Self::Title
-            | Self::Language
-            | Self::Codec
-            | Self::Decoder
-            | Self::Channels => MPV_FORMAT_STRING,
-            Self::Selected
-            | Self::External
-            | Self::Default
-            | Self::Forced
-            | Self::VisualImpaired
-            | Self::HearingImpaired => MPV_FORMAT_FLAG,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TrackReadTarget {
-    Field { index: usize, field: TrackField },
-    AudioSelection,
-    SubtitleSelection,
-}
-
-struct TrackReadRequest {
-    property: CString,
-    format: i32,
-    target: TrackReadTarget,
-}
+mod track_snapshot;
+use track_snapshot::{Part as TrackPart, Snapshot as PendingTrackInventory};
 
 enum PendingRead {
     Playback(PlaybackProperty),
     ChapterList,
-    TrackCount {
-        inventory_id: u64,
-    },
-    TrackValue {
-        inventory_id: u64,
-        target: TrackReadTarget,
-        property: String,
-    },
-}
-
-struct PendingTrackInventory {
-    session_id: u64,
-    generation: u64,
-    tracks: Vec<RawTrack>,
-    audio_selection: Option<String>,
-    subtitle_selection: Option<String>,
-    queued_reads: VecDeque<TrackReadRequest>,
-    in_flight: usize,
-}
-
-enum TrackReadValue {
-    Unavailable,
-    String(String),
-    Integer(i64),
-    Flag(bool),
-}
-
-fn track_read_queue(count: usize) -> VecDeque<TrackReadRequest> {
-    let mut reads = VecDeque::with_capacity(count * 14 + 2);
-    reads.push_back(TrackReadRequest {
-        property: c"aid".to_owned(),
-        format: MPV_FORMAT_STRING,
-        target: TrackReadTarget::AudioSelection,
-    });
-    reads.push_back(TrackReadRequest {
-        property: c"sid".to_owned(),
-        format: MPV_FORMAT_STRING,
-        target: TrackReadTarget::SubtitleSelection,
-    });
-    let fields = [
-        TrackField::Id,
-        TrackField::Kind,
-        TrackField::Title,
-        TrackField::Language,
-        TrackField::Codec,
-        TrackField::Decoder,
-        TrackField::Selected,
-        TrackField::External,
-        TrackField::Default,
-        TrackField::Forced,
-        TrackField::VisualImpaired,
-        TrackField::HearingImpaired,
-        TrackField::Channels,
-        TrackField::SampleRate,
-    ];
-    for index in 0..count {
-        for field in fields {
-            // The names are ASCII built here, so a NUL cannot occur; skip rather than panic.
-            let Ok(property) =
-                CString::new(format!("track-list/{index}/{}", field.property_name()))
-            else {
-                continue;
-            };
-            reads.push_back(TrackReadRequest {
-                property,
-                format: field.format(),
-                target: TrackReadTarget::Field { index, field },
-            });
-        }
-    }
-    reads
-}
-
-fn decode_track_read_value(
-    property: &str,
-    expected_format: i32,
-    error: i32,
-    event_data: *mut c_void,
-) -> Result<TrackReadValue, TrackInventoryError> {
-    if error < 0 || event_data.is_null() {
-        return Ok(TrackReadValue::Unavailable);
-    }
-
-    // SAFETY: GET_PROPERTY_REPLY data is mpv_event_property* according to the
-    // documented client API; this copy occurs before the next mpv_wait_event.
-    let property_event = unsafe { &*event_data.cast::<MpvEventProperty>() };
-    if property_event.format == MPV_FORMAT_NONE {
-        return Ok(TrackReadValue::Unavailable);
-    }
-    if property_event.format != expected_format {
-        return Err(TrackInventoryError::UnexpectedPropertyFormat {
-            property: property.to_owned(),
-            format: property_event.format,
-        });
-    }
-    if property_event.data.is_null() {
-        return Ok(TrackReadValue::Unavailable);
-    }
-
-    match expected_format {
-        MPV_FORMAT_STRING => {
-            // SAFETY: The client header specifies MPV_FORMAT_STRING event data
-            // as a pointer to a char*; its C string is event-owned and copied
-            // before the next wait. The value is lossy UTF-8 because mpv tags
-            // are not guaranteed to use UTF-8 on every platform/container.
-            let value = unsafe {
-                ptr::read_unaligned(property_event.data.cast::<*const std::ffi::c_char>())
-            };
-            if value.is_null() {
-                return Ok(TrackReadValue::Unavailable);
-            }
-            // SAFETY: libmpv supplies a NUL-terminated string for this format.
-            let bytes = unsafe { CStr::from_ptr(value) }.to_bytes();
-            let bounded = &bytes[..bytes.len().min(MAX_TRACK_TEXT_BYTES)];
-            Ok(TrackReadValue::String(
-                String::from_utf8_lossy(bounded).into_owned(),
-            ))
-        }
-        MPV_FORMAT_INT64 => {
-            // SAFETY: The returned format was checked and data is non-null.
-            let value = unsafe { ptr::read_unaligned(property_event.data.cast::<i64>()) };
-            Ok(TrackReadValue::Integer(value))
-        }
-        MPV_FORMAT_FLAG => {
-            // SAFETY: MPV_FORMAT_FLAG is a C int, as declared in client.h.
-            let value =
-                unsafe { ptr::read_unaligned(property_event.data.cast::<std::ffi::c_int>()) };
-            match value {
-                0 => Ok(TrackReadValue::Flag(false)),
-                1 => Ok(TrackReadValue::Flag(true)),
-                _ => Err(TrackInventoryError::InvalidPropertyValue {
-                    property: property.to_owned(),
-                }),
-            }
-        }
-        format => Err(TrackInventoryError::UnexpectedPropertyFormat {
-            property: property.to_owned(),
-            format,
-        }),
-    }
-}
-
-fn apply_track_read(
-    pending: &mut PendingTrackInventory,
-    target: TrackReadTarget,
-    value: TrackReadValue,
-) {
-    match target {
-        TrackReadTarget::AudioSelection => {
-            pending.audio_selection = match value {
-                TrackReadValue::String(value) => Some(value),
-                TrackReadValue::Unavailable => None,
-                TrackReadValue::Integer(_) | TrackReadValue::Flag(_) => None,
-            };
-        }
-        TrackReadTarget::SubtitleSelection => {
-            pending.subtitle_selection = match value {
-                TrackReadValue::String(value) => Some(value),
-                TrackReadValue::Unavailable => None,
-                TrackReadValue::Integer(_) | TrackReadValue::Flag(_) => None,
-            };
-        }
-        TrackReadTarget::Field { index, field } => {
-            let Some(track) = pending.tracks.get_mut(index) else {
-                return;
-            };
-            match (field, value) {
-                (TrackField::Id, TrackReadValue::Integer(value)) => track.id = Some(value),
-                (TrackField::Kind, TrackReadValue::String(value)) => track.kind = Some(value),
-                (TrackField::Title, TrackReadValue::String(value)) => track.title = Some(value),
-                (TrackField::Language, TrackReadValue::String(value)) => {
-                    track.language = Some(value);
-                }
-                (TrackField::Codec, TrackReadValue::String(value)) => track.codec = Some(value),
-                (TrackField::Decoder, TrackReadValue::String(value)) => {
-                    track.decoder = Some(value);
-                }
-                (TrackField::Selected, TrackReadValue::Flag(value)) => {
-                    track.selected = Some(value);
-                }
-                (TrackField::External, TrackReadValue::Flag(value)) => {
-                    track.external = Some(value);
-                }
-                (TrackField::Default, TrackReadValue::Flag(value)) => {
-                    track.default = Some(value);
-                }
-                (TrackField::Forced, TrackReadValue::Flag(value)) => track.forced = Some(value),
-                (TrackField::VisualImpaired, TrackReadValue::Flag(value)) => {
-                    track.visual_impaired = Some(value);
-                }
-                (TrackField::HearingImpaired, TrackReadValue::Flag(value)) => {
-                    track.hearing_impaired = Some(value);
-                }
-                (TrackField::Channels, TrackReadValue::String(value)) => {
-                    track.channels = Some(value);
-                }
-                (TrackField::SampleRate, TrackReadValue::Integer(value)) => {
-                    track.sample_rate_hz = Some(value);
-                }
-                (_, TrackReadValue::Unavailable) => {}
-                _ => {}
-            }
-        }
-    }
+    Track { inventory_id: u64, part: TrackPart },
 }
 
 struct WakeupContext {
     gate: CallbackGate,
     worker_tx: SyncSender<WorkerMessage>,
     wake_pending: AtomicBool,
+}
+
+fn gpu_shader_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|root| {
+                std::path::PathBuf::from(root)
+                    .join("Jetfin")
+                    .join("gpu-shader-cache")
+            })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| std::path::PathBuf::from(home).join(".cache"))
+            })
+            .map(|root| root.join("jetfin").join("gpu-shader-cache"))
+    }
 }
 
 fn worker_main(
@@ -1789,7 +1543,9 @@ fn worker_main(
             (c"sigmoid-upscaling", c"yes"),
             (c"deband", c"yes"),
             (c"fbo-format", c"rgba16f"),
-            (c"hr-seek", c"yes"),
+            // `hr-seek=default` keeps explicit seeks exact without forcing a full
+            // GOP keyframe re-decode and HTTP Range seek on every `aid`/`sid` switch.
+            (c"hr-seek", c"default"),
             // Do not let either mpv's libcurl backend or FFmpeg's HTTP backend
             // forward playback headers through an unvalidated redirect.
             (c"curl-max-redirects", c"0"),
@@ -1844,6 +1600,47 @@ fn worker_main(
                 code: option_result,
             }));
             return;
+        }
+    }
+    if matches!(mode, SessionMode::Render) {
+        // Best-effort startup & track-switch tuning: applied if supported by the
+        // loaded libmpv build, never fatal on older/minimal builds.
+        // mpv also reads through forward seeks within this buffer. Keep the fallback
+        // below short MKV tail-index distances until the source size is known.
+        let perf_options: &[(&CStr, &CStr)] = &[
+            (c"stream-buffer-size", c"4194304"),
+            (c"hr-seek-framedrop", c"yes"),
+            (c"demuxer-lavf-probesize", c"1048576"),
+            (c"demuxer-lavf-analyzeduration", c"1"),
+            (c"cache-pause-initial", c"no"),
+            (c"cache-pause-wait", c"0.15"),
+            (c"sub-auto", c"no"),
+            (c"audio-stream-silence", c"yes"),
+            (c"demuxer-mkv-subtitle-preroll", c"yes"),
+            (c"demuxer-mkv-subtitle-preroll-secs", c"2"),
+        ];
+        for &(option_name, option_value) in perf_options {
+            // SAFETY: handle is uninitialized and owned by this thread; static C strings.
+            unsafe {
+                let _ = (api.functions.set_option_string)(
+                    handle,
+                    option_name.as_ptr(),
+                    option_value.as_ptr(),
+                );
+            }
+        }
+        if let Some(cache_dir) = gpu_shader_cache_dir()
+            && std::fs::create_dir_all(&cache_dir).is_ok()
+            && let Ok(c_dir) = CString::new(cache_dir.to_string_lossy().as_bytes())
+        {
+            // SAFETY: handle is uninitialized and owned by this thread; c_dir is NUL-terminated.
+            unsafe {
+                let _ = (api.functions.set_option_string)(
+                    handle,
+                    c"gpu-shader-cache-dir".as_ptr(),
+                    c_dir.as_ptr(),
+                );
+            }
         }
     }
     // SAFETY: handle remains owned by this worker; initialization is serialized
@@ -1982,43 +1779,35 @@ fn worker_main(
                     continue;
                 }
                 let generation = core.track_generation.load(Ordering::Acquire);
-                pending_track_inventories.insert(
-                    id,
-                    PendingTrackInventory {
-                        session_id,
-                        generation,
-                        tracks: Vec::new(),
-                        audio_selection: None,
-                        subtitle_selection: None,
-                        queued_reads: VecDeque::new(),
-                        in_flight: 0,
-                    },
-                );
-                let read_id = NEXT_ASYNC_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: The C string is valid for the call, uses the
-                // documented track-list/count property, and mpv reports an
-                // INT64 result through the owner-thread event queue.
-                let code = unsafe {
-                    (api.functions.get_property_async)(
-                        handle,
+                pending_track_inventories
+                    .insert(id, PendingTrackInventory::new(session_id, generation));
+                for part in TrackPart::ALL {
+                    let read_id = NEXT_ASYNC_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+                    let (name, format) = part.property();
+                    // SAFETY: Static property name and supported format, submitted by the owner.
+                    let code = unsafe {
+                        (api.functions.get_property_async)(handle, read_id, name.as_ptr(), format)
+                    };
+                    if code < 0 {
+                        pending_track_inventories.remove(&id);
+                        send_track_inventory_result(
+                            &event_tx,
+                            &core,
+                            id,
+                            Err(TrackInventoryError::PropertyReadFailed {
+                                property: name.to_string_lossy().into_owned(),
+                                code,
+                            }),
+                        );
+                        break;
+                    }
+                    pending_reads.insert(
                         read_id,
-                        c"track-list/count".as_ptr(),
-                        MPV_FORMAT_INT64,
-                    )
-                };
-                if code < 0 {
-                    finish_track_inventory(
-                        &event_tx,
-                        &core,
-                        &mut pending_track_inventories,
-                        id,
-                        Err(TrackInventoryError::PropertyReadFailed {
-                            property: "track-list/count".to_owned(),
-                            code,
-                        }),
+                        PendingRead::Track {
+                            inventory_id: id,
+                            part,
+                        },
                     );
-                } else {
-                    pending_reads.insert(read_id, PendingRead::TrackCount { inventory_id: id });
                 }
                 drain_queued_events!();
             }
@@ -2250,7 +2039,7 @@ fn drain_events(
                         value: decode_property_read_value(property, event.error, event.data),
                     },
                     PendingRead::ChapterList => {
-                        let result = decode_chapter_list_reply(api, event.error, event.data);
+                        let result = decode_chapter_list_reply(event.error, event.data);
                         send_chapter_list_result(
                             sender,
                             core,
@@ -2260,38 +2049,28 @@ fn drain_events(
                         );
                         continue;
                     }
-                    PendingRead::TrackCount { inventory_id } => {
-                        handle_track_count_reply(
-                            api,
-                            handle,
-                            sender,
-                            core,
-                            pending_reads,
-                            pending_track_inventories,
-                            inventory_id,
-                            event.error,
-                            event.data,
-                        );
-                        continue;
-                    }
-                    PendingRead::TrackValue {
-                        inventory_id,
-                        target,
-                        property,
-                    } => {
-                        handle_track_value_reply(
-                            api,
-                            handle,
-                            sender,
-                            core,
-                            pending_reads,
-                            pending_track_inventories,
-                            inventory_id,
-                            target,
-                            &property,
-                            event.error,
-                            event.data,
-                        );
+                    PendingRead::Track { inventory_id, part } => {
+                        let Some(mut snapshot) = pending_track_inventories.remove(&inventory_id)
+                        else {
+                            // A failed sibling read has already finished this request.
+                            continue;
+                        };
+                        let generation = core.track_generation.load(Ordering::Acquire);
+                        // SAFETY: GET_PROPERTY_REPLY borrows an event property until the
+                        // next wait. The snapshot copies all data before returning.
+                        let received = unsafe {
+                            let reply = event.data.cast::<MpvEventProperty>().as_ref();
+                            snapshot.receive(generation, part, event.error, reply)
+                        };
+                        let result = match received {
+                            Ok(false) => {
+                                pending_track_inventories.insert(inventory_id, snapshot);
+                                continue;
+                            }
+                            Ok(true) => snapshot.finish(),
+                            Err(error) => Err(error),
+                        };
+                        send_track_inventory_result(sender, core, inventory_id, result);
                         continue;
                     }
                 }
@@ -2359,298 +2138,6 @@ fn drain_events(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // The owner-thread state is needed to validate and finish this async read.
-fn handle_track_count_reply(
-    api: &Api,
-    handle: *mut MpvHandle,
-    sender: &mpsc::Sender<MpvEvent>,
-    core: &Core,
-    pending_reads: &mut HashMap<u64, PendingRead>,
-    pending_track_inventories: &mut HashMap<u64, PendingTrackInventory>,
-    inventory_id: u64,
-    error: i32,
-    event_data: *mut c_void,
-) {
-    if error < 0 {
-        finish_track_inventory(
-            sender,
-            core,
-            pending_track_inventories,
-            inventory_id,
-            Err(TrackInventoryError::PropertyReadFailed {
-                property: "track-list/count".to_owned(),
-                code: error,
-            }),
-        );
-        return;
-    }
-    let count =
-        match decode_track_read_value("track-list/count", MPV_FORMAT_INT64, error, event_data) {
-            Ok(TrackReadValue::Integer(value)) => match usize::try_from(value) {
-                Ok(value) => value,
-                Err(_) => {
-                    finish_track_inventory(
-                        sender,
-                        core,
-                        pending_track_inventories,
-                        inventory_id,
-                        Err(TrackInventoryError::InvalidTrackCount),
-                    );
-                    return;
-                }
-            },
-            Ok(TrackReadValue::Unavailable) => {
-                finish_track_inventory(
-                    sender,
-                    core,
-                    pending_track_inventories,
-                    inventory_id,
-                    Err(TrackInventoryError::InvalidTrackCount),
-                );
-                return;
-            }
-            Ok(TrackReadValue::String(_) | TrackReadValue::Flag(_)) => {
-                finish_track_inventory(
-                    sender,
-                    core,
-                    pending_track_inventories,
-                    inventory_id,
-                    Err(TrackInventoryError::InvalidTrackCount),
-                );
-                return;
-            }
-            Err(error) => {
-                finish_track_inventory(
-                    sender,
-                    core,
-                    pending_track_inventories,
-                    inventory_id,
-                    Err(error),
-                );
-                return;
-            }
-        };
-    if count > MAX_TRACK_COUNT {
-        finish_track_inventory(
-            sender,
-            core,
-            pending_track_inventories,
-            inventory_id,
-            Err(TrackInventoryError::TooManyTracks {
-                count,
-                limit: MAX_TRACK_COUNT,
-            }),
-        );
-        return;
-    }
-    if core.track_generation.load(Ordering::Acquire)
-        != pending_track_inventories
-            .get(&inventory_id)
-            .map_or(0, |pending| pending.generation)
-    {
-        finish_track_inventory(
-            sender,
-            core,
-            pending_track_inventories,
-            inventory_id,
-            Err(TrackInventoryError::StaleSnapshot),
-        );
-        return;
-    }
-    if let Some(pending) = pending_track_inventories.get_mut(&inventory_id) {
-        pending.tracks = vec![RawTrack::default(); count];
-        pending.queued_reads = track_read_queue(count);
-    } else {
-        return;
-    }
-    schedule_track_reads(
-        api,
-        handle,
-        sender,
-        core,
-        pending_reads,
-        pending_track_inventories,
-        inventory_id,
-    );
-}
-
-#[allow(clippy::too_many_arguments)] // The owner-thread state is needed to validate and finish this async read.
-fn handle_track_value_reply(
-    api: &Api,
-    handle: *mut MpvHandle,
-    sender: &mpsc::Sender<MpvEvent>,
-    core: &Core,
-    pending_reads: &mut HashMap<u64, PendingRead>,
-    pending_track_inventories: &mut HashMap<u64, PendingTrackInventory>,
-    inventory_id: u64,
-    target: TrackReadTarget,
-    property: &str,
-    error: i32,
-    event_data: *mut c_void,
-) {
-    let Some(pending) = pending_track_inventories.get(&inventory_id) else {
-        return;
-    };
-    if core.track_generation.load(Ordering::Acquire) != pending.generation {
-        finish_track_inventory(
-            sender,
-            core,
-            pending_track_inventories,
-            inventory_id,
-            Err(TrackInventoryError::StaleSnapshot),
-        );
-        return;
-    }
-    let format = match target {
-        TrackReadTarget::Field { field, .. } => field.format(),
-        TrackReadTarget::AudioSelection | TrackReadTarget::SubtitleSelection => MPV_FORMAT_STRING,
-    };
-    let value = match decode_track_read_value(property, format, error, event_data) {
-        Ok(value) => value,
-        Err(error) => {
-            finish_track_inventory(
-                sender,
-                core,
-                pending_track_inventories,
-                inventory_id,
-                Err(error),
-            );
-            return;
-        }
-    };
-    if let Some(pending) = pending_track_inventories.get_mut(&inventory_id) {
-        apply_track_read(pending, target, value);
-        pending.in_flight = pending.in_flight.saturating_sub(1);
-    }
-    schedule_track_reads(
-        api,
-        handle,
-        sender,
-        core,
-        pending_reads,
-        pending_track_inventories,
-        inventory_id,
-    );
-}
-
-fn schedule_track_reads(
-    api: &Api,
-    handle: *mut MpvHandle,
-    sender: &mpsc::Sender<MpvEvent>,
-    core: &Core,
-    pending_reads: &mut HashMap<u64, PendingRead>,
-    pending_track_inventories: &mut HashMap<u64, PendingTrackInventory>,
-    inventory_id: u64,
-) {
-    loop {
-        let request = {
-            let Some(pending) = pending_track_inventories.get_mut(&inventory_id) else {
-                return;
-            };
-            if pending.in_flight >= MAX_IN_FLIGHT_TRACK_READS {
-                None
-            } else {
-                pending.queued_reads.pop_front()
-            }
-        };
-        let Some(request) = request else {
-            break;
-        };
-        if pending_track_inventories
-            .get(&inventory_id)
-            .is_some_and(|pending| {
-                core.track_generation.load(Ordering::Acquire) != pending.generation
-            })
-        {
-            finish_track_inventory(
-                sender,
-                core,
-                pending_track_inventories,
-                inventory_id,
-                Err(TrackInventoryError::StaleSnapshot),
-            );
-            return;
-        }
-
-        let request_id = NEXT_ASYNC_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        let property = request.property.to_string_lossy().into_owned();
-        // SAFETY: This async property request runs on the owner thread. Its
-        // NUL-terminated generated property name and documented format remain
-        // valid for the call; the copied result is routed by request ID.
-        let code = unsafe {
-            (api.functions.get_property_async)(
-                handle,
-                request_id,
-                request.property.as_ptr(),
-                request.format,
-            )
-        };
-        if code < 0 {
-            finish_track_inventory(
-                sender,
-                core,
-                pending_track_inventories,
-                inventory_id,
-                Err(TrackInventoryError::PropertyReadFailed { property, code }),
-            );
-            return;
-        }
-        pending_reads.insert(
-            request_id,
-            PendingRead::TrackValue {
-                inventory_id,
-                target: request.target,
-                property,
-            },
-        );
-        if let Some(pending) = pending_track_inventories.get_mut(&inventory_id) {
-            pending.in_flight += 1;
-        }
-    }
-    finish_track_inventory_if_ready(sender, core, pending_track_inventories, inventory_id);
-}
-
-fn finish_track_inventory_if_ready(
-    sender: &mpsc::Sender<MpvEvent>,
-    core: &Core,
-    pending_track_inventories: &mut HashMap<u64, PendingTrackInventory>,
-    inventory_id: u64,
-) {
-    let ready = pending_track_inventories
-        .get(&inventory_id)
-        .is_some_and(|pending| pending.in_flight == 0 && pending.queued_reads.is_empty());
-    if !ready {
-        return;
-    }
-    let Some(pending) = pending_track_inventories.remove(&inventory_id) else {
-        return;
-    };
-    let result = if core.track_generation.load(Ordering::Acquire) != pending.generation {
-        Err(TrackInventoryError::StaleSnapshot)
-    } else {
-        parse_track_inventory(
-            pending.tracks,
-            pending.audio_selection.as_deref(),
-            pending.subtitle_selection.as_deref(),
-            pending.session_id,
-            pending.generation,
-        )
-    };
-    send_track_inventory_result(sender, core, inventory_id, result);
-}
-
-fn finish_track_inventory(
-    sender: &mpsc::Sender<MpvEvent>,
-    core: &Core,
-    pending_track_inventories: &mut HashMap<u64, PendingTrackInventory>,
-    inventory_id: u64,
-    result: Result<TrackInventory, TrackInventoryError>,
-) {
-    if pending_track_inventories.remove(&inventory_id).is_some() {
-        send_track_inventory_result(sender, core, inventory_id, result);
-    }
-}
-
 fn send_track_inventory_result(
     sender: &mpsc::Sender<MpvEvent>,
     core: &Core,
@@ -2697,7 +2184,6 @@ fn send_chapter_list_result(
 }
 
 fn decode_chapter_list_reply(
-    api: &Api,
     mpv_error: i32,
     event_data: *mut c_void,
 ) -> Result<Vec<Chapter>, ChapterListError> {
@@ -2715,40 +2201,9 @@ fn decode_chapter_list_reply(
         return Err(ChapterListError::InvalidNode);
     }
 
-    let node_pointer = property_event.data.cast::<MpvNode>();
-    // SAFETY: the successful property result contains an mpv_node pointer and
-    // this function pairs it with libmpv's documented node cleanup function.
-    unsafe { parse_and_free_chapter_node(node_pointer, api.functions.free_node_contents) }
-}
-
-struct NodeContentsGuard {
-    free_node_contents: unsafe extern "C" fn(*mut MpvNode),
-    node: *mut MpvNode,
-}
-
-impl Drop for NodeContentsGuard {
-    fn drop(&mut self) {
-        // SAFETY: this guard is created only for a non-null node returned by a
-        // successful MPV_FORMAT_NODE property read, and is dropped once.
-        unsafe { (self.free_node_contents)(self.node) };
-    }
-}
-
-unsafe fn parse_and_free_chapter_node(
-    node: *mut MpvNode,
-    free_node_contents: unsafe extern "C" fn(*mut MpvNode),
-) -> Result<Vec<Chapter>, ChapterListError> {
-    if node.is_null() {
-        return Err(ChapterListError::InvalidNode);
-    }
-    // SAFETY: The caller passes a successful MPV_FORMAT_NODE response owned by
-    // libmpv. The guard guarantees cleanup even when parsing returns an error.
-    let _contents = NodeContentsGuard {
-        free_node_contents,
-        node,
-    };
-    // SAFETY: Non-null node pointer was validated immediately above.
-    unsafe { parse_chapter_list(&*node) }
+    // SAFETY: Asynchronous replies are owned and released by mpv_wait_event.
+    // Copy the chapters now. Only synchronous mpv_get_property nodes need freeing.
+    unsafe { parse_chapter_list(&*property_event.data.cast::<MpvNode>()) }
 }
 
 unsafe fn parse_chapter_list(node: &MpvNode) -> Result<Vec<Chapter>, ChapterListError> {
@@ -3461,38 +2916,25 @@ mod tests {
     }
 
     #[test]
-    fn chapter_node_contents_are_freed_even_when_parsing_fails() {
-        static FREE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-        unsafe extern "C" fn count_free(_node: *mut MpvNode) {
-            FREE_COUNT.fetch_add(1, Ordering::Relaxed);
+    fn chapter_event_remains_borrowed_on_success_and_parse_failure() {
+        let mut fixture = chapter_list_fixture(&[(Some("Valid"), 1.0)]);
+        let mut reply = MpvEventProperty {
+            _name: c"chapter-list".as_ptr(),
+            format: MPV_FORMAT_NODE,
+            data: (&mut fixture.root as *mut MpvNode).cast(),
+        };
+        let event = (&mut reply as *mut MpvEventProperty).cast();
+        for _ in 0..2 {
+            let chapters = decode_chapter_list_reply(0, event).unwrap();
+            assert_eq!(chapters[0].title.as_deref(), Some("Valid"));
         }
-
-        FREE_COUNT.store(0, Ordering::Relaxed);
-        let malformed = Box::new(MpvNode {
-            value: MpvNodeValue { integer: 0 },
-            format: MPV_FORMAT_NODE_MAP,
-        });
-        assert_eq!(
-            unsafe {
-                parse_and_free_chapter_node((&*malformed as *const MpvNode).cast_mut(), count_free)
-            },
-            Err(ChapterListError::InvalidNode)
-        );
-        assert_eq!(FREE_COUNT.load(Ordering::Relaxed), 1);
-
-        let fixture = chapter_list_fixture(&[(Some("Valid"), 1.0)]);
-        assert_eq!(
-            unsafe {
-                parse_and_free_chapter_node(
-                    (&fixture.root as *const MpvNode).cast_mut(),
-                    count_free,
-                )
-            }
-            .map(|chapters| chapters.len()),
-            Ok(1)
-        );
-        assert_eq!(FREE_COUNT.load(Ordering::Relaxed), 2);
+        reply.data = (&mut fixture.node as *mut MpvNode).cast();
+        for _ in 0..2 {
+            assert_eq!(
+                decode_chapter_list_reply(0, (&mut reply as *mut MpvEventProperty).cast()),
+                Err(ChapterListError::InvalidNode)
+            );
+        }
     }
 
     #[test]

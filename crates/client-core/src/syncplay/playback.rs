@@ -135,6 +135,85 @@ pub fn group_command_from_wire(message: &SyncPlayMessage) -> Result<GroupCommand
     })
 }
 
+/// Runtime mismatch threshold beyond which two group members are treated as playing
+/// different cuts/edits rather than slightly differently muxed copies of the same edit.
+pub const EDIT_TIMELINE_TOLERANCE_MS: i64 = 5_000;
+
+/// Whether the local file's runtime matches the SyncPlay group's timeline closely enough
+/// for automatic drift correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineCompatibility {
+    Compatible,
+    DifferentEdit {
+        local_runtime_ms: i64,
+        group_runtime_ms: i64,
+    },
+}
+
+/// Compare local and group item runtimes to keep different cuts out of automatic seeking.
+pub fn check_timeline_compatibility(
+    local_runtime_ms: Option<i64>,
+    group_runtime_ms: Option<i64>,
+) -> TimelineCompatibility {
+    match (local_runtime_ms, group_runtime_ms) {
+        (Some(local), Some(group))
+            if local > 0
+                && group > 0
+                && local.saturating_sub(group).unsigned_abs()
+                    > EDIT_TIMELINE_TOLERANCE_MS.unsigned_abs() =>
+        {
+            TimelineCompatibility::DifferentEdit {
+                local_runtime_ms: local,
+                group_runtime_ms: group,
+            }
+        }
+        _ => TimelineCompatibility::Compatible,
+    }
+}
+
+/// Concise watch-party synchronization health indicator for OSD/status display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncHealthSummary {
+    InSync,
+    WaitingForBuffer,
+    RecoveringDrift { drift_ms: i64 },
+    DifferentEditManualSync,
+}
+
+impl SyncHealthSummary {
+    pub fn evaluate(
+        buffering: bool,
+        timeline: TimelineCompatibility,
+        drift_ms: Option<i64>,
+    ) -> Self {
+        if matches!(timeline, TimelineCompatibility::DifferentEdit { .. }) {
+            return Self::DifferentEditManualSync;
+        }
+        if buffering {
+            return Self::WaitingForBuffer;
+        }
+        if let Some(drift) = drift_ms
+            && drift.unsigned_abs() > DRIFT_THRESHOLD_MS.unsigned_abs()
+        {
+            return Self::RecoveringDrift { drift_ms: drift };
+        }
+        Self::InSync
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::InSync => "Watch Together · In sync".to_owned(),
+            Self::WaitingForBuffer => "Watch Together · Waiting for buffer".to_owned(),
+            Self::RecoveringDrift { drift_ms } => {
+                format!("Watch Together · Syncing ({drift_ms:+} ms drift)")
+            }
+            Self::DifferentEditManualSync => {
+                "Watch Together · Different cut detected (auto-sync paused)".to_owned()
+            }
+        }
+    }
+}
+
 /// Decides when a measured playback position needs one corrective seek. Pure: the caller
 /// measures the position and applies the seek. Call it only while the group is playing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +244,21 @@ impl DriftController {
         self.last_correction_local_ms = Some(local_now_ms);
         Some(expected_ms.max(0))
     }
+
+    /// Like [`Self::check`], but declines automatic seeking when the local item is a different
+    /// edit/cut from the group's timeline.
+    pub fn check_with_timeline(
+        &mut self,
+        expected_ms: i64,
+        measured_ms: i64,
+        local_now_ms: i64,
+        timeline: TimelineCompatibility,
+    ) -> Option<i64> {
+        if matches!(timeline, TimelineCompatibility::DifferentEdit { .. }) {
+            return None;
+        }
+        self.check(expected_ms, measured_ms, local_now_ms)
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +270,44 @@ mod tests {
         offset_ms: 1_000_000,
         error_bound_ms: 20,
     };
+
+    #[test]
+    fn different_edit_timelines_stay_out_of_auto_sync_and_report_health() {
+        let same_cut = check_timeline_compatibility(Some(5_400_000), Some(5_402_000));
+        assert_eq!(same_cut, TimelineCompatibility::Compatible);
+        let diff_cut = check_timeline_compatibility(Some(5_400_000), Some(5_700_000));
+        assert!(matches!(
+            diff_cut,
+            TimelineCompatibility::DifferentEdit { .. }
+        ));
+
+        let mut drift = DriftController::new();
+        assert_eq!(
+            drift.check_with_timeline(100_000, 105_000, 10_000, diff_cut),
+            None
+        );
+        assert_eq!(
+            drift.check_with_timeline(100_000, 105_000, 10_000, same_cut),
+            Some(100_000)
+        );
+
+        assert_eq!(
+            SyncHealthSummary::evaluate(true, same_cut, Some(400)).label(),
+            "Watch Together · Waiting for buffer"
+        );
+        assert_eq!(
+            SyncHealthSummary::evaluate(false, same_cut, Some(-350)).label(),
+            "Watch Together · Syncing (-350 ms drift)"
+        );
+        assert_eq!(
+            SyncHealthSummary::evaluate(false, diff_cut, Some(350)).label(),
+            "Watch Together · Different cut detected (auto-sync paused)"
+        );
+        assert_eq!(
+            SyncHealthSummary::evaluate(false, same_cut, Some(40)).label(),
+            "Watch Together · In sync"
+        );
+    }
 
     fn pause(position_ms: i64, server_time_ms: i64) -> GroupCommand {
         GroupCommand::Pause {

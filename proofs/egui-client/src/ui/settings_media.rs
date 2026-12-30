@@ -337,22 +337,25 @@ pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 }
 
 pub(super) fn audio_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
+    let advanced = crate::ui::settings::show_advanced(ui.ctx());
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
         let audio = &mut app.settings.settings_mut().audio;
+        // Keep Maximum Volume (100% / 150% / 200% / 300%) right at the top in Normal mode.
         choice(
             ui,
-            ui_text(ids::SETTINGS_MEDIA_AUDIO_OUTPUT_HEADING),
-            "settings_audio_output",
-            &mut audio.output,
-            &audio_outputs(),
+            ui_text(ids::SETTINGS_MEDIA_AUDIO_MAX_VOLUME),
+            "settings_audio_max_volume",
+            &mut audio.max_volume_percent,
+            &max_volume_labels(),
         );
         muted(
             ui,
             colors,
-            "Standard, S/PDIF, and HDMI control compressed-audio passthrough. Choose an output device below; changes apply when the next item loads.",
+            "Allow boosting volume above 100% (up to 150%, 200%, or 300%) for quiet movies.",
             12.0,
         );
+        ui.add_space(6.0);
         choice(
             ui,
             ui_text(ids::SETTINGS_MEDIA_AUDIO_CHANNEL_LAYOUT),
@@ -407,57 +410,74 @@ pub(super) fn audio_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             &mut audio.gapless,
             ui_text(ids::SETTINGS_MEDIA_AUDIO_GAPLESS),
         );
-        let exclusive_available = cfg!(windows) || cfg!(target_os = "macos");
-        ui.add_enabled(
-            exclusive_available,
-            egui::Checkbox::new(
-                &mut audio.exclusive,
-                ui_text(ids::SETTINGS_MEDIA_AUDIO_EXCLUSIVE),
-            ),
-        );
-        if !exclusive_available {
+        if advanced {
+            ui.add_space(8.0);
+            choice(
+                ui,
+                ui_text(ids::SETTINGS_MEDIA_AUDIO_OUTPUT_HEADING),
+                "settings_audio_output",
+                &mut audio.output,
+                &audio_outputs(),
+            );
             muted(
                 ui,
                 colors,
-                "Exclusive audio is available on Windows and macOS only.",
+                "Standard, S/PDIF, and HDMI control compressed-audio passthrough. Changes apply when the next item loads.",
+                12.0,
+            );
+            let exclusive_available = cfg!(windows) || cfg!(target_os = "macos");
+            ui.add_enabled(
+                exclusive_available,
+                egui::Checkbox::new(
+                    &mut audio.exclusive,
+                    ui_text(ids::SETTINGS_MEDIA_AUDIO_EXCLUSIVE),
+                ),
+            );
+            if !exclusive_available {
+                muted(
+                    ui,
+                    colors,
+                    "Exclusive audio is available on Windows and macOS only.",
+                    12.0,
+                );
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_HEADING))
+                    .size(14.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            let passthrough = &mut audio.passthrough;
+            ui.checkbox(
+                &mut passthrough.ac3,
+                ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_AC3),
+            );
+            ui.checkbox(
+                &mut passthrough.eac3,
+                ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_EAC3),
+            );
+            ui.checkbox(
+                &mut passthrough.dts,
+                ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_DTS),
+            );
+            ui.checkbox(
+                &mut passthrough.dts_hd,
+                ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_DTS_HD),
+            );
+            ui.checkbox(
+                &mut passthrough.truehd,
+                ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_TRUEHD),
+            );
+        } else {
+            ui.add_space(6.0);
+            muted(
+                ui,
+                colors,
+                "Switch to Advanced mode above for S/PDIF & HDMI bitstream passthrough, exclusive audio, equalizer, and loudness tuning.",
                 12.0,
             );
         }
-        choice(
-            ui,
-            ui_text(ids::SETTINGS_MEDIA_AUDIO_MAX_VOLUME),
-            "settings_audio_max_volume",
-            &mut audio.max_volume_percent,
-            &max_volume_labels(),
-        );
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_HEADING))
-                .size(14.0)
-                .strong()
-                .color(colors.text),
-        );
-        let passthrough = &mut audio.passthrough;
-        ui.checkbox(
-            &mut passthrough.ac3,
-            ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_AC3),
-        );
-        ui.checkbox(
-            &mut passthrough.eac3,
-            ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_EAC3),
-        );
-        ui.checkbox(
-            &mut passthrough.dts,
-            ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_DTS),
-        );
-        ui.checkbox(
-            &mut passthrough.dts_hd,
-            ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_DTS_HD),
-        );
-        ui.checkbox(
-            &mut passthrough.truehd,
-            ui_text(ids::SETTINGS_MEDIA_PASSTHROUGH_TRUEHD),
-        );
         ui.add_space(10.0);
         sound_processing(ui, audio, colors);
     });

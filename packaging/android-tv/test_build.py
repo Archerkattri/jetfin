@@ -426,6 +426,10 @@ class StoreMetadataTests(unittest.TestCase):
 
     def test_changelog_exists_for_current_version_code(self):
         version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+        if "-" in version:
+            # Prerelease dev/nightly branches do not publish production Android TV APKs or Fastlane changelogs.
+            self.assertRaises(ValueError, build.version_code, version)
+            return
         code = build.version_code(version)
         changelog = ROOT / "fastlane/metadata/android/en-US/changelogs" / f"{code}.txt"
         self.assertTrue(changelog.is_file(), f"missing changelog for versionCode {code}")
@@ -473,8 +477,10 @@ class StoreMetadataTests(unittest.TestCase):
     def test_fdroid_draft_metadata_is_pinned_unsigned_and_disabled(self):
         metadata = (ROOT / "packaging/fdroid/org.jetfin.tv.yml").read_text("utf-8")
         # The disabled recipe builds a fixed source revision independently of HEAD.
-        version = "1.0.14"
-        self.assertIn("    commit: 8443090bc5d5e78243e1f275c750c1a9b281077b\n", metadata)
+        release = tomllib.loads((ROOT / "packaging/fdroid/recipes/sources.toml").read_text("utf-8"))["release"]
+        version = release["version"]
+        self.assertRegex(release["tag_commit"], r"^[a-f0-9]{40}$")
+        self.assertIn(f"    commit: {release['tag_commit']}\n", metadata)
         self.assertIn(f"  - versionName: '{version}'\n", metadata)
         code = build.version_code(version)
         self.assertIn(f"CurrentVersion: {version}\n", metadata)

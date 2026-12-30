@@ -521,6 +521,82 @@ mod tests {
     }
 
     #[test]
+    fn every_observation_combination_starts_at_most_once_and_only_when_ready() {
+        let valid_options = observations().options;
+        for mask in 0..32 {
+            for options in [
+                OptionsState::NotLoaded,
+                OptionsState::Unusable,
+                OptionsState::Ready { pick: None },
+                valid_options,
+            ] {
+                for details in [
+                    DetailsState::Missing { loading: true },
+                    DetailsState::Missing { loading: false },
+                    DetailsState::Loaded { resume_ticks: None },
+                    DetailsState::Loaded {
+                        resume_ticks: Some(42),
+                    },
+                ] {
+                    for requested_ticks in [None, Some(i64::MIN), Some(0), Some(i64::MAX)] {
+                        let mut machine = AutoPlayMachine::new();
+                        let start_over = mask & 16 != 0;
+                        machine.request(PlayRequest {
+                            start_over,
+                            requested_ticks,
+                            ..request("movie")
+                        });
+                        let input = AutoPlayObservations {
+                            item_unchanged: mask & 1 == 0,
+                            options_failed: mask & 2 != 0,
+                            details_failed: mask & 4 != 0,
+                            start_in_flight: mask & 8 != 0,
+                            options,
+                            details,
+                        };
+                        let outcome = machine.reduce(&input);
+                        let started = matches!(
+                            outcome,
+                            AutoPlayOutcome::Finished {
+                                effect: Some(AutoPlayEffect::Start { .. })
+                            }
+                        );
+                        assert_eq!(
+                            started,
+                            mask & 15 == 0
+                                && options == valid_options
+                                && matches!(details, DetailsState::Loaded { .. })
+                        );
+                        if let AutoPlayOutcome::Finished {
+                            effect: Some(AutoPlayEffect::Start { resume_ticks, .. }),
+                        } = outcome
+                        {
+                            let saved = matches!(
+                                details,
+                                DetailsState::Loaded {
+                                    resume_ticks: Some(_)
+                                }
+                            )
+                            .then_some(42);
+                            assert_eq!(
+                                resume_ticks,
+                                requested_ticks
+                                    .map(|v| v.max(0))
+                                    .or(saved.filter(|_| !start_over))
+                            );
+                        }
+                        if outcome == AutoPlayOutcome::Waiting {
+                            assert_eq!(machine.reduce(&input), outcome);
+                            machine.cancel();
+                        }
+                        assert_eq!(machine.reduce(&observations()), AutoPlayOutcome::Idle);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_ready_request_starts_once_and_clears_itself() {
         let mut machine = AutoPlayMachine::new();
         machine.request(request("movie"));

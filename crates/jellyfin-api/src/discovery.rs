@@ -169,7 +169,85 @@ pub enum DiscoveryError {
     Socket(io::ErrorKind),
 }
 
-/// Send one Jellyfin client-discovery probe and collect bounded responses.
+/// A directed broadcast is only safe when the adapter has a real LAN prefix.
+/// In particular, a point-to-point VPN's adjacent address is another host.
+fn lan_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let local = |addr: Ipv4Addr| addr.is_private() || addr.is_link_local();
+    let bits = mask.to_bits();
+    let prefix = bits.leading_ones();
+    if !local(ip) || prefix > 30 || prefix != bits.count_ones() {
+        return None;
+    }
+    let network = Ipv4Addr::from_bits(ip.to_bits() & bits);
+    let broadcast = Ipv4Addr::from_bits(ip.to_bits() | !bits);
+    (local(network) && local(broadcast) && ip != network && ip != broadcast).then_some(broadcast)
+}
+
+fn discovery_sockets(
+    target: SocketAddr,
+) -> Result<Vec<(UdpSocket, Vec<SocketAddr>)>, DiscoveryError> {
+    use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
+    let bind = |ip| {
+        let socket = UdpSocket::bind((ip, 0))?;
+        socket.set_broadcast(true)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    };
+    let mut sockets = vec![(
+        bind(Ipv4Addr::UNSPECIFIED).map_err(socket_error)?,
+        vec![target],
+    )];
+    if target != SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT)) {
+        return Ok(sockets);
+    }
+
+    // Retain limited broadcast as a fallback when interface lookup isn't available.
+    let mut bound = Vec::new();
+    for address in NetworkInterface::show()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|interface| !interface.internal)
+        .flat_map(|interface| interface.addr)
+    {
+        let Addr::V4(addr) = address else { continue };
+        if bound.len() >= MAX_DISCOVERY_CANDIDATES {
+            break;
+        }
+        if !bound.contains(&addr.ip)
+            && let Some(destination) = addr.netmask.and_then(|mask| lan_broadcast(addr.ip, mask))
+            && let Ok(socket) = bind(addr.ip)
+        {
+            bound.push(addr.ip);
+            sockets.push((
+                socket,
+                vec![target, SocketAddr::from((destination, DISCOVERY_PORT))],
+            ));
+        }
+    }
+    Ok(sockets)
+}
+
+fn send_discovery_probes(sockets: &[(UdpSocket, Vec<SocketAddr>)]) -> Result<(), DiscoveryError> {
+    let mut any_sent = false;
+    let mut last_error = None;
+    for (socket, targets) in sockets {
+        for target in targets {
+            match socket.send_to(DISCOVERY_REQUEST, target) {
+                Ok(_) => any_sent = true,
+                Err(err) => last_error = Some(err),
+            }
+        }
+    }
+    if any_sent {
+        Ok(())
+    } else if let Some(err) = last_error {
+        Err(socket_error(err))
+    } else {
+        Err(DiscoveryError::Socket(io::ErrorKind::Other))
+    }
+}
+
+/// Send Jellyfin client-discovery probes across local IPv4 interfaces and collect bounded responses.
 ///
 /// `cancelled` is checked before sending and at least every 25 ms while
 /// receiving. A normal timeout returns all valid candidates collected so far.
@@ -185,14 +263,16 @@ pub fn discover_lan_servers(
         return Err(DiscoveryError::Cancelled);
     }
 
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(socket_error)?;
-    socket.set_broadcast(true).map_err(socket_error)?;
-    let deadline = Instant::now()
+    let sockets = discovery_sockets(options.target)?;
+
+    let start = Instant::now();
+    let deadline = start
         .checked_add(options.timeout)
         .ok_or(DiscoveryError::InvalidOptions)?;
-    socket
-        .send_to(DISCOVERY_REQUEST, options.target)
-        .map_err(socket_error)?;
+    let retry_at = start.checked_add(options.timeout / 2);
+    let mut retried = false;
+
+    send_discovery_probes(&sockets)?;
 
     let mut candidates = Vec::with_capacity(options.max_candidates);
     let mut datagrams_seen = 0;
@@ -203,44 +283,74 @@ pub fn discover_lan_servers(
             return Err(DiscoveryError::Cancelled);
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             break;
         }
-        socket
-            .set_read_timeout(Some(
+        if !retried && candidates.is_empty() && retry_at.is_some_and(|at| now >= at) {
+            let _ = send_discovery_probes(&sockets);
+            retried = true;
+        }
+
+        let mut received_any = false;
+        for (socket, _) in &sockets {
+            loop {
+                if datagrams_seen >= options.max_datagrams
+                    || candidates.len() >= options.max_candidates
+                {
+                    break;
+                }
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, source)) => {
+                        received_any = true;
+                        datagrams_seen += 1;
+                        if length > MAX_DISCOVERY_DATAGRAM_BYTES {
+                            continue;
+                        }
+                        let Some(candidate) = parse_candidate(&buffer[..length], source) else {
+                            continue;
+                        };
+                        if candidates.iter().any(|existing: &DiscoveryCandidate| {
+                            existing.id == candidate.id && existing.address == candidate.address
+                        }) {
+                            continue;
+                        }
+                        candidates.push(candidate);
+                    }
+                    // Winsock discards the excess bytes and returns WSAEMSGSIZE.
+                    #[cfg(windows)]
+                    Err(error) if error.raw_os_error() == Some(10040) => {
+                        received_any = true;
+                        datagrams_seen += 1;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock
+                                | io::ErrorKind::TimedOut
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(socket_error(error)),
+                }
+            }
+            if candidates.len() == options.max_candidates {
+                break;
+            }
+        }
+        if candidates.len() == options.max_candidates {
+            break;
+        }
+        if !received_any {
+            std::thread::sleep(
                 remaining
                     .min(READ_POLL_INTERVAL)
                     .max(Duration::from_millis(1)),
-            ))
-            .map_err(socket_error)?;
-
-        match socket.recv_from(&mut buffer) {
-            Ok((length, source)) => {
-                datagrams_seen += 1;
-                if length > MAX_DISCOVERY_DATAGRAM_BYTES {
-                    continue;
-                }
-                let Some(candidate) = parse_candidate(&buffer[..length], source) else {
-                    continue;
-                };
-                if candidates.iter().any(|existing: &DiscoveryCandidate| {
-                    existing.id == candidate.id && existing.address == candidate.address
-                }) {
-                    continue;
-                }
-                candidates.push(candidate);
-                if candidates.len() == options.max_candidates {
-                    break;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(socket_error(error)),
+            );
         }
     }
 
@@ -307,4 +417,33 @@ fn has_user_info(raw_url: &str) -> bool {
 
 fn valid_text_field(value: &str, max_bytes: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_is_the_last_address_of_a_private_non_point_to_point_subnet() {
+        let ip = Ipv4Addr::new(10, 23, 46, 5);
+        for prefix in 0..=32 {
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            let result = lan_broadcast(ip, Ipv4Addr::from_bits(mask));
+            assert_eq!(result.is_some(), (8..=30).contains(&prefix));
+            if let Some(addr) = result {
+                assert_eq!(ip.to_bits() & mask, addr.to_bits() & mask);
+                assert_eq!(addr.to_bits() & !mask, !mask);
+            }
+        }
+        for bits in [0xff00ff00, 0x80000001, 0xffff00ff] {
+            assert!(lan_broadcast(ip, Ipv4Addr::from_bits(bits)).is_none());
+        }
+        for ip in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(203, 0, 113, 42),
+        ] {
+            assert!(lan_broadcast(ip, Ipv4Addr::new(255, 255, 255, 0)).is_none());
+        }
+    }
 }

@@ -17,7 +17,110 @@ use kattri_updater::{Channel, Keyring};
 
 use crate::app::KattriApp;
 use crate::theme::Palette;
+use crate::worker::release_check::ReleaseInstallStage;
 use crate::worker::update::{ApplyRequest, ReleaseCheckStatus, ReleaseInstallStatus, UpdateStatus};
+
+fn format_bytes_mb(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn format_install_stage(
+    version: &str,
+    stage: &ReleaseInstallStage,
+) -> (String, Option<f32>) {
+    match stage {
+        ReleaseInstallStage::CheckingChecksum => (
+            format!("Checking update checksum for Jetfin {version}…"),
+            None,
+        ),
+        ReleaseInstallStage::Downloading {
+            downloaded_bytes,
+            total_bytes: Some(total),
+        } if *total > 0 => {
+            let fraction = (*downloaded_bytes as f64 / *total as f64).clamp(0.0, 1.0) as f32;
+            let percent = (fraction * 100.0).round() as u32;
+            (
+                format!(
+                    "Downloading Jetfin {version} — {} / {} ({percent}%)",
+                    format_bytes_mb(*downloaded_bytes),
+                    format_bytes_mb(*total),
+                ),
+                // Reserve the last few percent for verification and handoff.
+                Some(fraction.min(0.95)),
+            )
+        }
+        ReleaseInstallStage::Downloading {
+            downloaded_bytes, ..
+        } => (
+            format!(
+                "Downloading Jetfin {version} — {}",
+                format_bytes_mb(*downloaded_bytes)
+            ),
+            None,
+        ),
+        ReleaseInstallStage::Verifying => (
+            format!("Verifying SHA-256 checksum for Jetfin {version}…"),
+            Some(0.96),
+        ),
+        ReleaseInstallStage::Installing => (
+            format!("Installing Jetfin {version} and restarting…"),
+            Some(1.0),
+        ),
+    }
+}
+
+pub(crate) fn paint_update_progress_bar(
+    ui: &mut Ui,
+    colors: Palette,
+    fraction: Option<f32>,
+    width: f32,
+    height: f32,
+) {
+    let desired = egui::vec2(width.max(48.0), height.max(4.0));
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let radius = (rect.height() * 0.5).min(6.0);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, colors.raised);
+    match fraction {
+        Some(f) => {
+            let clamped = f.clamp(0.0, 1.0);
+            if clamped > 0.0 {
+                let fill_w = (rect.width() * clamped).max(rect.height().min(rect.width()));
+                let fill_rect =
+                    egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+                painter.rect_filled(fill_rect, radius, colors.accent);
+            }
+        }
+        None => {
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let bar_w = (rect.width() * 0.30).max(rect.height() * 2.0);
+            let travel = rect.width() + bar_w;
+            let phase = (t * 0.85).fract();
+            let left = (rect.left() - bar_w + travel * phase).max(rect.left());
+            let right = (rect.left() - bar_w + travel * phase + bar_w).min(rect.right());
+            if right > left {
+                let fill_rect = egui::Rect::from_min_max(
+                    egui::pos2(left, rect.top()),
+                    egui::pos2(right, rect.bottom()),
+                );
+                painter.rect_filled(fill_rect, radius, colors.accent);
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+}
 
 const INSTALL_FORM_ID: &str = "kattri_update_install_form";
 
@@ -141,12 +244,13 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             sha256_url,
         } => {
             ui.add_space(4.0);
+            let message_id = if crate::worker::release_check::is_prerelease_version(version) {
+                ids::RELEASE_CHECK_NEWER_PRERELEASE
+            } else {
+                ids::RELEASE_CHECK_NEWER
+            };
             ui.label(
-                RichText::new(ui_text_args(
-                    ids::RELEASE_CHECK_NEWER,
-                    &[("version", version)],
-                ))
-                .color(colors.text),
+                RichText::new(ui_text_args(message_id, &[("version", version)])).color(colors.text),
             );
             ui.horizontal(|ui| {
                 if download_url.is_some()
@@ -166,17 +270,32 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             });
             match &app.update.release_install {
                 ReleaseInstallStatus::Idle => {}
-                ReleaseInstallStatus::Installing { version } => {
-                    ui.label(
-                        RichText::new(format!("Downloading and verifying Jetfin {version}…"))
-                            .color(colors.text),
-                    );
+                ReleaseInstallStatus::Installing { version, stage } => {
+                    let (label, fraction) = format_install_stage(version, stage);
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(colors.surface())
+                        .stroke(egui::Stroke::new(1.0, colors.divider))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).color(colors.text));
+                            ui.add_space(6.0);
+                            let bar_width = ui.available_width().clamp(160.0, 420.0);
+                            paint_update_progress_bar(ui, colors, fraction, bar_width, 8.0);
+                        });
                 }
                 ReleaseInstallStatus::Launched { version } => {
+                    ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("Installer launched for Jetfin {version}."))
-                            .color(colors.text),
+                        RichText::new(format!(
+                            "Installing Jetfin {version} — Jetfin will restart automatically."
+                        ))
+                        .color(colors.text),
                     );
+                    ui.add_space(4.0);
+                    let bar_width = ui.available_width().clamp(160.0, 420.0);
+                    paint_update_progress_bar(ui, colors, Some(1.0), bar_width, 8.0);
                 }
                 ReleaseInstallStatus::Opened { version } => {
                     ui.label(
@@ -374,9 +493,10 @@ fn default_store_dir() -> Option<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{show, status_line};
+    use super::{format_install_stage, show, status_line};
     use crate::app::KattriApp;
     use crate::theme::palette_for;
+    use crate::worker::release_check::ReleaseInstallStage;
     use crate::worker::update::{ReleaseCheckStatus, ReleaseInstallStatus, UpdateStatus};
     use kattri_settings::ThemePreset;
 
@@ -461,7 +581,10 @@ mod tests {
         };
         click(&mut app, "Update now");
         assert_eq!(app.update.release_install_request_id, 1);
-        app.update.release_install = ReleaseInstallStatus::Installing { version };
+        app.update.release_install = ReleaseInstallStatus::Installing {
+            version,
+            stage: ReleaseInstallStage::CheckingChecksum,
+        };
         click(&mut app, "Check for updates");
         app.check_releases();
         assert_eq!(app.update.release_request_id, 1);
@@ -571,10 +694,72 @@ mod tests {
 
         app.update.release_install = ReleaseInstallStatus::Installing {
             version: "1.0.15".to_owned(),
+            stage: ReleaseInstallStage::Downloading {
+                downloaded_bytes: 24 * 1024 * 1024,
+                total_bytes: Some(48 * 1024 * 1024),
+            },
         };
         let installing_out = render_update_panel(&context, &mut app);
         assert!(has_button(&installing_out, "Check for updates"));
         assert!(!has_button(&installing_out, "Update now"));
+    }
+
+    #[test]
+    fn formats_all_release_install_stages_and_updates_progress_by_request_id() {
+        let (label, frac) = format_install_stage("1.0.16", &ReleaseInstallStage::CheckingChecksum);
+        assert!(label.contains("checksum"));
+        assert_eq!(frac, None);
+
+        let (label, frac) = format_install_stage(
+            "1.0.16",
+            &ReleaseInstallStage::Downloading {
+                downloaded_bytes: 24 * 1024 * 1024,
+                total_bytes: Some(48 * 1024 * 1024),
+            },
+        );
+        assert!(label.contains("24.0 MB / 48.0 MB (50%)"));
+        assert_eq!(frac, Some(0.5));
+
+        let (label, frac) = format_install_stage("1.0.16", &ReleaseInstallStage::Verifying);
+        assert!(label.contains("SHA-256"));
+        assert!(frac.is_some_and(|v| v > 0.9 && v < 1.0));
+
+        let (label, frac) = format_install_stage("1.0.16", &ReleaseInstallStage::Installing);
+        assert!(label.contains("restarting"));
+        assert_eq!(frac, Some(1.0));
+
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        let id = app.update.begin_release_install("1.0.16".to_owned());
+        app.update.update_release_install_progress(
+            id + 99,
+            "1.0.16".to_owned(),
+            ReleaseInstallStage::Verifying,
+        );
+        assert_eq!(
+            app.update.release_install,
+            ReleaseInstallStatus::Installing {
+                version: "1.0.16".to_owned(),
+                stage: ReleaseInstallStage::CheckingChecksum,
+            }
+        );
+        app.update.update_release_install_progress(
+            id,
+            "1.0.16".to_owned(),
+            ReleaseInstallStage::Downloading {
+                downloaded_bytes: 1024,
+                total_bytes: Some(2048),
+            },
+        );
+        assert_eq!(
+            app.update.release_install,
+            ReleaseInstallStatus::Installing {
+                version: "1.0.16".to_owned(),
+                stage: ReleaseInstallStage::Downloading {
+                    downloaded_bytes: 1024,
+                    total_bytes: Some(2048),
+                },
+            }
+        );
     }
 
     #[test]

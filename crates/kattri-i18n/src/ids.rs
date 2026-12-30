@@ -942,11 +942,35 @@ pub const ITEM_MENU_ADD_TO_QUEUE: &str = "item_menu.add_to_queue";
 pub const ITEM_MENU_PLAY_NEXT: &str = "item_menu.play_next";
 pub const ITEM_MENU_ADD_TO_PLAYLIST: &str = "item_menu.add_to_playlist";
 pub const ITEM_MENU_ADD_TO_LOCAL_PLAYLIST: &str = "item_menu.add_to_local_playlist";
+pub const ITEM_MENU_REMOVE_FROM_HOME: &str = "item_menu.remove_from_home";
 pub const ITEM_MENU_REFRESH_METADATA: &str = "item_menu.refresh_metadata";
 pub const ITEM_MENU_DELETE: &str = "item_menu.delete";
 pub const DETAIL_MORE_FROM_SEASON: &str = "detail.more_from_season";
 pub const DETAIL_EXTRAS: &str = "detail.extras";
 pub const DETAIL_LYRICS: &str = "detail.lyrics";
+pub const DETAIL_ROUTE_PLAY: &str = "detail.route_play";
+pub const DETAIL_ROUTE_STREAM: &str = "detail.route_stream";
+pub const DETAIL_ROUTE_TRANSCODE: &str = "detail.route_transcode";
+pub const DETAIL_ROUTE_UNAVAILABLE: &str = "detail.route_unavailable";
+pub const DETAIL_ROUTE_CAP: &str = "detail.route_cap";
+pub const DETAIL_ROUTE_FORCED: &str = "detail.route_forced";
+pub const DETAIL_ROUTE_CONTAINER: &str = "detail.route_container";
+pub const DETAIL_ROUTE_SERVER: &str = "detail.route_server";
+pub const DETAIL_ROUTE_PROFILE: &str = "detail.route_profile";
+pub const DETAIL_ROUTE_UNKNOWN_RATE: &str = "detail.route_unknown_rate";
+pub const DETAIL_ROUTE_PREVIEW: &str = "detail.route_preview";
+pub const DETAIL_ROUTE_COMMENTARY: &str = "detail.route_commentary";
+pub const DETAIL_ROUTE_DUB: &str = "detail.route_dub";
+pub const DETAIL_ROUTE_SDH: &str = "detail.route_sdh";
+pub const DETAIL_ROUTE_EXTERNAL: &str = "detail.route_external";
+pub const DETAIL_ROUTE_UNKNOWN: &str = "detail.route_unknown";
+pub const DETAIL_ROUTE_MISSING: &str = "detail.route_missing";
+pub const DETAIL_ROUTE_FALLBACK: &str = "detail.route_fallback";
+pub const DETAIL_ROUTE_SAVED: &str = "detail.route_saved";
+pub const DETAIL_ROUTE_DIFFERENT: &str = "detail.route_different";
+pub const DOWNLOADS_CHECK: &str = "downloads.check";
+pub const DOWNLOADS_CHECKING: &str = "downloads.checking";
+pub const DOWNLOADS_CHECKED: &str = "downloads.checked";
 pub const DETAIL_VERSION_LABEL: &str = "detail.version_label";
 pub const MUSIC_VIEW_ALL: &str = "music.view.all";
 pub const MUSIC_VIEW_ALBUMS: &str = "music.view.albums";
@@ -1062,6 +1086,21 @@ pub const TOAST_METADATA_SAVED: &str = "toast.metadata_saved";
 pub const TOAST_IDENTIFY_APPLIED: &str = "toast.identify_applied";
 pub const SCREENSAVER_WORDMARK: &str = "screensaver.wordmark";
 pub const SCREENSAVER_HINT: &str = "screensaver.hint";
+pub const SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS: &str = "settings.general.hide_episode_spoilers";
+pub const SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS_HELP: &str =
+    "settings.general.hide_episode_spoilers_help";
+pub const SETTINGS_GENERAL_PERSONAL_INSIGHTS: &str = "settings.general.personal_insights";
+pub const SETTINGS_GENERAL_PERSONAL_INSIGHTS_HELP: &str = "settings.general.personal_insights_help";
+pub const DISCOVERY_SPOILER_HIDDEN: &str = "discovery.spoiler_hidden";
+pub const DISCOVERY_REVEAL_SUMMARY: &str = "discovery.reveal_summary";
+pub const DISCOVERY_INSIGHTS_HEADING: &str = "discovery.insights_heading";
+pub const DISCOVERY_INSIGHTS_STATS: &str = "discovery.insights_stats";
+pub const DISCOVERY_INSIGHTS_DISMISS: &str = "discovery.insights_dismiss";
+pub const UPDATE_CHANNEL_LABEL: &str = "update.channel";
+pub const UPDATE_CHANNEL_STABLE: &str = "update.channel.stable";
+pub const UPDATE_CHANNEL_NIGHTLY: &str = "update.channel.nightly";
+pub const UPDATE_CHANNEL_HELP: &str = "update.channel_help";
+pub const RELEASE_CHECK_NEWER_PRERELEASE: &str = "release_check.newer_prerelease";
 
 pub const ALL: &[&str] = &[
     CONNECT_WORKER_UNAVAILABLE,
@@ -1290,11 +1329,35 @@ pub const ALL: &[&str] = &[
     ITEM_MENU_PLAY_NEXT,
     ITEM_MENU_ADD_TO_PLAYLIST,
     ITEM_MENU_ADD_TO_LOCAL_PLAYLIST,
+    ITEM_MENU_REMOVE_FROM_HOME,
     ITEM_MENU_REFRESH_METADATA,
     ITEM_MENU_DELETE,
     DETAIL_MORE_FROM_SEASON,
     DETAIL_EXTRAS,
     DETAIL_LYRICS,
+    DETAIL_ROUTE_PLAY,
+    DETAIL_ROUTE_STREAM,
+    DETAIL_ROUTE_TRANSCODE,
+    DETAIL_ROUTE_UNAVAILABLE,
+    DETAIL_ROUTE_CAP,
+    DETAIL_ROUTE_FORCED,
+    DETAIL_ROUTE_CONTAINER,
+    DETAIL_ROUTE_SERVER,
+    DETAIL_ROUTE_PROFILE,
+    DETAIL_ROUTE_UNKNOWN_RATE,
+    DETAIL_ROUTE_PREVIEW,
+    DETAIL_ROUTE_COMMENTARY,
+    DETAIL_ROUTE_DUB,
+    DETAIL_ROUTE_SDH,
+    DETAIL_ROUTE_EXTERNAL,
+    DETAIL_ROUTE_UNKNOWN,
+    DETAIL_ROUTE_MISSING,
+    DETAIL_ROUTE_FALLBACK,
+    DETAIL_ROUTE_SAVED,
+    DETAIL_ROUTE_DIFFERENT,
+    DOWNLOADS_CHECK,
+    DOWNLOADS_CHECKING,
+    DOWNLOADS_CHECKED,
     DETAIL_VERSION_LABEL,
     MUSIC_VIEW_ALL,
     MUSIC_VIEW_ALBUMS,
@@ -2105,4 +2168,18 @@ pub const ALL: &[&str] = &[
     ROW_CARD_ACCESSIBLE_NAME,
     ROW_CARD_ACCESSIBLE_NAME_PROGRESS,
     SETTINGS_MEDIA_REFRESH_SWITCH_UNAVAILABLE,
+    SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS,
+    SETTINGS_GENERAL_HIDE_EPISODE_SPOILERS_HELP,
+    SETTINGS_GENERAL_PERSONAL_INSIGHTS,
+    SETTINGS_GENERAL_PERSONAL_INSIGHTS_HELP,
+    DISCOVERY_SPOILER_HIDDEN,
+    DISCOVERY_REVEAL_SUMMARY,
+    DISCOVERY_INSIGHTS_HEADING,
+    DISCOVERY_INSIGHTS_STATS,
+    DISCOVERY_INSIGHTS_DISMISS,
+    UPDATE_CHANNEL_LABEL,
+    UPDATE_CHANNEL_STABLE,
+    UPDATE_CHANNEL_NIGHTLY,
+    UPDATE_CHANNEL_HELP,
+    RELEASE_CHECK_NEWER_PRERELEASE,
 ];

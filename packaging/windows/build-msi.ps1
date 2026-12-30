@@ -46,10 +46,12 @@ if (-not $LicensePath) {
     $LicensePath = Join-Path $repoRoot 'LICENSE'
 }
 
-# Windows Installer accepts only numeric versions with up to four parts.
-if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-    throw "Version '$Version' is not a numeric MSI version (expected major.minor.patch, optionally .build)."
+# Windows Installer accepts only numeric versions with up to four parts; strip any SemVer
+# pre-release suffix for ProductVersion while preserving the full version in the artifact name.
+if ($Version -notmatch '^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') {
+    throw "Version '$Version' is not a valid release version (expected major.minor.patch[-prerelease])."
 }
+$msiVersion = $Matches[1]
 
 . (Join-Path $PSScriptRoot 'pe-machine.ps1')
 
@@ -88,7 +90,7 @@ $iconFull = (Resolve-Path -LiteralPath $iconPath).Path
 $arch = $Platform
 & $wix.Source build `
     -arch $arch `
-    -d "Version=$Version" `
+    -d "Version=$msiVersion" `
     -d "ExePath=$exeFull" `
     -d "ExeName=$exeName" `
     -d "LicensePath=$licenseFull" `

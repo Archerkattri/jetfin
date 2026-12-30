@@ -10,7 +10,7 @@
 //!
 //! The file holds only what the codec writes: item IDs (restricted to ASCII letters, digits,
 //! `-` and `_`, and checked against credential-like names), the shuffle order, the repeat
-//! mode, and the cursor. It holds no tokens, passwords, or URLs.
+//! mode, the cursor and the playback offset. It holds no tokens, passwords, or URLs.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -27,9 +27,6 @@ const CORRUPT_SUFFIX: &str = ".corrupt";
 
 /// How many numbered `.corrupt.<n>` names are tried before giving up.
 const MAX_ASIDE_ATTEMPTS: u32 = 1_000;
-
-/// Store schema version that adds the playback offset to the queue codec.
-const STORED_QUEUE_SCHEMA_VERSION: u64 = 2;
 
 /// Process-wide counter that keeps temporary names distinct within one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -154,7 +151,9 @@ pub fn save_queue_with_position(
     queue: &Queue,
     position_ms: u64,
 ) -> Result<(), QueueStoreError> {
-    let text = encode_stored_queue(queue, position_ms).map_err(QueueStoreError::Encode)?;
+    let text = queue
+        .encode_record(Some(position_ms))
+        .map_err(QueueStoreError::Encode)?;
     let Some(file_name) = path.file_name() else {
         return Err(QueueStoreError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -209,131 +208,9 @@ pub fn load_queue_with_position(path: &Path) -> Result<StoredLoadOutcome, QueueS
     }
 }
 
-fn encode_stored_queue(queue: &Queue, position_ms: u64) -> Result<String, QueueCodecError> {
-    let encoded = queue.encode()?;
-    let Some(body) = encoded
-        .strip_prefix("{\"schemaVersion\":1,")
-        .and_then(|text| text.strip_suffix('}'))
-    else {
-        return Err(QueueCodecError::Malformed);
-    };
-    let stored = format!(
-        "{{\"schemaVersion\":{STORED_QUEUE_SCHEMA_VERSION},{body},\"position_ms\":{position_ms}}}"
-    );
-    if stored.len() > MAX_ENCODED_QUEUE_BYTES {
-        return Err(QueueCodecError::TooLarge);
-    }
-    Ok(stored)
-}
-
-/// Remove the store-only offset field before passing the JSON to the stricter queue codec.
-/// The scanner only identifies top-level members; `Queue::decode` validates the remaining JSON.
 fn decode_stored_queue(text: &str) -> Result<StoredQueue, QueueCodecError> {
-    let fields = top_level_fields(text)?;
-    let mut schema_version = None;
-    let mut position_ms = None;
-    let mut retained = Vec::with_capacity(fields.len());
-    for field in fields {
-        if let Some(value) = parse_integer_field(field, "schemaVersion")? {
-            if schema_version.replace(value).is_some() {
-                return Err(QueueCodecError::Malformed);
-            }
-        } else if let Some(value) = parse_integer_field(field, "position_ms")? {
-            if position_ms.replace(value).is_some() {
-                return Err(QueueCodecError::Malformed);
-            }
-        } else {
-            retained.push(field);
-        }
-    }
-    let schema_version = schema_version.ok_or(QueueCodecError::Malformed)?;
-    match schema_version {
-        1 if position_ms.is_some() => return Err(QueueCodecError::Malformed),
-        1 => {}
-        STORED_QUEUE_SCHEMA_VERSION if position_ms.is_none() => {
-            return Err(QueueCodecError::Malformed);
-        }
-        STORED_QUEUE_SCHEMA_VERSION => {}
-        other => return Err(QueueCodecError::UnknownVersion(other)),
-    }
-    let queue_text = format!("{{\"schemaVersion\":1,{}}}", retained.join(","));
-    let queue = Queue::decode(&queue_text)?;
-    Ok(StoredQueue {
-        queue,
-        position_ms: position_ms.unwrap_or(0),
-    })
-}
-
-/// Parse a top-level integer field used by the store version and playback offset.
-fn parse_integer_field(field: &str, name: &str) -> Result<Option<u64>, QueueCodecError> {
-    let field = field.trim();
-    let key = format!("\"{name}\"");
-    let Some(after_quote) = field.strip_prefix(&key) else {
-        return Ok(None);
-    };
-    let value = after_quote
-        .trim_start()
-        .strip_prefix(':')
-        .ok_or(QueueCodecError::Malformed)?
-        .trim();
-    if value.is_empty()
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
-        || (value.len() > 1 && value.starts_with('0'))
-    {
-        return Err(QueueCodecError::Malformed);
-    }
-    let number = value.parse().map_err(|_| QueueCodecError::Malformed)?;
-    Ok(Some(number))
-}
-
-/// Split an object into top-level members, respecting quoted strings and nested values.
-fn top_level_fields(text: &str) -> Result<Vec<&str>, QueueCodecError> {
-    let bytes = text.as_bytes();
-    if bytes.first() != Some(&b'{') || bytes.last() != Some(&b'}') {
-        return Err(QueueCodecError::Malformed);
-    }
-    let mut fields = Vec::new();
-    let mut start = 1;
-    let mut depth = 0_i32;
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, byte) in bytes.iter().enumerate().take(bytes.len() - 1).skip(1) {
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                quoted = false;
-            }
-            continue;
-        }
-        match *byte {
-            b'"' => quoted = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(QueueCodecError::Malformed);
-                }
-            }
-            b',' if depth == 0 => {
-                fields.push(text[start..index].trim());
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    if quoted || escaped || depth != 0 {
-        return Err(QueueCodecError::Malformed);
-    }
-    let last = text[start..text.len() - 1].trim();
-    if !last.is_empty() {
-        fields.push(last);
-    } else if start != 1 || !fields.is_empty() {
-        return Err(QueueCodecError::Malformed);
-    }
-    Ok(fields)
+    let (queue, position_ms) = Queue::decode_stored(text)?;
+    Ok(StoredQueue { queue, position_ms })
 }
 
 /// Read at most one byte more than the codec accepts, so an oversized file is detected without
@@ -578,6 +455,54 @@ mod tests {
             assert!(
                 !lowercase.contains(forbidden),
                 "persisted queue contains forbidden text {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_versions_are_strict_about_shape_and_required_nullable_keys() {
+        let legacy = Queue::new().encode().unwrap();
+        let current = Queue::new().encode_record(Some(u64::MAX)).unwrap();
+        assert_eq!(decode_stored_queue(&current).unwrap().position_ms, u64::MAX);
+        assert_eq!(
+            Queue::decode(&current).err(),
+            Some(QueueCodecError::UnknownVersion(2))
+        );
+        for doc in [&legacy, &current] {
+            for key in [
+                "schemaVersion",
+                "repeat",
+                "shuffle",
+                "items",
+                "order",
+                "cursor",
+                "detached",
+            ] {
+                let mut object: serde_json::Value = serde_json::from_str(doc).unwrap();
+                let removed = object.as_object_mut().unwrap().remove(key).unwrap();
+                let missing = object.to_string();
+                let duplicate = format!(r#"{{"{key}":{removed},{}"#, &doc[1..]);
+                for bad in [missing, duplicate] {
+                    assert_eq!(
+                        decode_stored_queue(&bad).err(),
+                        Some(QueueCodecError::Malformed),
+                        "{bad}"
+                    );
+                }
+            }
+        }
+        for bad in [
+            legacy.replace("Version\":1", "Version\":2"),
+            current.replace("Version\":2", "Version\":1"),
+            current.replace(&u64::MAX.to_string(), "null"),
+            legacy.replace('}', ",\"position_ms\":null}"),
+            legacy.replace("cursor", "curs\\u006fr"),
+            r#"[1,"off",false,[],[],null,null]"#.to_owned(),
+        ] {
+            assert_eq!(
+                decode_stored_queue(&bad).err(),
+                Some(QueueCodecError::Malformed),
+                "{bad}"
             );
         }
     }

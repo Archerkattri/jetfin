@@ -2,11 +2,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Dist,
-    [Parameter(Mandatory)][version]$Version,
+    [Parameter(Mandatory)][string]$Version,
     [ValidateSet('x64','arm64','universal')]
     [string[]]$Platform = @('x64','arm64','universal')
 )
 $ErrorActionPreference = 'Stop'
+if ($Version -notmatch '^(\d+\.\d+\.\d+(?:\.\d+)?)(?:-[0-9A-Za-z.-]+)?$') {
+    throw "Version '$Version' is not a valid MSI or SemVer release version."
+}
+$msiVersion = $Matches[1]
 $installer = New-Object -ComObject WindowsInstaller.Installer
 
 function Read-InstallerPairs($Database, [string]$Sql) {
@@ -29,7 +33,7 @@ foreach ($arch in $Platform) {
     $path = (Get-Item -LiteralPath (Join-Path $Dist $name)).FullName
     $db = $installer.OpenDatabase($path, 0)
     $properties = Read-InstallerPairs $db 'SELECT Property, Value FROM Property'
-    if ($properties.ProductVersion -ne "$Version" -or $properties.ProductName -ne 'Jetfin' -or
+    if ($properties.ProductVersion -ne "$msiVersion" -or $properties.ProductName -ne 'Jetfin' -or
         $properties.UpgradeCode -ne '{35630542-A9E3-4ADD-AA5E-51534AC570F5}' -or
         $properties.ALLUSERS -ne '2' -or $properties.MSIINSTALLPERUSER -ne '1' -or
         !$properties.ProductCode -or $codes.ContainsKey($properties.ProductCode)) {

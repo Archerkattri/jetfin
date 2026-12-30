@@ -318,6 +318,7 @@ impl JellyfinClient {
             // plain-HTTP LAN server would otherwise receive the Authorization header from the
             // proxy, and loopback traffic could leave the machine.
             .no_proxy()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60));
         if let Some(pem) = config.custom_ca_pem.as_deref() {

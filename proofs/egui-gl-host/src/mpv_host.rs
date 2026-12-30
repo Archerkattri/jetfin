@@ -8,15 +8,15 @@ use std::{
 use egui::Key;
 use jellyfin_api::JellyfinTicks;
 use jellyfin_api::{DeviceProfile, device_profile_from_runtime_inventory};
-use jellyfin_egui_client::{DownloadedSubtitle, PlaybackReportSubmitError};
+use jellyfin_egui_client::{DownloadedSubtitle, PlaybackReportSubmitError, PlayerLabel};
 use jellyfin_playback_relay::{RelayHandle, RelayPlaybackUrl};
 use kattri_client_core::ab_loop::plan_frame_step;
 use kattri_client_core::audio::gapless_audio_option;
 use kattri_client_core::cache::{BufferSettings, demuxer_options};
 use kattri_client_core::controls::{PlaybackSpeed, SeekRequest, seek_target};
 use kattri_client_core::language_memory::{
-    AudioChoice, AudioTrackCandidate, SeriesLanguageMemory, SubtitleChoice, TrackLanguage,
-    choose_default_audio_fallback,
+    AudioChoice, AudioTrackCandidate, LanguageCode, SeriesLanguageMemory, SubtitleChoice,
+    TrackLanguage, choose_default_audio_fallback,
 };
 use kattri_client_core::media_info::{MediaInfo, MediaInput};
 use kattri_client_core::media_info_mpv::media_input_from_mpv;
@@ -35,7 +35,9 @@ use kattri_client_core::segments::{MediaSegment, SegmentSkipper};
 use kattri_client_core::stream_url::StreamUrl;
 use kattri_client_core::subtitle_ass::{AssStyleOverride, subtitle_ass_options};
 use kattri_client_core::subtitle_style::subtitle_background_option;
-use kattri_client_core::subtitle_sync::{OffsetDirection, OffsetStep, SubtitleOffset};
+use kattri_client_core::subtitle_sync::{
+    DriftAnchor, OffsetDirection, OffsetStep, SubtitleOffset, TwoAnchorDriftCalibrator,
+};
 use kattri_client_core::subtitles::{
     ReselectObservation, SecondaryRefusal, SecondarySelection, SelectionOrigin,
     SubtitleReselectGate, SubtitleTrackId, choose_secondary_in_inventory, reconcile_secondary,
@@ -210,6 +212,42 @@ fn queue_validated<Q: CommandQueue + ?Sized>(
             tracing::warn!(setting, %error, "setting was not queued");
         }
     }
+}
+
+fn queue_stream_buffer(session: &MpvSession, direct_file_bytes: Option<i64>) {
+    queue_validated(
+        session,
+        "stream-buffer-size",
+        kattri_client_core::cache::stream_buffer_option(direct_file_bytes).map(|option| vec![option]),
+    );
+}
+
+fn queue_subtitle_speed<Q: CommandQueue + ?Sized>(queue: &Q, speed: f64) -> bool {
+    match validate("sub-speed", OptionValue::Float(speed)) {
+        Ok(option) => {
+            queue_validated(queue, "sub-speed", Ok(vec![option]));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn queue_subtitle_delay_seconds<Q: CommandQueue + ?Sized>(queue: &Q, delay_seconds: f64) -> bool {
+    match validate("sub-delay", OptionValue::Float(delay_seconds)) {
+        Ok(option) => {
+            queue_validated(queue, "sub-delay", Ok(vec![option]));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// UI snapshot for two-anchor subtitle drift calibration in the player popover.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DriftUiState {
+    pub(crate) has_first_anchor: bool,
+    pub(crate) preview_text: Option<String>,
+    pub(crate) speed: f64,
 }
 
 /// The shortest time between two equalizer or filter writes while a slider is dragged.
@@ -1042,6 +1080,7 @@ pub(crate) enum RelayLoadError {
 }
 
 pub(crate) struct RelayLoadOptions {
+    pub(crate) direct_file_bytes: Option<i64>,
     pub(crate) generation: u64,
     pub(crate) preserve_paused: Option<bool>,
     pub(crate) preserve_report: bool,
@@ -1232,6 +1271,10 @@ struct PlaybackPolicyState {
     /// `sid` = the track, queued again after a refused M2-21 write. Retried each frame until the
     /// queue admits it. Cleared when the viewer picks a subtitle or the item changes.
     pending_sid_restore: Option<ValidatedOption>,
+    /// Stateful two-anchor framerate drift calibrator for the current item.
+    drift_calibrator: TwoAnchorDriftCalibrator,
+    /// Active `sub-speed` multiplier when different from `1.0`.
+    subtitle_speed: Option<f64>,
 }
 
 impl PlaybackPolicyState {
@@ -1271,6 +1314,8 @@ impl PlaybackPolicyState {
         self.pending_secondary = None;
         self.secondary_read = None;
         self.pending_sid_restore = None;
+        self.drift_calibrator.reset();
+        self.subtitle_speed = None;
     }
 }
 
@@ -1622,6 +1667,7 @@ impl<'session> MpvHost<'session> {
                     self.sync_feedback = subtitle_delay_error(error);
                 }
                 queue_hwdec(session, video.decode_mode);
+                queue_stream_buffer(session, None);
                 if let Err(error) = queue_start_time(session, None) {
                     self.status = error.into();
                     return Err(error);
@@ -1680,6 +1726,9 @@ impl<'session> MpvHost<'session> {
         self.sync_controller
             .reset_subtitle_delay(session)
             .map_err(|_| "Could not reset subtitle timing before playback.")?;
+        self.policy.drift_calibrator.reset();
+        self.policy.subtitle_speed = None;
+        let _ = queue_subtitle_speed(session, 1.0);
         // The secondary position is a global mpv option, so it is set before the file loads.
         // A refusal is logged, not shown: the feedback line is cleared when the file starts.
         if let Err(error) = session.apply_secondary_subtitle_position(Some(i64::from(
@@ -1738,6 +1787,7 @@ impl<'session> MpvHost<'session> {
             return Err("libmpv is unavailable.");
         };
         self.queue_load_settings(session, &load, None)?;
+        queue_stream_buffer(session, None);
         let command_id = queue_stream_url_load(session, url)?;
         self.media_load.pending = Some(PendingMediaLoad {
             command_id,
@@ -1786,6 +1836,7 @@ impl<'session> MpvHost<'session> {
         } else {
             None
         };
+        queue_stream_buffer(session, options.direct_file_bytes);
         self.queue_load_settings(session, &load, resume_seconds)
             .map_err(RelayLoadError::Failed)?;
         let (pause_before_load, pause_after_load) = replacement_pause_plan(options.preserve_paused);
@@ -3448,12 +3499,12 @@ impl<'session> MpvHost<'session> {
             options.extend([
                 TrackMenuOption {
                     value: TrackSelection::Automatic,
-                    label: "Automatic".into(),
+                    label: PlayerLabel::Automatic.text().into(),
                     selected: is_selected(TrackSelection::Automatic),
                 },
                 TrackMenuOption {
                     value: TrackSelection::Disabled,
-                    label: "Off".into(),
+                    label: PlayerLabel::Off.text().into(),
                     selected: is_selected(TrackSelection::Disabled),
                 },
             ]);
@@ -3712,8 +3763,11 @@ impl<'session> MpvHost<'session> {
         } else {
             SelectionOrigin::Automatic
         };
+        // Startup auto-reselect (`sid=no` -> `sid=N`) forces an immediate demuxer re-sync
+        // during initial playback. Embedded MKV subtitle cues are now handled natively by
+        // `demuxer-mkv-subtitle-preroll=yes` without stalling startup.
         let observation = ReselectObservation {
-            enabled: true,
+            enabled: false,
             selected: Some(selected),
             auto_flagged,
             origin,
@@ -3936,6 +3990,28 @@ impl<'session> MpvHost<'session> {
         })
     }
 
+    pub(crate) fn playback_verification(
+        &self,
+        predicted: Option<kattri_client_core::playback_plan::PlaybackMethod>,
+    ) -> Option<kattri_client_core::playback_plan::PlaybackVerification> {
+        let actual = self.report_metadata.as_ref().map(|meta| match meta.play_method {
+            jellyfin_api::PlayMethod::DirectPlay => {
+                kattri_client_core::playback_plan::PlaybackMethod::DirectPlay
+            }
+            jellyfin_api::PlayMethod::DirectStream => {
+                kattri_client_core::playback_plan::PlaybackMethod::DirectStream
+            }
+            jellyfin_api::PlayMethod::Transcode => {
+                kattri_client_core::playback_plan::PlaybackMethod::Transcode
+            }
+        });
+        let hwdec = self
+            .media_info
+            .snapshot()
+            .and_then(|snapshot| mpv_render_proof::available_text(&snapshot.hardware_decoder));
+        kattri_client_core::playback_plan::verify_playback_delivery(predicted, actual, hwdec)
+    }
+
     /// The rows of the media info panel, or `None` while it is closed. Until the first read of
     /// the player's properties lands, every value reads "Unavailable".
     pub(crate) fn media_info_view(&self) -> Option<MediaInfo> {
@@ -3989,6 +4065,9 @@ impl<'session> MpvHost<'session> {
             return;
         };
         self.policy.pending_subtitle_offset = None;
+        self.policy.drift_calibrator.reset();
+        self.policy.subtitle_speed = None;
+        let _ = queue_subtitle_speed(session, 1.0);
         self.sync_controller.reset();
         match self.sync_controller.reset_subtitle_delay(session) {
             Ok(()) => {
@@ -3998,8 +4077,118 @@ impl<'session> MpvHost<'session> {
         }
     }
 
+    pub(crate) fn drift_ui_state(&self) -> DriftUiState {
+        DriftUiState {
+            has_first_anchor: self.policy.drift_calibrator.first_anchor().is_some(),
+            preview_text: self
+                .policy
+                .drift_calibrator
+                .preview()
+                .map(|cal| cal.preview_text()),
+            speed: self.policy.subtitle_speed.unwrap_or(1.0),
+        }
+    }
+
+    /// Capture one two-anchor drift calibration point at the current playback position using the
+    /// active subtitle delay (`text_seen = position - delay`). The first point arms the
+    /// calibrator; the second solves linear drift and previews it live via validated allowlist
+    /// options, or declines unreliable/different-cut pairs cleanly.
+    pub(crate) fn record_drift_anchor(&mut self) {
+        if self.subtitle_track_id.is_none() {
+            self.sync_feedback =
+                SyncFeedback::guidance("Select a subtitle track before calibrating drift.");
+            return;
+        }
+        let Some(session) = self.session else {
+            self.sync_feedback = SyncFeedback::error("libmpv is unavailable.");
+            return;
+        };
+        let Some(position_secs) = self
+            .controls
+            .position_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        else {
+            self.sync_feedback =
+                SyncFeedback::guidance("Wait for playback position before setting a drift anchor.");
+            return;
+        };
+        let current_delay = self
+            .policy
+            .pending_subtitle_offset
+            .map(|o| f64::from(o.millis()) / 1000.0)
+            .or(self.subtitle_delay_seconds)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let current_speed = self.policy.subtitle_speed.unwrap_or(1.0);
+        let voice = Duration::from_secs_f64(position_secs);
+        let text_secs = (position_secs - current_delay).max(0.0);
+        let text = Duration::from_secs_f64(text_secs);
+        let anchor = DriftAnchor::new(voice, text);
+        match self
+            .policy
+            .drift_calibrator
+            .record_anchor(anchor, current_delay, current_speed)
+        {
+            Ok(None) => {
+                self.sync_feedback = SyncFeedback::pending(
+                    "Drift anchor 1 saved. Seek at least 60 s ahead, align subtitles, then set anchor 2.",
+                );
+            }
+            Ok(Some(solved)) => {
+                let speed_ok = solved
+                    .mpv_sub_speed()
+                    .is_ok_and(|speed| queue_subtitle_speed(session, speed));
+                let delay_ok = solved
+                    .mpv_sub_delay_seconds()
+                    .is_ok_and(|delay| queue_subtitle_delay_seconds(session, delay));
+                if speed_ok && delay_ok {
+                    self.policy.subtitle_speed = Some(solved.sub_speed);
+                    self.subtitle_delay_seconds = Some(solved.sub_delay_seconds);
+                    self.policy.pending_subtitle_offset = None;
+                    self.sync_feedback = SyncFeedback::success(format!(
+                        "Previewing {} — Apply to keep or Revert to undo.",
+                        solved.preview_text()
+                    ));
+                } else {
+                    let _ = self.policy.drift_calibrator.revert_preview();
+                    self.sync_feedback = SyncFeedback::error(
+                        "Computed drift adjustment exceeded the safe subtitle option limits.",
+                    );
+                }
+            }
+            Err(error) => {
+                self.sync_feedback = SyncFeedback::error(error.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn commit_drift_preview(&mut self) {
+        if let Some(solved) = self.policy.drift_calibrator.commit_preview() {
+            self.sync_feedback =
+                SyncFeedback::success(format!("Applied {}.", solved.preview_text()));
+        }
+    }
+
+    pub(crate) fn revert_drift_preview(&mut self) {
+        let Some((prev_delay, prev_speed)) = self.policy.drift_calibrator.revert_preview() else {
+            return;
+        };
+        if let Some(session) = self.session {
+            let _ = queue_subtitle_speed(session, prev_speed);
+            let _ = queue_subtitle_delay_seconds(session, prev_delay);
+        }
+        self.policy.subtitle_speed = ((prev_speed - 1.0).abs() > 1e-6).then_some(prev_speed);
+        self.subtitle_delay_seconds = Some(prev_delay);
+        self.policy.pending_subtitle_offset = None;
+        self.sync_feedback = SyncFeedback::guidance("Reverted subtitle drift preview.");
+    }
+
     pub(crate) fn subtitle_track_selected(&self) -> bool {
         self.subtitle_track_id.is_some()
+    }
+
+    pub(crate) fn is_buffering_paused(&self) -> bool {
+        self.controls.cache_paused == Some(true)
     }
 
     /// Whether subtitles are shown, or `None` when no subtitle track is selected. The host
@@ -4177,10 +4366,19 @@ fn track_menu_label(track: &MpvTrack) -> String {
     let language = track
         .language
         .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .map(compact_track_text);
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("und"))
+        .map(|value| {
+            LanguageCode::parse(value)
+                .map_or_else(|| compact_track_text(value), |code| code.display_name())
+        });
     let mut label = match (title, language) {
-        (Some(title), Some(language)) if title != language => {
+        (Some(title), Some(language))
+            if !title.eq_ignore_ascii_case(&language)
+                && !language
+                    .split(" / ")
+                    .any(|name| name.eq_ignore_ascii_case(&title)) =>
+        {
             format!("\u{200E}{title} \u{200E}({language})")
         }
         (Some(title), _) => format!("\u{200E}{title}"),
@@ -4214,6 +4412,7 @@ fn track_menu_label(track: &MpvTrack) -> String {
         (track.default == Some(true), "Default"),
         (track.forced == Some(true), "Forced"),
         (track.hearing_impaired == Some(true), "SDH"),
+        (track.visual_impaired == Some(true), "AD"),
         (track.external == Some(true), "External"),
     ] {
         if enabled {
@@ -4327,6 +4526,14 @@ fn selection_matches_state(state: TrackSelectionState, selection: TrackSelection
     }
 }
 
+fn track_language_from_mpv(track: &MpvTrack) -> TrackLanguage {
+    TrackLanguage::from_raw(track.language.as_deref(), track.title.as_deref()).with_accessibility(
+        track.forced == Some(true),
+        track.hearing_impaired == Some(true),
+        track.visual_impaired == Some(true),
+    )
+}
+
 fn initial_audio_selection(
     inventory: &TrackInventory,
     memory: &SeriesLanguageMemory,
@@ -4345,7 +4552,7 @@ fn initial_audio_selection(
     if let Some(series) = series.filter(|id| memory.entry_for(id).is_some()) {
         let languages: Vec<_> = inventory
             .audio_tracks()
-            .map(|track| TrackLanguage::from_raw(track.language.as_deref(), track.title.as_deref()))
+            .map(track_language_from_mpv)
             .collect();
         if let AudioChoice::Track(index) = memory.choose_audio(series, &languages) {
             return inventory
@@ -4388,12 +4595,7 @@ fn track_candidates(
         .tracks()
         .iter()
         .filter(|track| track.kind == kind)
-        .map(|track| {
-            (
-                TrackSelection::Track(track.id),
-                TrackLanguage::from_raw(track.language.as_deref(), track.title.as_deref()),
-            )
-        })
+        .map(|track| (TrackSelection::Track(track.id), track_language_from_mpv(track)))
         .collect()
 }
 
@@ -4410,8 +4612,7 @@ fn track_memory_event(
         (kind, TrackSelection::Track(id)) => {
             // mpv scopes track ids by kind; a bare id may name two different tracks.
             let track = inventory.find_track(&kind.track_kind(), id)?;
-            let language =
-                TrackLanguage::from_raw(track.language.as_deref(), track.title.as_deref());
+            let language = track_language_from_mpv(track);
             Some(match kind {
                 TrackMenuKind::Audio => TrackMemoryEvent::Audio(language),
                 TrackMenuKind::Subtitle => TrackMemoryEvent::Subtitle(language),
@@ -4912,6 +5113,109 @@ mod tests {
         assert_eq!(
             super::initial_audio_selection(&inventory, &memory, series),
             None
+        );
+    }
+
+    #[test]
+    fn track_accessibility_flags_are_recorded_restored_and_badged() {
+        use mpv_render_proof::{MpvTrack, MpvTrackId, TrackKind};
+
+        let mut ad_audio = MpvTrack {
+            id: MpvTrackId::new(2),
+            kind: TrackKind::Audio,
+            title: Some("Audio Description".into()),
+            language: Some("eng".into()),
+            codec: Some("aac".into()),
+            decoder: None,
+            selected: None,
+            external: None,
+            default: None,
+            forced: None,
+            visual_impaired: Some(true),
+            hearing_impaired: None,
+            channels: None,
+            sample_rate_hz: None,
+        };
+        let plain_audio = MpvTrack {
+            id: MpvTrackId::new(1),
+            title: Some("Main".into()),
+            visual_impaired: Some(false),
+            default: Some(true),
+            ..ad_audio.clone()
+        };
+        let sdh_sub = MpvTrack {
+            id: MpvTrackId::new(4),
+            kind: TrackKind::Subtitle,
+            title: Some("English SDH".into()),
+            language: Some("eng".into()),
+            codec: Some("subrip".into()),
+            decoder: None,
+            selected: None,
+            external: None,
+            default: None,
+            forced: Some(false),
+            visual_impaired: None,
+            hearing_impaired: Some(true),
+            channels: None,
+            sample_rate_hz: None,
+        };
+        let plain_sub = MpvTrack {
+            id: MpvTrackId::new(3),
+            title: Some("English".into()),
+            hearing_impaired: Some(false),
+            ..sdh_sub.clone()
+        };
+        assert!(super::track_menu_label(&ad_audio).contains("· AD"));
+        let inv1 = TrackInventory::from_tracks(vec![
+            plain_audio.clone(),
+            ad_audio.clone(),
+            plain_sub.clone(),
+            sdh_sub.clone(),
+        ]);
+        let mut memory = super::SeriesLanguageMemory::default();
+        let series_id = "22222222222222222222222222222222";
+        let series = Some(series_id);
+        if let Some(TrackMemoryEvent::Audio(lang)) = super::track_memory_event(
+            TrackMenuKind::Audio,
+            TrackSelection::Track(ad_audio.id),
+            &inv1,
+        ) {
+            memory.record_audio(series, &lang);
+        } else {
+            panic!("expected recorded audio event");
+        }
+        if let Some(TrackMemoryEvent::Subtitle(lang)) = super::track_memory_event(
+            TrackMenuKind::Subtitle,
+            TrackSelection::Track(sdh_sub.id),
+            &inv1,
+        ) {
+            memory.record_subtitle(series, &lang);
+        } else {
+            panic!("expected recorded subtitle event");
+        }
+        // Next episode reorders tracks and renames titles, keeping accessibility flags.
+        ad_audio.id = MpvTrackId::new(7);
+        ad_audio.title = Some("Descriptive".into());
+        let renamed_sdh = MpvTrack {
+            id: MpvTrackId::new(9),
+            title: Some("CC".into()),
+            ..sdh_sub
+        };
+        let inv2 = TrackInventory::from_tracks(vec![
+            ad_audio.clone(),
+            plain_audio,
+            plain_sub,
+            renamed_sdh.clone(),
+        ]);
+        assert_eq!(
+            super::initial_audio_selection(&inv2, &memory, series),
+            Some(TrackSelection::Track(ad_audio.id))
+        );
+        let subs = super::track_candidates(&inv2, TrackKind::Subtitle);
+        let sub_langs: Vec<_> = subs.iter().map(|(_, lang)| lang.clone()).collect();
+        assert_eq!(
+            memory.choose_subtitle(series_id, &sub_langs),
+            super::SubtitleChoice::Track(1)
         );
     }
 
@@ -5539,6 +5843,37 @@ mod tests {
         assert_eq!(observed_subtitle_offset(Some(-0.25)).millis(), -250);
         assert_eq!(observed_subtitle_offset(Some(0.05)).millis(), 50);
         assert_eq!(observed_subtitle_offset(Some(60.0)).millis(), 5_000);
+    }
+
+    #[test]
+    fn drift_option_helpers_enforce_allowlist_and_reset_cleanly() {
+        #[derive(Default)]
+        struct DriftQueue(std::cell::RefCell<Vec<String>>);
+        impl super::CommandQueue for DriftQueue {
+            fn enqueue(&self, arguments: &[&str]) -> Result<(), MpvError> {
+                self.0.borrow_mut().push(arguments.join(" "));
+                Ok(())
+            }
+        }
+        let queue = DriftQueue::default();
+        assert!(super::queue_subtitle_speed(&queue, 0.95904));
+        assert!(!super::queue_subtitle_speed(&queue, 2.5));
+        assert!(super::queue_subtitle_delay_seconds(&queue, -1.25));
+        assert!(!super::queue_subtitle_delay_seconds(&queue, 99.0));
+        let writes = queue.0.borrow();
+        assert_eq!(writes.len(), 2);
+        assert!(writes[0].contains("sub-speed"), "{writes:?}");
+        assert!(writes[1].contains("sub-delay"), "{writes:?}");
+
+        let mut policy = super::PlaybackPolicyState {
+            subtitle_speed: Some(0.95904),
+            ..Default::default()
+        };
+        let a1 = super::DriftAnchor::new(Duration::from_secs(100), Duration::from_millis(104_271));
+        assert!(policy.drift_calibrator.record_anchor(a1, 0.0, 1.0).is_ok());
+        policy.reset_item();
+        assert!(policy.subtitle_speed.is_none());
+        assert!(policy.drift_calibrator.first_anchor().is_none());
     }
 
     #[test]

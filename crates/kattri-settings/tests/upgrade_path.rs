@@ -402,6 +402,7 @@ fn populated_0_7_0() -> Settings {
             subtitle_language: Some("eng".to_owned()),
             subtitle_title: Some("English".to_owned()),
             subtitle_disabled: false,
+            ..Default::default()
         },
         SeriesLanguageSetting {
             series_id: "1123456789abcdef0123456789abcdef".to_owned(),

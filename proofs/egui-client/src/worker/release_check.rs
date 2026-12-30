@@ -1,15 +1,23 @@
 //! GitHub Releases lookup and self-update download/launch.
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub(crate) const API_URL: &str = "https://api.github.com/repos/Archerkattri/jetfin/releases/latest";
+pub(crate) const API_RELEASES_URL: &str =
+    "https://api.github.com/repos/Archerkattri/jetfin/releases?per_page=20";
 pub(crate) const RELEASE_PAGE_URL: &str = "https://github.com/Archerkattri/jetfin/releases";
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/Archerkattri/jetfin/releases/download/";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RELEASES_LIST_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn is_prerelease_version(version: &str) -> bool {
+    semver::Version::parse(version.trim_start_matches('v'))
+        .is_ok_and(|parsed| !parsed.pre.is_empty())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReleaseCheckError {
@@ -54,6 +62,38 @@ impl ReleaseInstallError {
             Self::ChecksumMismatch => "The downloaded update failed SHA-256 verification.",
             Self::Io => "Could not save the downloaded update to disk.",
             Self::LaunchFailed => "Could not start the downloaded installer.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReleaseInstallStage {
+    CheckingChecksum,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Verifying,
+    Installing,
+}
+
+impl ReleaseInstallStage {
+    // Progress uses try_send. Some stages may be skipped under backpressure.
+    pub(super) fn can_follow(&self, previous: &Self) -> bool {
+        match (previous, self) {
+            (
+                Self::Downloading {
+                    downloaded_bytes: old,
+                    ..
+                },
+                Self::Downloading {
+                    downloaded_bytes: new,
+                    ..
+                },
+            ) => new >= old,
+            (Self::CheckingChecksum, _) | (_, Self::Installing) => true,
+            (Self::Downloading { .. }, Self::Verifying) => true,
+            _ => false,
         }
     }
 }
@@ -135,29 +175,31 @@ fn select_platform_asset_url(
     (None, None)
 }
 
-pub(crate) fn parse_latest_release(
-    bytes: &[u8],
+fn validate_release_candidate(
+    release: &GithubRelease,
+    allow_prerelease: bool,
+) -> Option<semver::Version> {
+    if release.draft {
+        return None;
+    }
+    if release.html_url != RELEASE_PAGE_URL
+        && release.html_url != format!("{RELEASE_PAGE_URL}/tag/{}", release.tag_name)
+    {
+        return None;
+    }
+    let version = release.tag_name.strip_prefix('v')?;
+    let parsed = semver::Version::parse(version).ok()?;
+    if !allow_prerelease && (release.prerelease || !parsed.pre.is_empty()) {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn compare_release(
+    release: &GithubRelease,
+    parsed: semver::Version,
     current_version: &str,
 ) -> Result<ReleaseCheckResult, ReleaseCheckError> {
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(ReleaseCheckError::TooLarge);
-    }
-    let release: GithubRelease =
-        serde_json::from_slice(bytes).map_err(|_| ReleaseCheckError::InvalidResponse)?;
-    if release.draft
-        || release.prerelease
-        || release.html_url != RELEASE_PAGE_URL
-            && release.html_url != format!("{RELEASE_PAGE_URL}/tag/{}", release.tag_name)
-    {
-        return Err(ReleaseCheckError::InvalidResponse);
-    }
-    let Some(version) = release.tag_name.strip_prefix('v') else {
-        return Err(ReleaseCheckError::InvalidResponse);
-    };
-    let parsed = semver::Version::parse(version).map_err(|_| ReleaseCheckError::InvalidResponse)?;
-    if !parsed.pre.is_empty() {
-        return Err(ReleaseCheckError::InvalidResponse);
-    }
     let current =
         semver::Version::parse(current_version).map_err(|_| ReleaseCheckError::InvalidResponse)?;
     let latest_version = parsed.to_string();
@@ -177,8 +219,48 @@ pub(crate) fn parse_latest_release(
     }
 }
 
+pub(crate) fn parse_latest_release(
+    bytes: &[u8],
+    current_version: &str,
+) -> Result<ReleaseCheckResult, ReleaseCheckError> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(ReleaseCheckError::TooLarge);
+    }
+    let release: GithubRelease =
+        serde_json::from_slice(bytes).map_err(|_| ReleaseCheckError::InvalidResponse)?;
+    let parsed =
+        validate_release_candidate(&release, false).ok_or(ReleaseCheckError::InvalidResponse)?;
+    compare_release(&release, parsed, current_version)
+}
+
+pub(crate) fn parse_nightly_releases(
+    bytes: &[u8],
+    current_version: &str,
+) -> Result<ReleaseCheckResult, ReleaseCheckError> {
+    if bytes.len() > MAX_RELEASES_LIST_BYTES {
+        return Err(ReleaseCheckError::TooLarge);
+    }
+    let releases: Vec<GithubRelease> =
+        serde_json::from_slice(bytes).map_err(|_| ReleaseCheckError::InvalidResponse)?;
+    let mut best: Option<(semver::Version, &GithubRelease)> = None;
+    for release in &releases {
+        let Some(parsed) = validate_release_candidate(release, true) else {
+            continue;
+        };
+        let replace = best
+            .as_ref()
+            .is_none_or(|(best_version, _)| parsed > *best_version);
+        if replace {
+            best = Some((parsed, release));
+        }
+    }
+    let (parsed, release) = best.ok_or(ReleaseCheckError::InvalidResponse)?;
+    compare_release(release, parsed, current_version)
+}
+
 pub(crate) async fn fetch_latest(
     current_version: &str,
+    channel: kattri_settings::UpdateChannel,
 ) -> Result<ReleaseCheckResult, ReleaseCheckError> {
     let client = reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -186,33 +268,28 @@ pub(crate) async fn fetch_latest(
         .user_agent(concat!("Kattri/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| ReleaseCheckError::Network)?;
+    let (url, limit) = match channel {
+        kattri_settings::UpdateChannel::Stable => (API_URL, MAX_RESPONSE_BYTES),
+        kattri_settings::UpdateChannel::Nightly => (API_RELEASES_URL, MAX_RELEASES_LIST_BYTES),
+    };
     let response = client
-        .get(API_URL)
+        .get(url)
         .send()
         .await
         .map_err(|_| ReleaseCheckError::Network)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(ReleaseCheckError::HttpStatus);
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(ReleaseCheckError::TooLarge);
-    }
-    let mut response = response;
-    let mut body = Vec::with_capacity(4096);
-    while let Some(chunk) = response
-        .chunk()
+    let body = super::body::read_bounded(response, limit)
         .await
-        .map_err(|_| ReleaseCheckError::Network)?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(ReleaseCheckError::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
+        .map_err(|e| match e {
+            super::body::BodyError::Network => ReleaseCheckError::Network,
+            super::body::BodyError::TooLarge => ReleaseCheckError::TooLarge,
+        })?;
+    match channel {
+        kattri_settings::UpdateChannel::Stable => parse_latest_release(&body, current_version),
+        kattri_settings::UpdateChannel::Nightly => parse_nightly_releases(&body, current_version),
     }
-    parse_latest_release(&body, current_version)
 }
 
 const MAX_SHA256_SIDECAR_BYTES: usize = 4 * 1024;
@@ -279,7 +356,7 @@ async fn fetch_expected_sha256(
     if !sha256_url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
         return Err(ReleaseInstallError::InvalidUrl);
     }
-    let mut response = client
+    let response = client
         .get(sha256_url)
         .send()
         .await
@@ -287,25 +364,24 @@ async fn fetch_expected_sha256(
     if response.status() != reqwest::StatusCode::OK {
         return Err(ReleaseInstallError::HttpStatus);
     }
-    let mut body = Vec::with_capacity(128);
-    while let Some(chunk) = response
-        .chunk()
+    let body = super::body::read_bounded(response, MAX_SHA256_SIDECAR_BYTES)
         .await
-        .map_err(|_| ReleaseInstallError::Network)?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_SHA256_SIDECAR_BYTES {
-            return Err(ReleaseInstallError::TooLarge);
-        }
-        body.extend_from_slice(&chunk);
-    }
+        .map_err(|e| match e {
+            super::body::BodyError::Network => ReleaseInstallError::Network,
+            super::body::BodyError::TooLarge => ReleaseInstallError::TooLarge,
+        })?;
     let text = std::str::from_utf8(&body).map_err(|_| ReleaseInstallError::ChecksumMismatch)?;
     parse_sha256_digest(text).ok_or(ReleaseInstallError::ChecksumMismatch)
 }
+
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(80);
 
 pub(crate) async fn download_and_launch_release(
     version: &str,
     download_url: &str,
     sha256_url: Option<&str>,
+    profile_name: Option<&str>,
+    mut on_progress: impl FnMut(ReleaseInstallStage),
 ) -> Result<ReleaseInstallOutcome, ReleaseInstallError> {
     if !download_url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
         return Err(ReleaseInstallError::InvalidUrl);
@@ -316,6 +392,7 @@ pub(crate) async fn download_and_launch_release(
     }
     let filename = sanitize_asset_filename(download_url).ok_or(ReleaseInstallError::InvalidUrl)?;
     let client = build_download_client()?;
+    on_progress(ReleaseInstallStage::CheckingChecksum);
     let expected_sha256 = fetch_expected_sha256(&client, sha256_url).await?;
     let mut response = client
         .get(download_url)
@@ -325,10 +402,8 @@ pub(crate) async fn download_and_launch_release(
     if response.status() != reqwest::StatusCode::OK {
         return Err(ReleaseInstallError::HttpStatus);
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_INSTALLER_BYTES as u64)
-    {
+    let total_bytes = response.content_length();
+    if total_bytes.is_some_and(|length| length > MAX_INSTALLER_BYTES as u64) {
         return Err(ReleaseInstallError::TooLarge);
     }
     let dest_dir = std::env::temp_dir().join(format!("jetfin-update-{}", uuid::Uuid::new_v4()));
@@ -344,9 +419,18 @@ pub(crate) async fn download_and_launch_release(
         .await
         .map_err(|_| ReleaseInstallError::Io)?;
     let dest_path = dest_dir.join(&filename);
-    let result = write_verified_installer(&mut response, &dest_path, expected_sha256)
-        .await
-        .and_then(|()| launch_downloaded_installer(&dest_path));
+    let result = write_verified_installer(
+        &mut response,
+        &dest_path,
+        expected_sha256,
+        total_bytes,
+        &mut on_progress,
+    )
+    .await
+    .and_then(|()| {
+        on_progress(ReleaseInstallStage::Installing);
+        launch_downloaded_installer(&dest_path, profile_name)
+    });
     let (should_exit, launched_installer) = match result {
         Ok(disposition) => (disposition.should_exit, disposition.launched_installer),
         Err(error) => {
@@ -366,6 +450,8 @@ async fn write_verified_installer(
     response: &mut reqwest::Response,
     path: &Path,
     expected_sha256: [u8; 32],
+    total_bytes: Option<u64>,
+    on_progress: &mut impl FnMut(ReleaseInstallStage),
 ) -> Result<(), ReleaseInstallError> {
     use tokio::io::AsyncWriteExt;
 
@@ -377,6 +463,12 @@ async fn write_verified_installer(
         .map_err(|_| ReleaseInstallError::Io)?;
     let mut hasher = Sha256::new();
     let mut total: usize = 0;
+    let mut last_emit = Instant::now();
+    let mut last_emit_bytes: u64 = 0;
+    on_progress(ReleaseInstallStage::Downloading {
+        downloaded_bytes: 0,
+        total_bytes,
+    });
     while let Some(chunk) = response
         .chunk()
         .await
@@ -392,7 +484,24 @@ async fn write_verified_installer(
         file.write_all(&chunk)
             .await
             .map_err(|_| ReleaseInstallError::Io)?;
+        let downloaded = total as u64;
+        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            on_progress(ReleaseInstallStage::Downloading {
+                downloaded_bytes: downloaded,
+                total_bytes,
+            });
+            last_emit = Instant::now();
+            last_emit_bytes = downloaded;
+        }
     }
+    let downloaded = total as u64;
+    if downloaded != last_emit_bytes || total_bytes.is_none() {
+        on_progress(ReleaseInstallStage::Downloading {
+            downloaded_bytes: downloaded,
+            total_bytes: total_bytes.or(Some(downloaded)),
+        });
+    }
+    on_progress(ReleaseInstallStage::Verifying);
     let digest: [u8; 32] = hasher.finalize().into();
     if digest != expected_sha256 {
         return Err(ReleaseInstallError::ChecksumMismatch);
@@ -422,7 +531,12 @@ impl LaunchDisposition {
     }
 }
 
-fn launch_downloaded_installer(path: &Path) -> Result<LaunchDisposition, ReleaseInstallError> {
+fn launch_downloaded_installer(
+    path: &Path,
+    profile_name: Option<&str>,
+) -> Result<LaunchDisposition, ReleaseInstallError> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = profile_name;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -431,7 +545,7 @@ fn launch_downloaded_installer(path: &Path) -> Result<LaunchDisposition, Release
     #[cfg(target_os = "windows")]
     {
         if ext == "msi" {
-            launch_windows_update(path)?;
+            launch_windows_update(path, profile_name)?;
             return Ok(LaunchDisposition::installer(true));
         }
         std::process::Command::new("explorer.exe")
@@ -605,7 +719,15 @@ rmdir "$(dirname "$dmg")" 2>/dev/null || true
 }
 
 #[cfg(target_os = "windows")]
-fn launch_windows_update(installer: &Path) -> Result<(), ReleaseInstallError> {
+fn windows_update_script() -> &'static str {
+    include_str!("windows_update.ps1")
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_update(
+    installer: &Path,
+    profile_name: Option<&str>,
+) -> Result<(), ReleaseInstallError> {
     use std::os::windows::process::CommandExt;
 
     let executable = std::env::current_exe().map_err(|_| ReleaseInstallError::LaunchFailed)?;
@@ -613,46 +735,7 @@ fn launch_windows_update(installer: &Path) -> Result<(), ReleaseInstallError> {
         .parent()
         .ok_or(ReleaseInstallError::LaunchFailed)?;
     let script_path = parent.join("update.ps1");
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$msi = $env:JETFIN_UPDATE_MSI
-$exe = $env:JETFIN_UPDATE_EXE
-$script = $env:JETFIN_UPDATE_SCRIPT
-$logDir = Join-Path $env:LOCALAPPDATA 'Jetfin'
-$log = Join-Path $logDir 'update.log'
-try { New-Item -ItemType Directory -Force -Path $logDir | Out-Null } catch {}
-function Write-UpdateLog($message) {
-    try { Add-Content -LiteralPath $log -Value ("{0} {1}" -f (Get-Date -Format o), $message) } catch {}
-}
-$exitCode = 1
-try {
-    Write-UpdateLog "Starting update from $msi"
-    $old = Get-Process -Id ([int]$env:JETFIN_UPDATE_PID) -ErrorAction SilentlyContinue
-    if ($old -and -not $old.WaitForExit(30000)) { throw "The running app did not exit." }
-    $installerArguments = @('/i', ('"' + $msi + '"'), '/passive', '/norestart')
-    $result = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $installerArguments -Wait -PassThru
-    $exitCode = $result.ExitCode
-    Write-UpdateLog "msiexec exited with $exitCode"
-} catch {
-    Write-UpdateLog ("Update failed: " + $_.Exception.Message)
-    $exitCode = 1
-}
-$success = $exitCode -in 0,1641,3010
-if (-not $success) {
-    try {
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show("Jetfin update did not complete (code $exitCode). See $log for details.", "Jetfin update", 'OK', 'Warning') | Out-Null
-    } catch {}
-    if (Test-Path -LiteralPath $exe -PathType Leaf) { Start-Process -FilePath $exe }
-}
-Remove-Item -LiteralPath $msi -ErrorAction SilentlyContinue
-if ($script) { Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue }
-$dir = Split-Path -Parent $msi
-if ($dir -and (Split-Path -Leaf $dir).StartsWith('jetfin-update-')) {
-    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
-}
-exit $exitCode
-"#;
+    let script = windows_update_script();
     let cleanup = || {
         let _ = std::fs::remove_file(&script_path);
         let _ = std::fs::remove_file(installer);
@@ -670,7 +753,8 @@ exit $exitCode
     };
     let powershell =
         std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let spawned = std::process::Command::new(powershell)
+    let mut command = std::process::Command::new(powershell);
+    command
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -683,9 +767,12 @@ exit $exitCode
         .env("JETFIN_UPDATE_MSI", installer)
         .env("JETFIN_UPDATE_EXE", executable)
         .env("JETFIN_UPDATE_SCRIPT", &script_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok();
+        .creation_flags(CREATE_NO_WINDOW);
+    command.env_remove("JETFIN_UPDATE_PROFILE");
+    if let Some(profile) = profile_name.filter(|name| !name.trim().is_empty()) {
+        command.env("JETFIN_UPDATE_PROFILE", profile);
+    }
+    let spawned = command.spawn().is_ok();
     if !spawned {
         cleanup();
         return Err(ReleaseInstallError::LaunchFailed);
@@ -765,6 +852,81 @@ mod tests {
                 sha256_url: None,
             })
         );
+        assert_eq!(
+            parse_latest_release(
+                &response("v1.0.16-dev.1", false, true, RELEASE_PAGE_URL),
+                "1.0.15"
+            ),
+            Err(ReleaseCheckError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn nightly_channel_picks_highest_semver_including_prereleases_and_skips_drafts() {
+        let list = serde_json::json!([
+            {
+                "tag_name": "v1.0.17-dev.1",
+                "draft": true,
+                "prerelease": true,
+                "html_url": format!("{RELEASE_PAGE_URL}/tag/v1.0.17-dev.1")
+            },
+            {
+                "tag_name": "v1.0.15",
+                "draft": false,
+                "prerelease": false,
+                "html_url": format!("{RELEASE_PAGE_URL}/tag/v1.0.15")
+            },
+            {
+                "tag_name": "v1.0.16-dev.1",
+                "draft": false,
+                "prerelease": true,
+                "html_url": format!("{RELEASE_PAGE_URL}/tag/v1.0.16-dev.1")
+            }
+        ])
+        .to_string()
+        .into_bytes();
+
+        assert_eq!(
+            parse_nightly_releases(&list, "1.0.15"),
+            Ok(ReleaseCheckResult::Newer {
+                latest_version: "1.0.16-dev.1".into(),
+                download_url: None,
+                sha256_url: None,
+            })
+        );
+        assert!(is_prerelease_version("1.0.16-dev.1"));
+        assert!(!is_prerelease_version("1.0.16"));
+        assert_eq!(
+            parse_nightly_releases(&list, "1.0.16-dev.1"),
+            Ok(ReleaseCheckResult::Current {
+                latest_version: "1.0.16-dev.1".into()
+            })
+        );
+
+        let with_stable = serde_json::json!([
+            {
+                "tag_name": "v1.0.16-dev.2",
+                "draft": false,
+                "prerelease": true,
+                "html_url": format!("{RELEASE_PAGE_URL}/tag/v1.0.16-dev.2")
+            },
+            {
+                "tag_name": "v1.0.16",
+                "draft": false,
+                "prerelease": false,
+                "html_url": format!("{RELEASE_PAGE_URL}/tag/v1.0.16")
+            }
+        ])
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            parse_nightly_releases(&with_stable, "1.0.16-dev.2"),
+            Ok(ReleaseCheckResult::Newer {
+                latest_version: "1.0.16".into(),
+                download_url: None,
+                sha256_url: None,
+            })
+        );
     }
 
     #[test]
@@ -818,7 +980,7 @@ mod tests {
     async fn rejects_missing_or_unrelated_checksum_before_network_access() {
         let installer = format!("{RELEASE_DOWNLOAD_PREFIX}v1.0.11/Jetfin-x64.msi");
         assert_eq!(
-            download_and_launch_release("1.0.11", &installer, None).await,
+            download_and_launch_release("1.0.11", &installer, None, None, |_| {}).await,
             Err(ReleaseInstallError::ChecksumMissing),
         );
         assert_eq!(
@@ -826,9 +988,38 @@ mod tests {
                 "1.0.11",
                 &installer,
                 Some("https://github.com/another/release.sha256"),
+                None,
+                |_| {},
             )
             .await,
             Err(ReleaseInstallError::InvalidUrl),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_update_script_runs_silently_and_relaunches_on_success() {
+        let script = windows_update_script();
+        assert!(script.contains("'/qn'"), "should use quiet MSI mode");
+        assert!(
+            !script.contains("'/passive'"),
+            "must not show external Windows Installer passive UI"
+        );
+        assert!(
+            script.contains("Start-JetfinRelaunch $relaunchExe $profileArg"),
+            "must relaunch Jetfin after upgrade"
+        );
+        assert!(
+            script.contains("if ($success)"),
+            "must handle successful upgrade relaunch explicitly"
+        );
+        assert!(
+            script.contains("$options.Verb = 'RunAs'") && script.contains("ALLUSERS=1"),
+            "must support elevation for per-machine installs"
+        );
+        assert!(
+            script.contains("msi-update.log"),
+            "must capture MSI verbose log"
         );
     }
 

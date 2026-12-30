@@ -20,7 +20,7 @@ dependencies = [
  "accesskit",
  "accesskit_consumer",
  "atspi-common",
- "phf",
+ "phf 0.14.0",
  "serde",
  "zvariant",
 ]
@@ -1070,6 +1070,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1748,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "egui-gl-host-proof"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "directories",
  "egui",
@@ -1834,6 +1840,21 @@ dependencies = [
  "log",
  "profiling",
  "winit",
+]
+
+[[package]]
+name = "egui_system_font_provider"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f2a2fdfe3c05dd9f691d2b1388b2312d6dce1af502f217c22136d22d9bd76f6"
+dependencies = [
+ "epaint",
+ "fontique",
+ "log",
+ "poll-promise",
+ "skrifa",
+ "sys-locale",
+ "unicode-script",
 ]
 
 [[package]]
@@ -2071,6 +2092,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fontique"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6688bc1294fe7117d788937b6c53480169b29c566954af490830d4c09da9516a"
+dependencies = [
+ "hashbrown 0.17.2",
+ "linebender_resource_handle",
+ "memmap2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-text",
+ "objc2-foundation 0.3.2",
+ "parlance",
+ "read-fonts",
+ "roxmltree",
+ "smallvec",
+ "windows",
+ "windows-core",
+ "yeslogic-fontconfig-sys",
+]
+
+[[package]]
 name = "foreign-types"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2296,6 +2339,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "gilrs"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2363,6 +2416,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "log",
  "peniko",
+ "png",
  "skrifa",
  "smallvec",
  "vello_common",
@@ -2854,12 +2908,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
  "zune-core",
  "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2931,6 +2998,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "isolang"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe50d48c77760c55188549098b9a7f6e37ae980c586a24693d6b01c3b2010c3c"
+dependencies = [
+ "phf 0.11.3",
+]
+
+[[package]]
 name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2965,8 +3041,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jellyfin-api"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
+ "network-interface",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -2982,13 +3059,14 @@ dependencies = [
 
 [[package]]
 name = "jellyfin-egui-client"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "base64",
  "directories",
  "ed25519-dalek",
  "eframe",
  "egui",
+ "egui_system_font_provider",
  "image",
  "jellyfin-api",
  "jellyfin-playback-relay",
@@ -3215,7 +3293,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-bench"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "criterion",
  "jellyfin-api",
@@ -3225,8 +3303,9 @@ dependencies = [
 
 [[package]]
 name = "kattri-client-core"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
+ "isolang",
  "jellyfin-api",
  "kattri-guard",
  "kattri-settings",
@@ -3238,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-downloads"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "jellyfin-api",
  "kattri-client-core",
@@ -3257,15 +3336,15 @@ dependencies = [
 
 [[package]]
 name = "kattri-guard"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 
 [[package]]
 name = "kattri-i18n"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 
 [[package]]
 name = "kattri-input"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "gilrs",
  "serde_json",
@@ -3274,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-logging"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "jellyfin-api",
  "kattri-guard",
@@ -3287,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-parental"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "argon2",
  "getrandom 0.3.4",
@@ -3299,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-platform"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "apple-native-keyring-store",
  "async-channel",
@@ -3322,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-player"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3331,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-plugin-host"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "kattri-guard",
  "kattri-plugins",
@@ -3341,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-plugins"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "kattri-client-core",
  "kattri-guard",
@@ -3355,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-settings"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "kattri-guard",
  "serde",
@@ -3366,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-torrent-stream"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -3380,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "kattri-updater"
-version = "1.0.15"
+version = "1.0.16-dev.1"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -4389,6 +4468,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-text"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4674,6 +4763,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "parlance"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
+
+[[package]]
 name = "password-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4726,12 +4821,21 @@ dependencies = [
 
 [[package]]
 name = "phf"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
+dependencies = [
+ "phf_shared 0.11.3",
+]
+
+[[package]]
+name = "phf"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
 dependencies = [
  "phf_macros",
- "phf_shared",
+ "phf_shared 0.14.0",
  "serde",
 ]
 
@@ -4742,7 +4846,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
 dependencies = [
  "fastrand",
- "phf_shared",
+ "phf_shared 0.14.0",
 ]
 
 [[package]]
@@ -4752,10 +4856,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5fa8d0ca26d424d27630da600c6624696e7dec8bf7b3b492b383c5dc49e5e085"
 dependencies = [
  "phf_generator",
- "phf_shared",
+ "phf_shared 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67eabc2ef2a60eb7faa00097bd1ffdb5bd28e62bf39990626a582201b7a754e5"
+dependencies = [
+ "siphasher",
 ]
 
 [[package]]
@@ -4827,6 +4940,16 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "poll-promise"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f6a58fecbf9da8965bcdb20ce4fd29788d1acee68ddbb64f0ba1b81bccdb7df"
+dependencies = [
+ "document-features",
+ "static_assertions",
 ]
 
 [[package]]
@@ -5341,6 +5464,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35ee2729c56bb610f6dba436bf78135f728b7373bdffae2ec815b2d3eb98cc3"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -6039,6 +6171,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6496,6 +6637,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6582,6 +6729,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
+ "png",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -6595,6 +6743,7 @@ dependencies = [
  "bytemuck",
  "glifo",
  "hashbrown 0.17.2",
+ "png",
  "vello_common",
 ]
 
@@ -7746,6 +7895,17 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "yeslogic-fontconfig-sys"
+version = "6.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2232035104db97d8ded0e24a20d6ba61a0f904e5830d437f411d9a499336224"
+dependencies = [
+ "dlib",
+ "once_cell",
+ "pkg-config",
+]
 
 [[package]]
 name = "yoke"
