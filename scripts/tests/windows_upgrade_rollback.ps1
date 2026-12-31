@@ -306,10 +306,27 @@ function Invoke-MsiOperation {
     }
 }
 
+function Get-UserMsiProducts {
+    # MSI registrations need not appear under HKCU's Uninstall key.
+    # Limit enumeration to the current user's managed and unmanaged contexts.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    foreach ($product in $installer.ProductsEx('', '', 3)) {
+        $name = $product.InstallProperty('ProductName')
+        if ($name -match '^(Jetfin|Jellyfin Kattri)$') {
+            [pscustomobject]@{
+                DisplayName = $name
+                DisplayVersion = $product.InstallProperty('VersionString')
+                PSChildName = $product.ProductCode
+            }
+        }
+    }
+}
+
 function Get-PerUserJetfinEntries {
     $entries = @(Get-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
         Where-Object { $null -ne $_ -and [string]$_.DisplayName -match '^(Jetfin|Jellyfin Kattri)$' })
-    return @($entries)
+    $entries += @(Get-UserMsiProducts)
+    $entries | Sort-Object -Property PSChildName -Unique
 }
 
 function Get-MachineJetfinEntries {
@@ -827,7 +844,9 @@ function Invoke-SelfTest {
         'windows-11-arm',
         'scripts/tests/windows_upgrade_rollback.ps1',
         'KATTRI_PLATFORM: ${{ matrix.platform }}',
-        'KATTRI_SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}',
+        'KATTRI_SOURCE_COMMIT: ${{ steps.build.outputs.commit }}',
+        'release-windows.yml',
+        'run-id: ${{ steps.build.outputs.run_id }}',
         'steps.candidate.outputs.eligible == ''true''',
         "-PreviousVersion '1.0.15'"
     )) {
@@ -892,9 +911,12 @@ function Invoke-SelfTest {
             BadChecksum = $false
         }
 
+        function Get-UserMsiProducts {
+            return $global:JetfinSmokeFixture.UserEntries
+        }
         function global:Get-ItemProperty {
             param([string]$Path, $ErrorAction)
-            if ($Path -like 'HKCU:*') { return $global:JetfinSmokeFixture.UserEntries }
+            if ($Path -like 'HKCU:*') { return $global:JetfinSmokeFixture.RegistryEntries }
             if ($Path -like 'HKLM:*') { return $global:JetfinSmokeFixture.MachineEntries }
             throw "Unexpected registry query: $Path"
         }
@@ -1020,6 +1042,14 @@ function Invoke-SelfTest {
             }
             throw "Unexpected process launch: $FilePath"
         }
+
+        $entry = [pscustomobject]@{ DisplayName = 'Jetfin'; PSChildName = '{MSI-ONLY}' }
+        $global:JetfinSmokeFixture.UserEntries = @($entry)
+        Assert-SelfTestCondition (@(Get-PerUserJetfinEntries).Count -eq 1) 'an MSI-only registration must be detected'
+        $global:JetfinSmokeFixture.RegistryEntries = @($entry)
+        Assert-SelfTestCondition (@(Get-PerUserJetfinEntries).Count -eq 1) 'one product visible in both inventories must count once'
+        $global:JetfinSmokeFixture.RegistryEntries = @()
+        $global:JetfinSmokeFixture.UserEntries = @()
 
         # Pure version parsing and comparison cases.
         Assert-SelfTestCondition ((Compare-MsiVersion (ConvertTo-MsiVersion '1.0.15') (ConvertTo-MsiVersion '1.0.15')) -eq 0) '1.0.15 must equal 1.0.15'

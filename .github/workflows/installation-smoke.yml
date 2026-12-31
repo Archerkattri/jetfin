@@ -3,6 +3,12 @@
 name: Clean-runner installation and startup
 
 on:
+  workflow_dispatch:
+    inputs:
+      windows_run:
+        description: Successful Windows tag build ID to recheck with the current upgrade script
+        required: true
+        type: string
   workflow_run:
     workflows:
       - Release (Windows packaging)
@@ -272,7 +278,9 @@ jobs:
 
   windows-upgrade-rollback:
     name: Upgrade and rollback MSI (${{ matrix.platform }} user)
-    if: github.event.workflow_run.name == 'Release (Windows packaging)' && github.event.workflow_run.conclusion == 'success'
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/rust-main') ||
+      (github.event.workflow_run.name == 'Release (Windows packaging)' && github.event.workflow_run.conclusion == 'success')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -284,10 +292,33 @@ jobs:
           - platform: arm64
             runner: windows-11-arm
     steps:
-      - name: Check out source from the triggering build
+      - name: Identify the exact Windows build
+        id: build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.windows_run || github.event.workflow_run.id }}
+          TRIGGER_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if ($env:BUILD_ID -notmatch '^[0-9]+$') { throw 'Invalid build ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:BUILD_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.path -ne '.github/workflows/release-windows.yml' -or
+              $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or
+              $run.conclusion -ne 'success' -or $run.head_sha -notmatch '^[a-f0-9]{40}$') {
+            throw 'Expected a successful Windows packaging run in this repository'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($run.event -ne 'push' -or $run.head_branch -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw 'Manual checks require a stable version tag build'
+            }
+          } elseif ($run.head_sha -ne $env:TRIGGER_SHA) { throw 'Unexpected triggering revision' }
+          "commit=$($run.head_sha)" >> $env:GITHUB_OUTPUT
+          "run_id=$env:BUILD_ID" >> $env:GITHUB_OUTPUT
+
+      - name: Check out the upgrade test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Download artifacts from the triggering build
@@ -296,7 +327,7 @@ jobs:
           pattern: kattri-windows-${{ matrix.platform }}*
           path: artifacts
           merge-multiple: true
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.build.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Verify candidate MSI and check upgrade eligibility
@@ -304,7 +335,7 @@ jobs:
         shell: pwsh
         env:
           KATTRI_PLATFORM: ${{ matrix.platform }}
-          KATTRI_SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          KATTRI_SOURCE_COMMIT: ${{ steps.build.outputs.commit }}
           KATTRI_ARTIFACT_ROOT: artifacts
           KATTRI_LOG_DIR: smoke-logs
         run: |
@@ -322,7 +353,7 @@ jobs:
         shell: pwsh
         env:
           KATTRI_PLATFORM: ${{ matrix.platform }}
-          KATTRI_SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          KATTRI_SOURCE_COMMIT: ${{ steps.build.outputs.commit }}
           KATTRI_ARTIFACT_ROOT: artifacts
           KATTRI_LOG_DIR: smoke-logs
         run: |
