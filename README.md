@@ -49,7 +49,7 @@
 <a id="showcase"></a>
 ## Jetfin in 80 Seconds
 
-[Watch the 80-second showcase](assets/benchmark/jetfin-showcase.mp4?raw=true) &mdash; a tour of the 1.0.16 candidate using a fictional library. See the paper dice at `0:16`, Requests at `0:22`, playback at `0:32`, and Light mode at `0:58`. The historical benchmarks from `1:00` measure earlier builds.
+[Watch the 80-second showcase](assets/benchmark/jetfin-showcase.mp4?raw=true) &mdash; a tour of Jetfin 1.0.16 using a fictional library. See the paper dice at `0:16`, Requests at `0:22`, playback at `0:32`, and Light mode at `0:58`. The historical benchmarks from `1:00` measure earlier builds.
 
 ## Highlights
 
@@ -103,6 +103,8 @@ This table covers 1.0.16. Preview features may have platform or hardware limitat
 
 <a id="tour"></a>
 ## Screenshot Tour
+
+Screenshots are captured from Jetfin 1.0.16 against the fictional showcase library.
 
 ### Browse &amp; Discover
 
