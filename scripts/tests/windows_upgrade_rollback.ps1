@@ -306,17 +306,20 @@ function Invoke-MsiOperation {
     }
 }
 
-function Get-UserMsiProducts {
-    # MSI registrations need not appear under HKCU's Uninstall key.
-    # Limit enumeration to the current user's managed and unmanaged contexts.
+function Get-JetfinMsiProducts {
+    param([ValidateSet(3, 4)][int]$Context)
+    # The runner's uninstall registry view can expose per-user products
+    # under HKLM. Use MSI's installation context to distinguish the scopes.
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    foreach ($product in $installer.ProductsEx('', '', 3)) {
+    foreach ($product in $installer.ProductsEx('', '', $Context)) {
         $name = $product.InstallProperty('ProductName')
         if ($name -match '^(Jetfin|Jellyfin Kattri)$') {
+            $code = $product.GetType().InvokeMember('ProductCode', 'GetProperty', $null, $product, $null)
+            if (-not $code) { throw 'Missing MSI product code' }
             [pscustomobject]@{
                 DisplayName = $name
                 DisplayVersion = $product.InstallProperty('VersionString')
-                PSChildName = $product.ProductCode
+                PSChildName = $code
             }
         }
     }
@@ -325,18 +328,20 @@ function Get-UserMsiProducts {
 function Get-PerUserJetfinEntries {
     $entries = @(Get-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
         Where-Object { $null -ne $_ -and [string]$_.DisplayName -match '^(Jetfin|Jellyfin Kattri)$' })
-    $entries += @(Get-UserMsiProducts)
+    $entries += @(Get-JetfinMsiProducts -Context 3)
     $entries | Sort-Object -Property PSChildName -Unique
 }
 
 function Get-MachineJetfinEntries {
-    $entries = @()
+    $entries = @(Get-JetfinMsiProducts -Context 4)
+    $userCodes = @(Get-JetfinMsiProducts -Context 3 | ForEach-Object { $_.PSChildName })
     foreach ($path in @(
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
     )) {
         $entries += @(Get-ItemProperty -Path $path -ErrorAction SilentlyContinue |
-            Where-Object { $null -ne $_ -and [string]$_.DisplayName -match '^(Jetfin|Jellyfin Kattri)$' })
+            Where-Object { $null -ne $_ -and [string]$_.DisplayName -match '^(Jetfin|Jellyfin Kattri)$' -and
+                $_.PSChildName -notin $userCodes })
     }
     return @($entries)
 }
@@ -899,6 +904,8 @@ function Invoke-SelfTest {
             WebRequests = New-Object System.Collections.Generic.List[string]
             Launches = New-Object System.Collections.Generic.List[object]
             UserEntries = @()
+            MachineProducts = @()
+            RegistryEntries = @()
             MachineEntries = @()
             CandidateMsiName = $candidate.MsiName
             CandidateInstallFiles = $candidate.InstallFiles
@@ -911,8 +918,11 @@ function Invoke-SelfTest {
             BadChecksum = $false
         }
 
-        function Get-UserMsiProducts {
-            return $global:JetfinSmokeFixture.UserEntries
+        function Get-JetfinMsiProducts {
+            param([int]$Context)
+            if ($Context -eq 3) { return $global:JetfinSmokeFixture.UserEntries }
+            if ($Context -eq 4) { return $global:JetfinSmokeFixture.MachineProducts }
+            throw "Unexpected MSI context $Context"
         }
         function global:Get-ItemProperty {
             param([string]$Path, $ErrorAction)
@@ -1046,6 +1056,12 @@ function Invoke-SelfTest {
         $entry = [pscustomobject]@{ DisplayName = 'Jetfin'; PSChildName = '{MSI-ONLY}' }
         $global:JetfinSmokeFixture.UserEntries = @($entry)
         Assert-SelfTestCondition (@(Get-PerUserJetfinEntries).Count -eq 1) 'an MSI-only registration must be detected'
+        $global:JetfinSmokeFixture.MachineEntries = @($entry)
+        Assert-SelfTestCondition (@(Get-MachineJetfinEntries).Count -eq 0) 'a per-user MSI listed under HKLM is still per-user'
+        $global:JetfinSmokeFixture.MachineProducts = @($entry)
+        Assert-SelfTestCondition (@(Get-MachineJetfinEntries).Count -eq 1) 'a real machine install must be detected even with the same product code'
+        $global:JetfinSmokeFixture.MachineProducts = @()
+        $global:JetfinSmokeFixture.MachineEntries = @()
         $global:JetfinSmokeFixture.RegistryEntries = @($entry)
         Assert-SelfTestCondition (@(Get-PerUserJetfinEntries).Count -eq 1) 'one product visible in both inventories must count once'
         $global:JetfinSmokeFixture.RegistryEntries = @()
