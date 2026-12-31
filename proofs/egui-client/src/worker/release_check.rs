@@ -199,11 +199,15 @@ fn compare_release(
     release: &GithubRelease,
     parsed: semver::Version,
     current_version: &str,
+    channel: kattri_settings::UpdateChannel,
 ) -> Result<ReleaseCheckResult, ReleaseCheckError> {
     let current =
         semver::Version::parse(current_version).map_err(|_| ReleaseCheckError::InvalidResponse)?;
     let latest_version = parsed.to_string();
-    if parsed > current {
+    let offer_switch = channel == kattri_settings::UpdateChannel::Stable
+        && !current.pre.is_empty()
+        && parsed.pre.is_empty();
+    if parsed.cmp_precedence(&current).is_gt() || offer_switch {
         let (download_url, sha256_url) = select_platform_asset_url(
             &release.assets,
             std::env::consts::OS,
@@ -219,6 +223,18 @@ fn compare_release(
     }
 }
 
+/// True when a release offer moves from a pre-release build to a stable release
+/// whose version is not newer than the running build.
+pub(crate) fn is_channel_switch(version: &str, current_version: &str) -> bool {
+    let Ok(target) = semver::Version::parse(version.trim_start_matches('v')) else {
+        return false;
+    };
+    let Ok(current) = semver::Version::parse(current_version.trim_start_matches('v')) else {
+        return false;
+    };
+    target.cmp_precedence(&current).is_lt() && target.pre.is_empty() && !current.pre.is_empty()
+}
+
 pub(crate) fn parse_latest_release(
     bytes: &[u8],
     current_version: &str,
@@ -230,7 +246,12 @@ pub(crate) fn parse_latest_release(
         serde_json::from_slice(bytes).map_err(|_| ReleaseCheckError::InvalidResponse)?;
     let parsed =
         validate_release_candidate(&release, false).ok_or(ReleaseCheckError::InvalidResponse)?;
-    compare_release(&release, parsed, current_version)
+    compare_release(
+        &release,
+        parsed,
+        current_version,
+        kattri_settings::UpdateChannel::Stable,
+    )
 }
 
 pub(crate) fn parse_nightly_releases(
@@ -249,13 +270,18 @@ pub(crate) fn parse_nightly_releases(
         };
         let replace = best
             .as_ref()
-            .is_none_or(|(best_version, _)| parsed > *best_version);
+            .is_none_or(|(best_version, _)| parsed.cmp_precedence(best_version).is_gt());
         if replace {
             best = Some((parsed, release));
         }
     }
     let (parsed, release) = best.ok_or(ReleaseCheckError::InvalidResponse)?;
-    compare_release(release, parsed, current_version)
+    compare_release(
+        release,
+        parsed,
+        current_version,
+        kattri_settings::UpdateChannel::Nightly,
+    )
 }
 
 pub(crate) async fn fetch_latest(
@@ -859,6 +885,49 @@ mod tests {
             ),
             Err(ReleaseCheckError::InvalidResponse)
         );
+    }
+
+    #[test]
+    fn stable_offer_property_never_rolls_back_a_stable_build() {
+        for target in 0..8 {
+            let tag = format!("v1.0.{target}");
+            let data = response(&tag, false, false, RELEASE_PAGE_URL);
+            for running in 0..8 {
+                for suffix in ["", "-dev.4", "+local"] {
+                    let current = format!("1.0.{running}{suffix}");
+                    let result = parse_latest_release(&data, &current).unwrap();
+                    let switch = suffix == "-dev.4" && target < running;
+                    assert_eq!(
+                        is_channel_switch(&tag, &current),
+                        switch,
+                        "{current} -> {tag}"
+                    );
+                    assert_eq!(
+                        matches!(result, ReleaseCheckResult::Newer { .. }),
+                        target > running || suffix == "-dev.4",
+                        "{current} -> {tag}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stable_channel_offers_switching_down_from_a_nightly_build() {
+        assert_eq!(
+            parse_latest_release(
+                &response("v1.0.15", false, false, RELEASE_PAGE_URL),
+                "1.0.16-dev.4"
+            ),
+            Ok(ReleaseCheckResult::Newer {
+                latest_version: "1.0.15".into(),
+                download_url: None,
+                sha256_url: None,
+            })
+        );
+        assert!(is_channel_switch("1.0.15", "1.0.16-dev.4"));
+        assert!(!is_channel_switch("1.0.16", "1.0.16-dev.4"));
+        assert!(!is_channel_switch("1.0.15", "1.0.14"));
     }
 
     #[test]

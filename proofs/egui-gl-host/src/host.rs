@@ -2073,9 +2073,6 @@ impl<'session> GlHost<'session> {
                                                 kattri_app.open_dialogue(id);
                                             }
                                         }
-                                        player_controls::TopChromeAction::ManualSkip(target) => {
-                                            mpv.seek_absolute(target)
-                                        }
                                         player_controls::TopChromeAction::MediaInfo => {
                                             mpv.dispatch_playback_key(
                                                 mpv_host::PlaybackKeyAction::MediaInfo,

@@ -1,5 +1,5 @@
 //! Settings screen: the category list, the pages for playback, audio, subtitles, video
-//! and input, and a read-only About section.
+//! and input, and updates in About.
 //!
 //! Each page reads the active profile's settings when it opens and saves a change as soon
 //! as the control changes. The open category and focused entry live in egui temporary
@@ -19,9 +19,9 @@ use kattri_client_core::display_match::DisplayServerKind;
 use kattri_client_core::focus::NavAction;
 use kattri_i18n::ids;
 use kattri_settings::{
-    BrandDisplay, ContrastLevel, ContrastPreset, GeneralSettings, HdrPreference, ImageFormat,
-    InterfaceScale, InterfaceSize, LAYOUT_HEIGHT_PCT_DEFAULT, LAYOUT_HEIGHT_PCT_MAX,
-    LAYOUT_HEIGHT_PCT_MIN, LayoutHeightPercent, LogDetail, Settings, ThemePreset,
+    BrandDisplay, ContrastLevel, ContrastPreset, GeneralSettings, ImageFormat, InterfaceScale,
+    InterfaceSize, LAYOUT_HEIGHT_PCT_DEFAULT, LAYOUT_HEIGHT_PCT_MAX, LAYOUT_HEIGHT_PCT_MIN,
+    LayoutHeightPercent, LogDetail, Settings, ThemePreset,
 };
 
 use crate::app::{KattriApp, Page};
@@ -51,9 +51,6 @@ const ARROW_KEYS: [NavAction; 4] = [
     NavAction::Left,
     NavAction::Right,
 ];
-fn scope_text() -> &'static str {
-    ui_text(ids::SETTINGS_SCOPE_TEXT)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -449,7 +446,11 @@ pub(crate) fn show(
                 ui.set_width(300.0);
                 section_list(ui, &mut sidebar, colors);
             });
-            if sidebar.open != state.open {
+            if sidebar.open != state.open
+                || sidebar.service_connections != state.service_connections
+                || sidebar.profiles_servers != state.profiles_servers
+                || sidebar.series_memory != state.series_memory
+            {
                 state = sidebar;
                 app.settings.reload();
                 settings_input::reset(&ctx);
@@ -478,6 +479,15 @@ pub(crate) fn show(
 fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     ui.set_max_width(ui.available_width().min(760.0));
     heading(ui, ui_text(ids::SETTINGS_HEADING_TITLE), colors);
+    mode_switch(ui, colors);
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical()
+        .id_salt("settings_categories")
+        .auto_shrink([false, true])
+        .show(ui, |ui| section_rows(ui, state, colors));
+}
+
+fn mode_switch(ui: &mut Ui, colors: Palette) {
     ui.horizontal(|ui| {
         let mut advanced = show_advanced(ui.ctx());
         let normal_btn =
@@ -513,7 +523,9 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
             set_show_advanced(ui.ctx(), true);
         }
     });
-    ui.add_space(6.0);
+}
+
+fn section_rows(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     ui.label(
         RichText::new(ui_text(ids::SETTINGS_HELP_CHOOSE_CATEGORY))
             .size(14.0)
@@ -522,7 +534,8 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
     ui.add_space(18.0);
     let reveal = std::mem::take(&mut state.reveal_focus);
     let focus = state.focus;
-    let width = ui.available_width().min(560.0);
+    let width = (ui.available_width() - 2.0).clamp(1.0, 560.0);
+    let compact = ui.available_height() < 62.0 * SettingsSection::ALL.len() as f32 + 2.0;
     // One grouped list: rows share a rounded card and are split by hairlines.
     egui::Frame::new()
         .fill(colors.surface())
@@ -533,7 +546,14 @@ fn section_list(ui: &mut Ui, state: &mut SettingsPageState, colors: Palette) {
             ui.spacing_mut().item_spacing.y = 0.0;
             let count = SettingsSection::ALL.len();
             for (index, section) in SettingsSection::ALL.into_iter().enumerate() {
-                let response = section_row(ui, section, width, colors);
+                let response = section_row(
+                    ui,
+                    section,
+                    width,
+                    colors,
+                    state.open == Some(section),
+                    compact,
+                );
                 if reveal && index == focus {
                     response.request_focus();
                 }
@@ -566,8 +586,11 @@ fn section_row(
     section: SettingsSection,
     width: f32,
     colors: Palette,
+    selected: bool,
+    compact: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 62.0), egui::Sense::click());
+    let height = if compact { 44.0 } else { 62.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let painter = ui.painter_at(rect);
     let first = section == SettingsSection::ALL[0];
     let last = section == SettingsSection::ALL[SettingsSection::ALL.len() - 1];
@@ -582,6 +605,15 @@ fn section_row(
         painter.rect_filled(rect, corners, colors.active);
     } else if response.hovered() {
         painter.rect_filled(rect, corners, colors.hover);
+    } else if selected {
+        painter.rect_filled(rect, corners, colors.accent.gamma_multiply(0.12));
+    }
+    if selected {
+        painter.vline(
+            rect.left() + 6.0,
+            rect.center().y - 9.0..=rect.center().y + 9.0,
+            egui::Stroke::new(3.0, colors.accent),
+        );
     }
     if response.has_focus() {
         painter.rect_stroke(
@@ -599,19 +631,21 @@ fn section_row(
         egui::FontId::proportional(16.0),
         colors.text,
     );
-    let description = super::row::layout_text(
-        &painter,
-        section.description(),
-        egui::FontId::proportional(12.5),
-        colors.muted,
-        (width - 55.0).max(1.0),
-        2,
-    );
-    painter.galley(
-        egui::pos2(left, rect.top() + 31.0),
-        description,
-        colors.muted,
-    );
+    if !compact {
+        let description = super::row::layout_text(
+            &painter,
+            section.description(),
+            egui::FontId::proportional(12.5),
+            colors.muted,
+            (width - 55.0).max(1.0),
+            2,
+        );
+        painter.galley(
+            egui::pos2(left, rect.top() + 31.0),
+            description,
+            colors.muted,
+        );
+    }
     let chevron = egui::pos2(rect.right() - 22.0, rect.center().y);
     let stroke = egui::Stroke::new(1.8, colors.muted);
     painter.line_segment(
@@ -629,7 +663,8 @@ fn section_row(
         stroke,
     );
     let label = section.label();
-    response.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+        .widget_info(move || egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
     response
 }
 
@@ -681,15 +716,45 @@ fn section_page(
         } else {
             ui_text(ids::SETTINGS_BUTTON_BACK_TO_SETTINGS)
         };
-        let back = ui.button(back_label);
-        if reveal {
-            back.request_focus();
-        }
-        if back.clicked() {
-            *state = page_back(*state);
-        }
+        ui.horizontal_wrapped(|ui| {
+            let back = ui.button(back_label);
+            if reveal {
+                back.request_focus();
+            }
+            if back.clicked() {
+                *state = page_back(*state);
+            }
+            mode_switch(ui, colors);
+        });
         ui.add_space(14.0);
     }
+    let page_id = (
+        "settings_page",
+        section.label(),
+        state.service_connections,
+        state.profiles_servers,
+        state.series_memory,
+        show_advanced(ui.ctx()),
+    );
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(page_id)
+        .auto_shrink([false, false]);
+    if reveal {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll.show(ui, |ui| {
+        section_content(ui, app, state, colors, section);
+        ui.add_space(16.0);
+    });
+}
+
+fn section_content(
+    ui: &mut Ui,
+    app: &mut KattriApp,
+    state: &mut SettingsPageState,
+    colors: Palette,
+    section: SettingsSection,
+) {
     if section == SettingsSection::Server && state.service_connections {
         heading(ui, "Service Connections", colors);
         ui.add_space(8.0);
@@ -881,16 +946,91 @@ fn height_slider(
         }
     });
     let percent = LayoutHeightPercent::new(percent);
-    // Live preview: the same proportion the Home hero and the details backdrop use.
+    // Live wireframe preview showing hero/backdrop proportion vs content rows below.
     let width = ui.available_width().min(320.0);
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, preview_max_height), egui::Sense::hover());
-    let preview_height = percent.scale(preview_max_height, 16.0);
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(rect.min, egui::vec2(width, preview_height)),
-        egui::CornerRadius::same(6),
-        colors.accent.gamma_multiply(0.35),
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, preview_max_height + 26.0),
+        egui::Sense::hover(),
     );
+    let painter = ui.painter();
+    let frame_rounding = egui::CornerRadius::same(8);
+    painter.rect_filled(rect, frame_rounding, colors.inset());
+    painter.rect_stroke(rect, frame_rounding, colors.rim(), egui::StrokeKind::Inside);
+
+    let pad = 6.0;
+    let inner_w = (width - pad * 2.0).max(20.0);
+    let hero_h = percent
+        .scale(preview_max_height, 14.0)
+        .min((rect.height() - pad * 2.0 - 18.0).max(14.0));
+    let hero_rect =
+        egui::Rect::from_min_size(rect.min + egui::vec2(pad, pad), egui::vec2(inner_w, hero_h));
+    painter.rect_filled(
+        hero_rect,
+        egui::CornerRadius::same(5),
+        colors.accent.gamma_multiply(0.28),
+    );
+    // Subtle lower scrim band so the hero reads like an artwork frame, not a flat swatch.
+    let scrim_h = (hero_h * 0.45).min(hero_h);
+    let scrim_rect = egui::Rect::from_min_max(
+        egui::pos2(hero_rect.left(), hero_rect.bottom() - scrim_h),
+        hero_rect.max,
+    );
+    painter.rect_filled(
+        scrim_rect,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 5,
+            se: 5,
+        },
+        egui::Color32::from_black_alpha(64),
+    );
+    // Mini title line + primary action pill inside the hero region.
+    if hero_h >= 24.0 {
+        let bar_y = hero_rect.bottom() - 15.0;
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(hero_rect.left() + 8.0, bar_y),
+                egui::vec2((inner_w * 0.42).min(96.0), 5.0),
+            ),
+            egui::CornerRadius::same(2),
+            egui::Color32::from_white_alpha(190),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(hero_rect.left() + 8.0, bar_y + 7.5),
+                egui::vec2(34.0, 4.0),
+            ),
+            egui::CornerRadius::same(2),
+            colors.accent.gamma_multiply(0.85),
+        );
+    }
+    // Mini poster row beneath the hero so resizing visibly trades hero for rows.
+    let row_top = hero_rect.bottom() + 6.0;
+    let row_h = (rect.bottom() - pad - row_top).max(0.0);
+    if row_h >= 8.0 {
+        let card_gap = 5.0;
+        let card_count = 5usize;
+        let card_w = (inner_w - card_gap * (card_count as f32 - 1.0)) / card_count as f32;
+        for i in 0..card_count {
+            let x = hero_rect.left() + i as f32 * (card_w + card_gap);
+            let card_rect = egui::Rect::from_min_size(
+                egui::pos2(x, row_top),
+                egui::vec2(card_w, row_h.min(34.0)),
+            );
+            painter.rect_filled(
+                card_rect,
+                egui::CornerRadius::same(3),
+                colors.panel.gamma_multiply(0.9),
+            );
+            painter.rect_stroke(
+                card_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
     muted(ui, colors, help, 12.0);
     ui.add_space(8.0);
     percent
@@ -960,12 +1100,14 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         // After the line above this is the host-resolved preset, so the custom
         // color previews match what System is drawing.
         let default_preset = crate::theme::active_preset();
-        custom_theme_controls(
-            ui,
-            general,
-            crate::theme::palette_for(default_preset),
-            colors,
-        );
+        if show_advanced(ui.ctx()) {
+            custom_theme_controls(
+                ui,
+                general,
+                crate::theme::palette_for(default_preset),
+                colors,
+            );
+        }
         let mut contrast = general.contrast_level().percent();
         ui.horizontal(|ui| {
             ui.add(
@@ -1385,46 +1527,10 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         );
     });
     ui.add_space(12.0);
-    settings_card(ui, |ui| {
-        subsection_heading(ui, ui_text(ids::UPDATE_HEADING_TITLE), colors);
-        ui.checkbox(
-            &mut app.settings.settings_mut().updates.check_for_updates,
-            "Check for updates on startup",
-        );
-        muted(
-            ui,
-            colors,
-            "Checks GitHub Releases on startup for new Jetfin versions.",
-            12.0,
-        );
-        ui.add_space(6.0);
-        let prev_channel = app.settings.settings().updates.channel;
-        choice(
-            ui,
-            ui_text(ids::UPDATE_CHANNEL_LABEL),
-            "updates_release_channel",
-            &mut app.settings.settings_mut().updates.channel,
-            &[
-                (
-                    kattri_settings::UpdateChannel::Stable,
-                    ui_text(ids::UPDATE_CHANNEL_STABLE),
-                ),
-                (
-                    kattri_settings::UpdateChannel::Nightly,
-                    ui_text(ids::UPDATE_CHANNEL_NIGHTLY),
-                ),
-            ],
-        );
-        muted(ui, colors, ui_text(ids::UPDATE_CHANNEL_HELP), 12.0);
-        if app.settings.settings().updates.channel != prev_channel && app.worker.is_some() {
-            app.check_releases();
-        }
-        ui.add_space(8.0);
-        super::update::show_install(ui, app, colors);
-    });
-    ui.add_space(12.0);
-    diagnostics_section(ui, app, colors);
-    ui.add_space(12.0);
+    if show_advanced(ui.ctx()) {
+        diagnostics_section(ui, app, colors);
+        ui.add_space(12.0);
+    }
     let parental = ui.scope(|ui| super::settings_parental::show(ui, app, colors));
     if ui
         .ctx()
@@ -1754,6 +1860,9 @@ fn server_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             {
                 app.navigate_to(Page::Home);
             }
+        }
+        if !show_advanced(ui.ctx()) {
+            return;
         }
         ui.add_space(18.0);
         subsection_heading(ui, ui_text(ids::SETTINGS_SERVER_TLS_HEADING), colors);
@@ -2203,33 +2312,70 @@ fn path_field(ui: &mut Ui, label: &str, value: &mut Option<PathBuf>) {
     });
 }
 
+fn release_channel_selector(
+    ui: &mut Ui,
+    app: &mut KattriApp,
+    colors: Palette,
+    id_salt: &'static str,
+) {
+    let prev_channel = app.settings.settings().updates.channel;
+    choice(
+        ui,
+        ui_text(ids::UPDATE_CHANNEL_LABEL),
+        id_salt,
+        &mut app.settings.settings_mut().updates.channel,
+        &[
+            (
+                kattri_settings::UpdateChannel::Stable,
+                ui_text(ids::UPDATE_CHANNEL_STABLE),
+            ),
+            (
+                kattri_settings::UpdateChannel::Nightly,
+                ui_text(ids::UPDATE_CHANNEL_NIGHTLY),
+            ),
+        ],
+    );
+    muted(ui, colors, ui_text(ids::UPDATE_CHANNEL_HELP), 12.0);
+    if app.settings.settings().updates.channel != prev_channel && app.worker.is_some() {
+        app.check_releases();
+    }
+}
+
 fn about_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
+    let before = app.settings.settings().clone();
+    let advanced = show_advanced(ui.ctx());
+    let device_id_label = ui_text(ids::SETTINGS_ABOUT_DEVICE_ID_FILE);
+    let log_folder_label = ui_text(ids::SETTINGS_ABOUT_LOG_FOLDER);
     settings_card(ui, |ui| {
         for (label, value) in about_rows(&AboutInfo::current(
             app.runtime_about(),
             EngineProvenanceView::current(),
         )) {
+            if !advanced && (label == device_id_label || label == log_folder_label) {
+                continue;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(label).strong().color(colors.text));
                 ui.label(RichText::new(value).color(colors.muted));
             });
         }
-        ui.add_space(12.0);
-        muted(ui, colors, ui_text(ids::SETTINGS_ABOUT_READ_ONLY), 12.0);
-        ui.add_space(18.0);
-        ui.label(
-            RichText::new(ui_text(ids::SETTINGS_ABOUT_CURRENT_SCOPE))
-                .size(16.0)
-                .strong()
-                .color(colors.text),
-        );
-        muted(ui, colors, scope_text(), 12.0);
     });
     ui.add_space(12.0);
     settings_card(ui, |ui| {
         subsection_heading(ui, ui_text(ids::UPDATE_HEADING_TITLE), colors);
+        ui.checkbox(
+            &mut app.settings.settings_mut().updates.check_for_updates,
+            "Check for updates on startup",
+        );
+        ui.add_space(6.0);
+        release_channel_selector(ui, app, colors, "about_updates_release_channel");
+        ui.add_space(8.0);
         super::update::show(ui, app, colors);
+        if advanced {
+            super::update::show_install(ui, app, colors);
+        }
     });
+    finish_page(ui, app, colors, &before);
 }
 
 fn subtitle_style_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
@@ -2273,19 +2419,6 @@ fn subtitle_style_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                 ("#202020", "Charcoal"),
                 ("#FFFFFF", "White"),
             ],
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(
-                &mut subtitles.resync_on_start,
-                "Resync subtitles when playback starts",
-            ),
-        );
-        muted(
-            ui,
-            colors,
-            "Unavailable: subtitle resynchronization on start is not connected yet.",
-            12.0,
         );
         muted(
             ui,
@@ -2374,68 +2507,11 @@ fn optional_choice(
     *value = (!selected.is_empty()).then_some(selected);
 }
 
-/// The display state the video settings page knows about. No M6-02 display capability probe is
-/// wired into the client yet, so HDR is not reported and no Dolby Vision output path is proven.
-const CURRENT_HDR_DISPLAY: kattri_client_core::hdr_policy::Display =
-    kattri_client_core::hdr_policy::Display {
-        hdr: false,
-        dolby_vision_output_proven: false,
-    };
-
-/// The HDR preference options offered on the video settings page. "Prefer Dolby Vision" is only
-/// offered when a Dolby Vision output path was proven for the current display state (M6-05).
-fn hdr_preference_options(
-    display: kattri_client_core::hdr_policy::Display,
-) -> Vec<(HdrPreference, &'static str)> {
-    let mut options = vec![(HdrPreference::Auto, "Automatic")];
-    if kattri_client_core::hdr_policy::dolby_vision_preference_offered(display) {
-        options.push((HdrPreference::Dovi, "Dolby Vision"));
-    }
-    options.push((HdrPreference::Hdr10, "HDR10"));
-    options
-}
-
 fn video_preferences_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let before = app.settings.settings().clone();
     settings_card(ui, |ui| {
         subsection_heading(ui, "Video preferences", colors);
         let video = &mut app.settings.settings_mut().video;
-        let hdr_options = hdr_preference_options(CURRENT_HDR_DISPLAY);
-        ui.add_enabled_ui(false, |ui| {
-            choice(
-                ui,
-                "HDR preference",
-                "settings_hdr_preference",
-                &mut video.hdr_preference,
-                &hdr_options,
-            );
-        });
-        if video.hdr_preference == HdrPreference::Dovi
-            && !kattri_client_core::hdr_policy::dolby_vision_preference_offered(CURRENT_HDR_DISPLAY)
-        {
-            muted(
-                ui,
-                colors,
-                "Saved preference: Dolby Vision. Not offered because no Dolby Vision output path is proven; it is ignored until one is measured.",
-                12.0,
-            );
-        }
-        muted(
-            ui,
-            colors,
-            "Unavailable: HDR preferences are not connected to playback negotiation.",
-            12.0,
-        );
-        ui.add_enabled(
-            false,
-            egui::Checkbox::new(&mut video.hdr_passthrough, "Allow HDR passthrough"),
-        );
-        muted(
-            ui,
-            colors,
-            "Unavailable: HDR output control is not connected to playback yet.",
-            12.0,
-        );
         // Capability comes from the running session: Windows and macOS have display
         // backends; Wayland, X11 and other hosts keep the current mode and say so.
         let display_server = DisplayServerKind::detect();
@@ -2468,28 +2544,8 @@ fn video_preferences_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             );
             muted(ui, colors, &unavailable, 12.0);
         }
-        ui.add_enabled_ui(false, |ui| {
-            ui.checkbox(&mut video.transcode.prefer_h265, "Prefer H.265 transcoding");
-            ui.checkbox(&mut video.transcode.allow_hevc, "Allow HEVC transcoding");
-            ui.checkbox(&mut video.transcode.force_hevc, "Request HEVC transcoding");
-            ui.checkbox(&mut video.transcode.force_4k, "Request 4K transcoding");
-            ui.checkbox(&mut video.transcode.force_av1, "Request AV1 transcoding");
-            ui.checkbox(&mut video.transcode.force_hdr, "Request HDR transcoding");
-            ui.checkbox(
-                &mut video.transcode.force_hi10p,
-                "Request Hi10P transcoding",
-            );
-            ui.checkbox(
-                &mut video.transcode.force_dovi,
-                "Request Dolby Vision transcoding",
-            );
-        });
-        muted(
-            ui,
-            colors,
-            "Unavailable: only the global Always transcode setting is currently applied.",
-            12.0,
-        );
+        ui.add_space(12.0);
+        subsection_heading(ui, "Screenshots", colors);
         let screenshot = &mut video.screenshot;
         ui.horizontal(|ui| {
             let caption = ui.label("Screenshot folder (blank uses Pictures)");
@@ -2528,14 +2584,14 @@ pub(super) fn muted(ui: &mut Ui, colors: Palette, text: &str, size: f32) {
 mod tests {
     use super::{
         AboutInfo, EngineProvenanceView, SettingsPageState, SettingsSection, about_rows,
-        activate_gamepad_focus, custom_theme_controls, focus_direction, hdr_preference_options,
-        language_options, list_action, move_gamepad_focus, move_home_section, next_focus_index,
+        activate_gamepad_focus, custom_theme_controls, focus_direction, language_options,
+        list_action, move_gamepad_focus, move_home_section, next_focus_index,
         normalized_home_section_order, page_back, path_field, server_address_text,
     };
     use std::path::PathBuf;
 
     use kattri_client_core::focus::NavAction;
-    use kattri_settings::{GeneralSettings, HdrPreference, ThemePreset};
+    use kattri_settings::{GeneralSettings, ThemePreset};
 
     const LEN: usize = SettingsSection::ALL.len();
 
@@ -2925,6 +2981,66 @@ mod tests {
     }
 
     #[test]
+    fn settings_show_one_updater_and_only_applicable_controls() {
+        use egui::accesskit::Role;
+        for advanced in [false, true] {
+            for section in [
+                SettingsSection::Server,
+                SettingsSection::Subtitles,
+                SettingsSection::Video,
+                SettingsSection::Audio,
+                SettingsSection::About,
+            ] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                super::set_show_advanced(&ctx, advanced);
+                let mut app = crate::app::KattriApp::new_for_test(ctx.clone());
+                let mut state = SettingsPageState {
+                    open: Some(section),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    super::section_content(
+                        ui,
+                        &mut app,
+                        &mut state,
+                        crate::theme::palette_for(ThemePreset::JellyfinDark),
+                        section,
+                    );
+                });
+                output.textures_delta.clear();
+                let tree = output.platform_output.accesskit_update.unwrap();
+                let count = |role, label: &str| {
+                    tree.nodes
+                        .iter()
+                        .filter(|(_, n)| n.role() == role && n.label() == Some(label))
+                        .count()
+                };
+                assert_eq!(
+                    count(Role::Button, "Check for updates"),
+                    usize::from(section == SettingsSection::About)
+                );
+                assert_eq!(
+                    count(Role::TextInput, "CA certificate (PEM)"),
+                    usize::from(section == SettingsSection::Server && advanced)
+                );
+                for (_, node) in &tree.nodes {
+                    let text = node.label().unwrap_or_default();
+                    for forbidden in [
+                        "HDR preference",
+                        "Allow HDR passthrough",
+                        "Request HEVC transcoding",
+                        "Resync subtitles when playback starts",
+                        "equalizer, and loudness tuning",
+                    ] {
+                        assert!(!text.contains(forbidden), "{section:?}: {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn server_page_settings_use_the_normal_save_flow() {
         let dir = std::env::temp_dir().join(format!(
             "kattri-server-tls-settings-{}",
@@ -3004,26 +3120,11 @@ mod tests {
     #[test]
     fn dolby_vision_preference_is_not_offered_when_output_is_unproven() {
         for hdr in [false, true] {
-            let options = hdr_preference_options(kattri_client_core::hdr_policy::Display {
+            let display = kattri_client_core::hdr_policy::Display {
                 hdr,
                 dolby_vision_output_proven: false,
-            });
-            assert!(
-                !options
-                    .iter()
-                    .any(|(option, _)| *option == HdrPreference::Dovi),
-                "prefer Dolby Vision must not be offered without a proven output path (hdr={hdr})"
-            );
-            assert!(
-                options
-                    .iter()
-                    .any(|(option, _)| *option == HdrPreference::Auto)
-            );
-            assert!(
-                options
-                    .iter()
-                    .any(|(option, _)| *option == HdrPreference::Hdr10)
-            );
+            };
+            assert!(!kattri_client_core::hdr_policy::dolby_vision_preference_offered(display));
         }
     }
 
@@ -3306,13 +3407,13 @@ mod tests {
                 version: "1.0.14".to_owned(),
             },
             ReleaseCheckStatus::Newer {
-                version: "1.0.15".to_owned(),
+                version: "2.0.0".to_owned(),
                 download_url: Some(
-                    "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi"
+                    "https://github.com/Archerkattri/jetfin/releases/download/v2.0.0/Jetfin.msi"
                         .to_owned(),
                 ),
                 sha256_url: Some(
-                    "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi.sha256"
+                    "https://github.com/Archerkattri/jetfin/releases/download/v2.0.0/Jetfin.msi.sha256"
                         .to_owned(),
                 ),
             },

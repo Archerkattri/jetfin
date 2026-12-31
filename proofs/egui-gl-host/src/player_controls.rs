@@ -823,7 +823,6 @@ pub enum TopChromeAction {
     /// Leave the video, as the old Back pill did.
     Back,
     Dialogue,
-    ManualSkip(Duration),
     /// Open or toggle the compact media-info overlay.
     MediaInfo,
 }
@@ -951,8 +950,8 @@ pub fn draw_top_chrome_outcome(ui: &mut egui::Ui, view: TopChromeView<'_>) -> To
 pub fn draw_top_chrome_with_chapters(
     ui: &mut egui::Ui,
     view: TopChromeView<'_>,
-    chapters: &[ChapterChoice],
-    position: Duration,
+    _chapters: &[ChapterChoice],
+    _position: Duration,
     duration: Option<Duration>,
     dialogue_available: bool,
 ) -> TopChromeOutcome {
@@ -978,11 +977,14 @@ pub fn draw_top_chrome_with_chapters(
                         action = TopChromeAction::Back;
                     }
                     ui.add_space(10.0);
+                    const DIALOGUE_SIZE: f32 = 34.0;
+                    let show_dialogue = duration.is_some() && dialogue_available;
                     let right_reserve = if view.show_media_info {
+                        let gap = ui.spacing().item_spacing.x;
                         ICON_BUTTON
-                            + 10.0
-                            + if duration.is_some() {
-                                if dialogue_available { 185.0 } else { 65.0 }
+                            + gap
+                            + if show_dialogue {
+                                DIALOGUE_SIZE + gap
                             } else {
                                 0.0
                             }
@@ -1050,36 +1052,63 @@ pub fn draw_top_chrome_with_chapters(
                             if media_info.clicked() {
                                 action = TopChromeAction::MediaInfo;
                             }
-                            if let Some(duration) = duration {
-                                ui.scope(|ui| {
-                                    ui.set_opacity(opacity);
-                                    ui.menu_button("Skip", |ui| {
-                                        ui.label("Manual jumps");
-                                        if let Some(next) = chapters
-                                            .iter()
-                                            .find(|c| c.time > position && c.time < duration)
-                                            && ui.button("Next chapter").clicked()
-                                        {
-                                            action = TopChromeAction::ManualSkip(next.time);
-                                            ui.close();
-                                        }
-                                        for (label, target) in manual_skips(position, duration) {
-                                            if target > position
-                                                && target < duration
-                                                && ui.button(label).clicked()
-                                            {
-                                                action = TopChromeAction::ManualSkip(target);
-                                                ui.close();
-                                            }
-                                        }
-                                    });
+                            if show_dialogue {
+                                let (d_rect, d_resp) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(DIALOGUE_SIZE),
+                                    egui::Sense::click(),
+                                );
+                                let hot = d_resp.hovered() || d_resp.has_focus();
+                                let fg = faded(if hot { OSD_TEXT } else { OSD_MUTED }, opacity);
+                                if hot {
+                                    ui.painter().circle_filled(
+                                        d_rect.center(),
+                                        16.0,
+                                        egui::Color32::from_white_alpha((36.0 * opacity) as u8),
+                                    );
+                                }
+                                // Crisp chat-bubble + search dot icon matching Media info `(i)`.
+                                let c = d_rect.center();
+                                let bubble = egui::Rect::from_center_size(
+                                    egui::pos2(c.x, c.y - 1.0),
+                                    egui::vec2(16.0, 12.0),
+                                );
+                                ui.painter().rect_stroke(
+                                    bubble,
+                                    3.0,
+                                    egui::Stroke::new(1.5, fg),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(bubble.left() + 3.5, bubble.center().y - 1.5),
+                                        egui::pos2(bubble.right() - 3.5, bubble.center().y - 1.5),
+                                    ],
+                                    egui::Stroke::new(1.3, fg),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(bubble.left() + 3.5, bubble.center().y + 2.0),
+                                        egui::pos2(bubble.right() - 6.0, bubble.center().y + 2.0),
+                                    ],
+                                    egui::Stroke::new(1.3, fg),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(bubble.left() + 4.0, bubble.bottom()),
+                                        egui::pos2(bubble.left() + 2.0, bubble.bottom() + 3.5),
+                                    ],
+                                    egui::Stroke::new(1.4, fg),
+                                );
+                                d_resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::Role::Button,
+                                        true,
+                                        "Search dialogue",
+                                    )
                                 });
-                                if dialogue_available
-                                    && overlay_button_styled(ui, "Dialogue", false, true, opacity)
-                                        .on_hover_text(
-                                            "Search dialogue or start an interactive story",
-                                        )
-                                        .clicked()
+                                if d_resp
+                                    .on_hover_text("Search dialogue or start an interactive story")
+                                    .clicked()
                                 {
                                     action = TopChromeAction::Dialogue;
                                 }
@@ -3226,27 +3255,6 @@ fn focus_ring_with_color(
     }
 }
 
-fn manual_skips(position: Duration, duration: Duration) -> [(&'static str, Duration); 4] {
-    [
-        (
-            "Recap  +30 s",
-            position.saturating_add(Duration::from_secs(30)),
-        ),
-        (
-            "Intro  +90 s",
-            position.saturating_add(Duration::from_secs(90)),
-        ),
-        (
-            "Outro  +60 s",
-            position.saturating_add(Duration::from_secs(60)),
-        ),
-        (
-            "Credits  ·  Jump to end",
-            duration.saturating_sub(Duration::from_millis(500)),
-        ),
-    ]
-}
-
 pub(crate) fn skip_label(kind: SegmentKind) -> &'static str {
     match kind {
         SegmentKind::Intro => "Skip intro",
@@ -3777,12 +3785,26 @@ mod tests {
             ..RawInput::default()
         };
         let live_output = run_central_output(&context, narrow_input, |ui| {
-            live_outcome = draw_top_chrome_outcome(ui, live_view);
+            live_outcome = super::draw_top_chrome_with_chapters(
+                ui,
+                live_view,
+                &[],
+                Duration::ZERO,
+                Some(Duration::from_secs(90)),
+                true,
+            );
         });
         let live_tree = live_output
             .platform_output
             .accesskit_update
             .expect("live accessibility tree");
+        let dialogue = live_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Search dialogue"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Dialogue icon bounds");
+        assert!(dialogue.x1 <= f64::from(live_outcome.media_info_rect.left()));
         let back_bounds = live_tree
             .nodes
             .iter()
@@ -3803,10 +3825,8 @@ mod tests {
                 let text_rect = text.visual_bounding_rect();
                 if text.galley.text().starts_with("A Very Long") {
                     assert!(
-                        text_rect.right() <= live_outcome.media_info_rect.left(),
-                        "title ({:?}) must truncate before Media info ({:?})",
-                        text_rect,
-                        live_outcome.media_info_rect
+                        f64::from(text_rect.right()) <= dialogue.x0,
+                        "title ({text_rect:?}) must truncate before Dialogue ({dialogue:?})"
                     );
                     assert!(
                         (text_rect.center().y - back_center_y).abs() <= 2.0,

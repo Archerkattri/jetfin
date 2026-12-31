@@ -121,6 +121,7 @@ pub fn load_from_str_with_report(
         return Ok((settings, vec![LoadWarning::FutureSchema(file_version)]));
     }
     let mut table = migrate::migrate(table)?;
+    promote_misplaced_updates_channel(&mut table);
     preserve_unknown_fields(&mut table);
     let mut warnings: Vec<LoadWarning> =
         with_service_urls_hidden(&mut table, guard::remove_secret_like_values)
@@ -324,7 +325,7 @@ fn preserve_unknown_fields(table: &mut toml::Table) {
         ),
         ("plugins", &["enabled", "discord_presence"][..]),
         ("admin", &["dashboard"][..]),
-        ("updates", &["check_for_updates"][..]),
+        ("updates", &["check_for_updates", "channel"][..]),
         ("diagnostics", &["crash_reporting", "log_level"][..]),
         ("parental", &["pin_record", "max_rating"][..]),
         (
@@ -400,6 +401,38 @@ fn move_unknown_fields(table: &mut toml::Table, known: &[&str]) {
     }
     if !unknown.is_empty() || table.contains_key("_unknown") {
         table.insert("_unknown".to_owned(), toml::Value::Table(unknown));
+    }
+}
+
+/// Older builds dropped the release channel into `[updates._unknown]` because the
+/// key was missing from the known-field list. Recover a valid saved choice once
+/// so a selected Nightly channel survives upgrades.
+fn promote_misplaced_updates_channel(table: &mut toml::Table) {
+    let Some(toml::Value::Table(updates)) = table.get_mut("updates") else {
+        return;
+    };
+    let Some(toml::Value::Table(unknown)) = updates.get_mut("_unknown") else {
+        return;
+    };
+    let Some(value) = unknown.get("channel") else {
+        return;
+    };
+    let valid = matches!(
+        value,
+        toml::Value::String(channel)
+            if matches!(channel.as_str(), "stable" | "nightly" | "dev" | "beta")
+    );
+    if !valid {
+        return;
+    }
+    let value = unknown.remove("channel");
+    if unknown.is_empty() {
+        updates.remove("_unknown");
+    }
+    if !updates.contains_key("channel")
+        && let Some(value) = value
+    {
+        updates.insert("channel".to_owned(), value);
     }
 }
 
@@ -3154,5 +3187,38 @@ bold = true
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["settings.toml"]);
+    }
+
+    #[test]
+    fn updates_channel_round_trips_and_recovers_from_legacy_unknown_table() {
+        use crate::schema::UpdateChannel;
+
+        let mut night = Settings::default();
+        night.updates.channel = UpdateChannel::Nightly;
+        let text = to_toml_string(&night).expect("nightly serializes");
+        assert!(text.contains("channel = \"nightly\""), "{text}");
+        assert_eq!(
+            load_from_str(&text)
+                .expect("nightly reloads")
+                .updates
+                .channel,
+            UpdateChannel::Nightly
+        );
+
+        let legacy = format!(
+            "schema_version = {CURRENT_SCHEMA_VERSION}\n[updates]\ncheck_for_updates = true\n[updates._unknown]\nchannel = \"nightly\"\n"
+        );
+        let recovered = load_from_str(&legacy).expect("legacy nightly channel recovers");
+        assert_eq!(recovered.updates.channel, UpdateChannel::Nightly);
+        let saved = to_toml_string(&recovered).expect("recovered nightly saves");
+        assert!(saved.contains("channel = \"nightly\""), "{saved}");
+        assert!(!saved.contains("_unknown"), "{saved}");
+        assert_eq!(
+            load_from_str(&saved)
+                .expect("saved nightly reloads")
+                .updates
+                .channel,
+            UpdateChannel::Nightly
+        );
     }
 }

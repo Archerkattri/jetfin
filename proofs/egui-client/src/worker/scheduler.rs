@@ -26,7 +26,9 @@ const XRAY_SUPPORT_KEY: usize = STREAM_LAUNCH_KEY + 1;
 const XRAY_TIMELINE_KEY: usize = XRAY_SUPPORT_KEY + 1;
 const AVATAR_PACK_KEY: usize = XRAY_TIMELINE_KEY + 1;
 const TRANSCRIPT_KEY: usize = AVATAR_PACK_KEY + 1;
-const READ_KEYS: usize = TRANSCRIPT_KEY + 1;
+// A picker lookup and the underlying tab each have their own loading state.
+const PICKER_READ_KEY: usize = TRANSCRIPT_KEY + 1;
+const READ_KEYS: usize = PICKER_READ_KEY + 1;
 /// One read key for every Requests list load. A newer load (or a service
 /// reconfiguration) supersedes queued and running older loads.
 const MEDIA_REQUESTS_READ_KEY: usize = 40;
@@ -368,7 +370,13 @@ impl WorkerCommand {
             Self::LoadDashboard { .. } => Some(36),
             Self::LoadAdminUsers { .. } => Some(37),
             Self::LoadMetadataManager { .. } => Some(38),
-            Self::MediaRequests { command } if command.is_read() => Some(MEDIA_REQUESTS_READ_KEY),
+            Self::MediaRequests { command } if command.is_read() => {
+                Some(if command.tab().is_some() {
+                    MEDIA_REQUESTS_READ_KEY
+                } else {
+                    PICKER_READ_KEY
+                })
+            }
             _ => None,
         }
     }
@@ -549,11 +557,13 @@ impl CommandQueue {
     }
 
     fn invalidate_media_request_reads(state: &mut QueueState) {
-        state.versions[MEDIA_REQUESTS_READ_KEY] =
-            state.versions[MEDIA_REQUESTS_READ_KEY].wrapping_add(1);
+        let keys = [MEDIA_REQUESTS_READ_KEY, PICKER_READ_KEY];
+        for key in keys {
+            state.versions[key] = state.versions[key].wrapping_add(1);
+        }
         state
             .reads
-            .retain(|entry| entry.ticket.key != Some(MEDIA_REQUESTS_READ_KEY));
+            .retain(|entry| entry.ticket.key.is_none_or(|key| !keys.contains(&key)));
     }
 
     /// Call only when the UI invalidates the corresponding read/loading state.
@@ -1248,6 +1258,7 @@ mod photo_cancellation_tests {
 
         let mut keys = HashSet::from([
             MEDIA_REQUESTS_READ_KEY,
+            PICKER_READ_KEY,
             RELEASE_CHECK_KEY,
             STREAM_LAUNCH_KEY,
             AVATAR_PACK_KEY,
@@ -1256,7 +1267,7 @@ mod photo_cancellation_tests {
         ]);
         assert_eq!(
             keys.len(),
-            6,
+            7,
             "independent reads must not cancel one another"
         );
         for kind in [

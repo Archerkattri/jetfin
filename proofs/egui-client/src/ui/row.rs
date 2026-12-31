@@ -38,6 +38,10 @@ const MAX_DT: f32 = 0.05;
 pub(super) trait RowItem {
     fn poster(&self) -> PosterView<'_>;
     fn accessible_name(&self) -> String;
+
+    fn image_aspect(&self, row_aspect: f32) -> f32 {
+        row_aspect
+    }
 }
 
 pub(super) struct PosterView<'a> {
@@ -243,9 +247,10 @@ impl PosterRow {
 
             let x = direction::run_item_left_for(dir, rect, index, step, self.offset, card_w);
             let scale = anim::focus_scale(t);
+            let image_h = (card_w * cards[index].image_aspect(opts.image_aspect)).min(poster_h);
             let poster = Rect::from_center_size(
-                Pos2::new(x + card_w / 2.0, base_y + poster_h / 2.0),
-                Vec2::new(card_w, poster_h) * scale,
+                Pos2::new(x + card_w / 2.0, base_y + poster_h - image_h / 2.0),
+                Vec2::new(card_w, image_h) * scale,
             );
             paint_poster(&painter, poster, &card, t, palette, rtl);
             visible_posters.push((index, poster));

@@ -12,6 +12,9 @@ keyring-core = "=1.0.1"
 thiserror = "2"
 zeroize = "1"
 
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tempfile = "3"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

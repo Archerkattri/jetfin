@@ -6,6 +6,41 @@ use super::{
 use kattri_client_core::segments::{SegmentKind, SkipSettings};
 use std::time::Duration;
 
+fn normalize_chapter_title(raw: &str) -> &str {
+    let mut s = raw.trim();
+    // Strip optional leading "Chapter 12:" / "Ch. 12 -" prefix.
+    for prefix in ["chapter ", "ch. ", "ch "] {
+        if let Some(rest) = s.get(prefix.len()..)
+            && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let trimmed = rest.trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, ' ' | '.' | ':' | '-' | '\u{2013}' | '\u{2014}')
+            });
+            if !trimmed.is_empty() {
+                s = trimmed;
+                break;
+            }
+        }
+    }
+    // Strip leading track/chapter numbers like "14. " or "03 - ".
+    let after_digits = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_digits.len() < s.len() {
+        let stripped = after_digits
+            .trim_start_matches([' ', '.', ':', '-', '/', ')', '\u{2013}', '\u{2014}']);
+        if !stripped.is_empty() {
+            s = stripped;
+        }
+    }
+    // Drop trailing parenthetical annotations like "(1)" or "(Extended)".
+    if let Some((head, _)) = s.split_once('(') {
+        let head = head.trim();
+        if !head.is_empty() {
+            s = head;
+        }
+    }
+    s.trim()
+}
+
 pub(super) fn chapter<'a>(
     chapters: impl Iterator<Item = (Duration, &'a str)>,
     position: Duration,
@@ -27,9 +62,9 @@ pub(super) fn chapter<'a>(
     if end <= position.saturating_add(Duration::from_secs(1)) {
         return None;
     }
-    let title = active?.trim();
+    let title = normalize_chapter_title(active?);
     let kind = match title {
-        t if ["Intro", "Opening", "OP", "Opening credits"]
+        t if ["Intro", "Opening", "OP", "Opening credits", "Opening titles"]
             .iter()
             .any(|s| t.eq_ignore_ascii_case(s)) =>
         {
@@ -42,6 +77,14 @@ pub(super) fn chapter<'a>(
             "Credits",
             "End credits",
             "Closing credits",
+            "End titles",
+            "Closing",
+            "Credits roll",
+            "Rolling credits",
+            "End sequence",
+            "Credits & cast",
+            "Credits and cast",
+            "Cast and crew",
         ]
         .iter()
         .any(|s| t.eq_ignore_ascii_case(s)) =>
@@ -121,6 +164,26 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalized_chapter_titles_match_numbered_and_annotated_credits() {
+        let t = Duration::from_secs;
+        let cases = [
+            "Credits",
+            "14. Credits",
+            "Chapter 12: End Credits",
+            "End credits (Extended)",
+            "Ch. 09 - Closing credits",
+            "Rolling credits",
+            "Credits & cast",
+        ];
+        for title in cases {
+            let chapters = [(t(0), "Movie"), (t(600), title)];
+            let got = chapter(chapters.into_iter(), t(610), t(900));
+            assert_eq!(got, Some((SegmentKind::Outro, t(899) + Duration::from_millis(500))), "failed for {title}");
+        }
+        assert_eq!(chapter([(t(0), "Scene 1")].into_iter(), t(10), t(900)), None);
+    }
+
     #[test]
     fn bounded_scan_never_skips_an_unread_postcredits_chapter() {
         let t = Duration::from_secs;

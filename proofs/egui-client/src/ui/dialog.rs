@@ -29,8 +29,21 @@ pub(crate) fn show(
     let mut close = false;
     let modal = egui::Modal::new(id)
         .area(egui::Modal::default_area(id).default_size(size))
-        .frame(colors.dialog_frame())
-        .backdrop_color(egui::Color32::from_rgba_unmultiplied(9, 8, 19, 164))
+        .frame(
+            colors
+                .dialog_frame()
+                .fill(egui::Color32::from_rgba_unmultiplied(
+                    colors.panel.r(),
+                    colors.panel.g(),
+                    colors.panel.b(),
+                    if colors.panel.r() > 128 { 244 } else { 232 },
+                ))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_white_alpha(if colors.panel.r() > 128 { 120 } else { 78 }),
+                )),
+        )
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(8, 10, 20, 148))
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);

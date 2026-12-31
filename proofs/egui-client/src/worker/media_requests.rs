@@ -186,6 +186,7 @@ pub(crate) enum MediaRequestsCommand {
     },
     LoadCalendar {
         request_id: u64,
+        month: (i32, u32),
     },
     LoadWanted {
         request_id: u64,
@@ -255,7 +256,7 @@ impl MediaRequestsCommand {
             | Self::LoadRequests { request_id }
             | Self::LoadMovies { request_id }
             | Self::LoadSeries { request_id }
-            | Self::LoadCalendar { request_id }
+            | Self::LoadCalendar { request_id, .. }
             | Self::LoadWanted { request_id }
             | Self::LoadQueue { request_id }
             | Self::RequestMovie { request_id, .. }
@@ -601,6 +602,7 @@ pub(crate) fn load_for_tab(
     search: Option<SeerrSearchRequest>,
     discover_feed: SeerrDiscoverFeed,
     discover_page: u32,
+    calendar_month: Option<(i32, u32)>,
     configured: ConfiguredServices,
 ) -> Result<Option<MediaRequestsCommand>, MediaRequestsError> {
     let command = match tab {
@@ -635,7 +637,10 @@ pub(crate) fn load_for_tab(
             {
                 return Err(MediaRequestsError::QueueNotConfigured);
             }
-            Some(MediaRequestsCommand::LoadCalendar { request_id })
+            Some(MediaRequestsCommand::LoadCalendar {
+                request_id,
+                month: calendar_month.unwrap_or_else(current_calendar_month),
+            })
         }
         RequestsTab::Wanted => {
             if !configured.has(MediaRequestsService::Radarr)
@@ -870,15 +875,15 @@ async fn run(
             let series = services.sonarr()?.series().await?;
             MediaRequestsEvent::SeriesLoaded { request_id, series }
         }
-        MediaRequestsCommand::LoadCalendar { request_id } => {
-            let calendar = load_releases(services, ReleaseList::Calendar).await?;
+        MediaRequestsCommand::LoadCalendar { request_id, month } => {
+            let calendar = load_releases(services, Some(month)).await?;
             MediaRequestsEvent::CalendarLoaded {
                 request_id,
                 calendar,
             }
         }
         MediaRequestsCommand::LoadWanted { request_id } => {
-            let wanted = load_releases(services, ReleaseList::Wanted).await?;
+            let wanted = load_releases(services, None).await?;
             MediaRequestsEvent::WantedLoaded { request_id, wanted }
         }
         MediaRequestsCommand::LoadQueue { request_id } => {
@@ -1067,32 +1072,24 @@ async fn list_movies(radarr: &RadarrClient) -> Result<Vec<RadarrMovie>, MediaReq
     Ok(radarr.send_json(request).await?)
 }
 
-/// Convert UNIX epoch days to a `YYYY-MM-DD` civil date (Howard Hinnant's algorithm).
-fn days_to_iso_date(days: i64) -> String {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}")
+fn calendar_month(date: impl chrono::Datelike) -> (i32, u32) {
+    (date.year(), date.month())
 }
 
-fn calendar_window_iso() -> (String, String) {
-    let now_days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    (days_to_iso_date(now_days), days_to_iso_date(now_days + 30))
+pub(crate) fn current_calendar_month() -> (i32, u32) {
+    calendar_month(chrono::Local::now())
 }
 
-enum ReleaseList {
-    Calendar,
-    Wanted,
+fn calendar_window_iso((year, month): (i32, u32)) -> (String, String) {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    (
+        format!("{year:04}-{month:02}-01"),
+        format!("{next_year:04}-{next_month:02}-01"),
+    )
 }
 
 fn service_rows<T>(result: Option<Result<Vec<T>, MediaRequestsError>>) -> (Vec<T>, QueueStatus) {
@@ -1105,12 +1102,12 @@ fn service_rows<T>(result: Option<Result<Vec<T>, MediaRequestsError>>) -> (Vec<T
 
 async fn load_releases(
     services: &MediaRequestsServices,
-    list: ReleaseList,
+    calendar_month: Option<(i32, u32)>,
 ) -> Result<ReleaseSnapshot, MediaRequestsError> {
     if services.radarr.is_none() && services.sonarr.is_none() {
         return Err(MediaRequestsError::QueueNotConfigured);
     }
-    let window = matches!(list, ReleaseList::Calendar).then(calendar_window_iso);
+    let window = calendar_month.map(calendar_window_iso);
     let (radarr, sonarr) = tokio::join!(
         async {
             let client = services.radarr.as_ref()?;
@@ -1972,6 +1969,7 @@ mod tests {
                 None,
                 SeerrDiscoverFeed::Trending,
                 1,
+                None,
                 none
             )
             .expect_err("Radarr missing")
@@ -1985,6 +1983,7 @@ mod tests {
                 None,
                 SeerrDiscoverFeed::Trending,
                 1,
+                None,
                 none
             )
             .expect_err("queue missing")
@@ -1998,6 +1997,7 @@ mod tests {
                 None,
                 SeerrDiscoverFeed::PopularMovies,
                 2,
+                None,
                 configured(true, false, false)
             )
             .expect("configured"),
@@ -2018,6 +2018,7 @@ mod tests {
                 Some(search.clone()),
                 SeerrDiscoverFeed::Trending,
                 1,
+                None,
                 configured(true, false, false)
             )
             .expect("configured"),
@@ -2026,6 +2027,34 @@ mod tests {
                 search,
             })
         );
+    }
+
+    #[test]
+    fn calendar_request_uses_the_selected_month_and_crosses_year_end() {
+        let command = load_for_tab(
+            7,
+            RequestsTab::Calendar,
+            None,
+            SeerrDiscoverFeed::Trending,
+            1,
+            Some((2026, 12)),
+            configured(false, true, false),
+        );
+        assert_eq!(
+            command.expect("configured calendar"),
+            Some(MediaRequestsCommand::LoadCalendar {
+                request_id: 7,
+                month: (2026, 12)
+            })
+        );
+        assert_eq!(
+            calendar_window_iso((2026, 12)),
+            ("2026-12-01".to_owned(), "2027-01-01".to_owned())
+        );
+        let midnight = chrono::DateTime::parse_from_rfc3339("1970-01-01T00:00:00Z").unwrap();
+        assert_eq!(calendar_month(midnight), (1970, 1));
+        let west = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        assert_eq!(calendar_month(midnight.with_timezone(&west)), (1969, 12));
     }
 
     #[test]
@@ -2113,7 +2142,10 @@ mod tests {
             ),
             None
         );
-        assert_eq!(state.series_rows().len(), 2);
+        let shows = state.series_rows();
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].id, 4);
+        assert_eq!(shows[0].seasons.len(), 1);
 
         state.begin_load(RequestsTab::Queue);
         assert_eq!(

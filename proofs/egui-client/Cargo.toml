@@ -33,6 +33,7 @@ eframe = { version = "=0.37.0", default-features = false, features = [
     "wayland",
     "x11",
 ], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 libc = "0.2"
 jellyfin-api = { path = "../../crates/jellyfin-api" }

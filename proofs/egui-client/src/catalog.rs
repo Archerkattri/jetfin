@@ -212,7 +212,7 @@ impl MediaItem {
     }
 }
 
-fn placeholder_artwork(id: &str) -> ArtworkPalette {
+pub(crate) fn placeholder_artwork(id: &str) -> ArtworkPalette {
     const PALETTES: [ArtworkPalette; 5] = [
         ArtworkPalette {
             top: [28, 55, 49],

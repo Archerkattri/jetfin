@@ -1,0 +1,5 @@
+Jetfin 1.0.16
+- Resume or start over after short plays in movies, episodes, and recordings.
+- Search dialogue, try opt-in interactive stories, and use anime canon mode.
+- Unified card grids, month navigation, and clearer setup prompts in Requests & Manage.
+- Refreshed dialogs, profile icons, and TV keyboard polish.

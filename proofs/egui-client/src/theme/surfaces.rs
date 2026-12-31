@@ -12,7 +12,8 @@ impl Palette {
 
     /// Let the ambient light carry across sections, keeping text on a stable surface.
     pub fn surface(self) -> Color32 {
-        self.layer(self.surface_tint(), 210)
+        let opacity = if self.panel.r() > 128 { 200 } else { 210 };
+        self.layer(self.surface_tint(), opacity)
     }
 
     fn surface_tint(self) -> Color32 {
@@ -34,7 +35,7 @@ impl Palette {
     }
 
     pub fn inset(self) -> Color32 {
-        self.layer(self.raised, 186)
+        self.layer(self.raised, if self.panel.r() > 128 { 176 } else { 186 })
     }
 
     pub fn rim(self) -> Stroke {

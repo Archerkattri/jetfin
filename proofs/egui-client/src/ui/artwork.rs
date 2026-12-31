@@ -111,12 +111,15 @@ fn card_label(item: &MediaItem) -> String {
     } else {
         ui_text(ids::ARTWORK_DESCRIPTION_PLACEHOLDER)
     };
-    let mut label = format!(
-        "{}, {}. {}. {artwork_description} ",
-        item.title,
-        item.kind.label(),
-        item.subtitle()
-    );
+    let kind = item.kind.label();
+    let subtype = item.subtitle().trim();
+    let mut label = format!("{}, {kind}. ", item.title);
+    if !subtype.eq_ignore_ascii_case(kind) && !subtype.is_empty() {
+        label.push_str(subtype);
+        label.push_str(". ");
+    }
+    label.push_str(artwork_description);
+    label.push(' ');
     if let Some(overview) = item
         .overview
         .as_deref()
@@ -440,6 +443,24 @@ fn lerp(start: u8, end: u8, t: f32) -> u8 {
 mod paint_artwork_clip_tests {
     use super::{ArtworkMotif, ArtworkPalette, paint_artwork};
     use egui::{Pos2, RawInput, Rect, Vec2};
+
+    #[test]
+    fn card_announces_type_once_and_keeps_distinct_subtypes() {
+        for (kind, expected) in [
+            ("Movie", "Title, Movie. "),
+            ("MusicVideo", "Title, Video. MusicVideo. "),
+        ] {
+            let item = super::MediaItem::from_api(
+                serde_json::from_value(serde_json::json!({
+                    "Id": "1", "Name": "Title", "Type": kind
+                }))
+                .unwrap(),
+            );
+            let label = super::card_label(&item);
+            assert!(label.starts_with(expected));
+            assert_eq!(label.matches(kind).count(), 1);
+        }
+    }
 
     #[test]
     fn paint_artwork_clips_every_motif_to_tile() {

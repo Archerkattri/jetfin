@@ -481,7 +481,7 @@ pub(super) fn audio_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             muted(
                 ui,
                 colors,
-                "Switch to Advanced mode above for S/PDIF & HDMI bitstream passthrough, exclusive audio, equalizer, and loudness tuning.",
+                "Choose Advanced for HDMI and S/PDIF passthrough or exclusive audio output.",
                 12.0,
             );
         }

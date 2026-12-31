@@ -32,7 +32,7 @@ const OPEN_REQUEST_ID: &str = "kattri_profiles_servers_open_request";
 /// Shown under the watched/favorites sync switches. Keep it truthful: the
 /// switches save preferences, and cross-server writes stay paused until
 /// isolated two-server validation.
-const SYNC_READ_ONLY_NOTE: &str = "Saved preferences only: cross-server writes are paused until isolated two-server validation, so Jetfin does not write watched or favorite changes to other servers yet; changes stay on the active server.";
+const SYNC_READ_ONLY_NOTE: &str = "Jetfin saves your preferences here. Watched and favorite changes apply only to the active server. Other servers stay unchanged.";
 
 /// Ask the Settings page to open this sub-page on its next frame. The request
 /// survives until the Settings page is drawn, so the top bar can navigate to
@@ -523,16 +523,11 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     if ui.button("Add server").clicked() {
         action = Some(PageAction::AddServer);
     }
+    muted(ui, colors, "Sign in to save a new server.", 12.0);
     muted(
         ui,
         colors,
-        "Adding a server opens the sign-in page. A server is saved after a successful sign-in.",
-        12.0,
-    );
-    muted(
-        ui,
-        colors,
-        "Linked servers join this profile's cross-server search and library. Opening an item from another server is a manual handoff: Jetfin switches to that server's saved sign-in and selects the item after you sign in; it does not start playback automatically. Unlinking keeps a server saved but out of the merged view.",
+        "Link servers to browse their libraries together. Opening a title on another server switches accounts and shows its details. Unlinking keeps the server saved.",
         12.0,
     );
     if let Some(notice) = app.linked_store.notice() {
@@ -569,26 +564,24 @@ pub(crate) fn page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 /// with zero or one linked server and on with two or more.
 ///
 /// The controls save the preference. Production fan-out stays behind the
-/// executor gate until isolated two-server validation, and the note says so.
+/// executor gate until isolated two-server validation.
 fn sync_section(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let linked_servers = app.linked.as_ref().map_or(0, |linked| linked.links().len());
     let running = app.settings.running_name().map(str::to_owned);
     heading(ui, "Watched and favorites sync", colors);
     card(ui, colors, |ui| {
         if let Some(running) = &running {
+            muted(ui, colors, &format!("Preferences for {running}"), 12.0);
+        }
+        if linked_servers < 2 {
             muted(
                 ui,
                 colors,
-                &format!("These preferences belong to the running profile `{running}`."),
+                "Watched and favorite changes apply only to the active server.",
                 12.0,
             );
+            return;
         }
-        muted(
-            ui,
-            colors,
-            &format!("Explicitly linked servers: {linked_servers}."),
-            12.0,
-        );
         ui.add_space(8.0);
 
         let sync = app.settings.settings().sync.clone();
@@ -884,12 +877,10 @@ mod tests {
     fn sync_switch_note_is_honest_about_cross_server_writes() {
         let note = SYNC_READ_ONLY_NOTE.to_ascii_lowercase();
         for honest in [
-            "saved preferences",
-            "two-server validation",
-            "does not write",
-            "other servers",
-            "yet",
-            "active server",
+            "saves your preferences",
+            "watched and favorite",
+            "only to the active server",
+            "other servers stay unchanged",
         ] {
             assert!(note.contains(honest), "missing: {honest}");
         }

@@ -338,17 +338,12 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
         );
     }
 
-    if app.joined_sync_play_group_id().is_none() {
-        ui.label(RichText::new("You are not in a group.").color(colors.muted));
-    } else {
+    if let Some(id) = app.joined_sync_play_group_id() {
         let group_name = app
-            .joined_sync_play_group_id()
-            .and_then(|id| {
-                app.sync_play_ui
-                    .groups()
-                    .iter()
-                    .find(|group| group.group_id == id)
-            })
+            .sync_play_ui
+            .groups()
+            .iter()
+            .find(|group| group.group_id == id)
             .map(|group| group.group_name.as_str())
             .filter(|name| !name.is_empty())
             .unwrap_or("a group");
@@ -404,9 +399,11 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) {
             }
         }
         (_, _, true) if app.sync_play_ui.groups().is_empty() => {
-            ui.label(
-                RichText::new("No active groups yet. Create one to get started.")
-                    .color(colors.muted),
+            super::centered_empty_state(
+                ui,
+                colors,
+                "No active groups",
+                "Name a group above to start watching together, or refresh to find one.",
             );
         }
         _ => {

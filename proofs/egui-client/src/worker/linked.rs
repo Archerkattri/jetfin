@@ -1167,7 +1167,7 @@ impl LinkedSyncWriteDispatch {
             .any(|(_, reason)| *reason == SyncSkipReason::ProductionGateDisabled)
         {
             return Some(
-                "Cross-server sync is paused until isolated two-server validation.".to_owned(),
+                "Changes apply only to the active server. Other servers stay unchanged.".to_owned(),
             );
         }
         if !self.opted_in {
@@ -3340,7 +3340,7 @@ mod tests {
         assert!(
             dispatch
                 .notice()
-                .is_some_and(|notice| notice.contains("two-server validation"))
+                .is_some_and(|notice| notice.contains("only to the active server"))
         );
     }
 

@@ -36,6 +36,38 @@ struct HeroLayout {
 }
 
 impl HeroLayout {
+    // Keep the display size for short names. Long titles can use a third line when
+    // there's room above the metadata, then step down before falling back to ellipsis.
+    fn title_galley(
+        &self,
+        painter: &egui::Painter,
+        text: &str,
+        color: Color32,
+        height: f32,
+    ) -> std::sync::Arc<egui::Galley> {
+        let layout = |size, rows| {
+            layout_text_aligned(
+                painter,
+                text,
+                FontId::proportional(size),
+                color,
+                self.text_width,
+                rows,
+                self.halign,
+            )
+        };
+        for scale in [1.0, 0.88, 0.76, 0.64] {
+            let size = self.title_size * scale;
+            let rows = (height / (size * 1.2)).clamp(1.0, 3.0) as usize;
+            let galley = layout(size, rows);
+            if !galley.elided && galley.size().y <= height {
+                return galley;
+            }
+        }
+        let rows = (height / 30.0).clamp(1.0, 3.0) as usize;
+        layout(24.0, rows)
+    }
+
     #[cfg(test)]
     fn new(rect: Rect, show_more_info: bool) -> Self {
         Self::with_direction(rect, show_more_info, false, direction::is_rtl())
@@ -377,14 +409,11 @@ impl HeroBanner {
                 Color32::WHITE.gamma_multiply(alpha),
             );
         } else {
-            let title_galley = layout_text_aligned(
+            let title_galley = layout.title_galley(
                 &painter,
                 item.title,
-                FontId::proportional(layout.title_size),
                 hero_text.gamma_multiply(alpha),
-                layout.text_width,
-                2,
-                layout.halign,
+                title_bottom - rect.top() - 12.0,
             );
             let title_top = title_bottom - title_galley.size().y;
             painter.galley(
@@ -670,6 +699,29 @@ fn scrim_quad(painter: &egui::Painter, band: Rect, corners: [Color32; 4], outer:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_hero_title_fits_above_metadata_in_both_directions() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for rtl in [true, false] {
+                for (width, height) in [(1100.0, 290.0), (740.0, 118.0), (480.0, 110.0)] {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 340.0));
+                    let layout = HeroLayout::with_direction(rect, true, false, rtl);
+                    let galley = layout.title_galley(
+                        ui.painter(),
+                        "KONOSUBA \u{2013} An Explosion on This Wonderful World!",
+                        Color32::WHITE,
+                        height,
+                    );
+                    assert!(!galley.elided, "width={width}");
+                    assert!(galley.size().y <= height);
+                    assert!(galley.size().x <= layout.text_width + 1.0);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn default_options_are_sane() {

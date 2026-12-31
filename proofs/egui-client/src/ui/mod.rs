@@ -369,7 +369,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     } else if !app.update.banner_dismissed
         && let crate::worker::update::ReleaseCheckStatus::Newer {
             version,
-            download_url: Some(_),
+            download_url: Some(download_url),
             sha256_url,
         } = app.update.release_check.clone()
     {
@@ -402,12 +402,17 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                             (reason.clone(), None, false)
                         }
                         crate::worker::update::ReleaseInstallStatus::Idle => {
-                            let label =
-                                if crate::worker::release_check::is_prerelease_version(&version) {
-                                    format!("Dev / Nightly build {version} is available.")
-                                } else {
-                                    format!("Jetfin {version} is available.")
-                                };
+                            let label = if crate::worker::release_check::is_channel_switch(
+                                &version,
+                                env!("CARGO_PKG_VERSION"),
+                            ) {
+                                format!("Stable release {version} is available.")
+                            } else if crate::worker::release_check::is_prerelease_version(&version)
+                            {
+                                format!("Dev / Nightly build {version} is available.")
+                            } else {
+                                format!("Jetfin {version} is available.")
+                            };
                             (label, None, false)
                         }
                     };
@@ -416,9 +421,15 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                         ui.add_space(10.0);
                         update::paint_update_progress_bar(ui, colors, fraction, 180.0, 7.0);
                     }
-                    if sha256_url.is_some() && !active_install && ui.button("Update now").clicked()
-                    {
-                        app.install_release();
+                    if sha256_url.is_some() && !active_install {
+                        if let Some(label) = update::install_action(&version, env!("CARGO_PKG_VERSION"), &download_url) {
+                            if ui.button(label).clicked() {
+                                app.install_release();
+                            }
+                        } else {
+                            ui.hyperlink_to("Download Stable", &download_url)
+                                .on_hover_text("Back up profiles and uninstall the nightly before installing an older MSI.");
+                        }
                     }
                     if !active_install && ui.button("Dismiss").clicked() {
                         app.update.banner_dismissed = true;
@@ -459,6 +470,15 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
             let mut search_show_all_targets = Vec::new();
             let mut visible_artwork = Vec::new();
 
+            // Settings keeps its navigation fixed while its content scrolls independently.
+            if app.navigation.view == AppView::Library && app.navigation.page == Page::Settings {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(24, 18))
+                    .show(ui, |ui| {
+                        settings::show(ui, app, colors, &mut gamepad_actions)
+                    });
+                return (entries, visible_artwork, search_show_all_targets);
+            }
             egui::ScrollArea::vertical()
                 .id_salt(content_scroll_id)
                 .auto_shrink([false, false])
@@ -469,12 +489,6 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                         ui.with_layout(direction::vertical(), |ui| {
                             // A gutter on the far side that matches the near one.
                             ui.set_max_width((ui.available_width() - 24.0).max(240.0));
-                            if app.navigation.view == AppView::Library
-                                && app.navigation.page == Page::Settings
-                            {
-                                settings::show(ui, app, colors, &mut gamepad_actions);
-                                return;
-                            }
                             // Downloads are local, so the page is reachable and usable without
                             // a server connection. Everything on it reads the profile folder.
                             if app.navigation.view == AppView::Library
@@ -826,11 +840,16 @@ pub(crate) fn profile_menu_shows_dashboard(
 
 fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs {
     let top_rect = ui.max_rect();
+    let top_alpha = if colors.background.r() > 128 {
+        176
+    } else {
+        210
+    };
     let top_color = Color32::from_rgba_unmultiplied(
         colors.background.r(),
         colors.background.g(),
         colors.background.b(),
-        210,
+        top_alpha,
     );
     let bottom_color = Color32::from_rgba_unmultiplied(
         colors.background.r(),
@@ -1185,10 +1204,6 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                                     .clicked()
                             {
                                 app.apply_home_action(home::HomeAction::Refresh);
-                                ui.close();
-                            }
-                            if item_menu::menu_row(ui, "Switch profile").clicked() {
-                                app.switch_viewer(ui.ctx());
                                 ui.close();
                             }
                             if item_menu::menu_row(ui, ui_text(ids::ACCESS_NAV_DISCONNECT))
@@ -2283,28 +2298,72 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                 if !saved_profiles.is_empty() && !app.sign_in_show_form {
                     let mut chosen_user: Option<String> = None;
                     let mut add_account = false;
+                    let tile_count = saved_profiles.len() + 1;
+                    let focus_id = egui::Id::unique("profile-picker-selected-index");
+                    let mut selected = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<usize>(focus_id))
+                        .unwrap_or(0)
+                        .min(tile_count.saturating_sub(1));
+                    let allow_keys = !ui.ctx().egui_wants_keyboard_input()
+                        && !egui::Popup::is_any_open(ui.ctx());
+                    let mut activate_selected = false;
+                    if allow_keys {
+                        ui.input(|input| {
+                            if input.key_pressed(egui::Key::ArrowRight)
+                                || input.key_pressed(egui::Key::ArrowDown)
+                            {
+                                selected = (selected + 1) % tile_count;
+                            } else if input.key_pressed(egui::Key::ArrowLeft)
+                                || input.key_pressed(egui::Key::ArrowUp)
+                            {
+                                selected = (selected + tile_count - 1) % tile_count;
+                            } else if input.key_pressed(egui::Key::Enter)
+                                || input.key_pressed(egui::Key::Space)
+                            {
+                                activate_selected = true;
+                            }
+                        });
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(20.0, 16.0);
-                        for profile in &saved_profiles {
+                        for (idx, profile) in saved_profiles.iter().enumerate() {
                             let custom_tex = match &profile.avatar {
                                 crate::saved_profiles::ProfileAvatar::CustomPath(path) => {
                                     app.avatar_cache.get_or_load(ui.ctx(), path)
                                 }
                                 crate::saved_profiles::ProfileAvatar::Preset(_) => None,
                             };
-                            if avatars::avatar_card(
+                            let resp = avatars::avatar_card(
                                 ui,
                                 &profile.username,
                                 &profile.username,
                                 &profile.avatar,
                                 custom_tex.as_ref(),
                                 92.0,
-                            )
-                            .clicked()
-                            {
+                            );
+                            if selected == idx {
+                                let tile = egui::Rect::from_min_size(
+                                    resp.rect.left_top(),
+                                    egui::vec2(92.0, 92.0),
+                                );
+                                ui.painter().rect_stroke(
+                                    tile.expand(3.0),
+                                    theme::corner_radius(theme::RADIUS_CARD + 3.0),
+                                    Stroke::new(theme::FOCUS_RING_WIDTH, colors.focus),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            if resp.hovered() {
+                                selected = idx;
+                                ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
+                            }
+                            if resp.clicked() || (activate_selected && selected == idx) {
                                 chosen_user = Some(profile.username.clone());
                             }
                         }
+                        let add_idx = saved_profiles.len();
                         let (add_rect, add_resp) =
                             ui.allocate_exact_size(egui::vec2(92.0, 120.0), egui::Sense::click());
                         let tile_rect =
@@ -2318,8 +2377,14 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             tile_rect,
                             theme::corner_radius(theme::RADIUS_CARD),
                             Stroke::new(
-                                if add_resp.hovered() { 2.0 } else { 1.0 },
-                                if add_resp.hovered() {
+                                if add_resp.hovered() || selected == add_idx {
+                                    2.0
+                                } else {
+                                    1.0
+                                },
+                                if selected == add_idx {
+                                    colors.focus
+                                } else if add_resp.hovered() {
                                     colors.accent
                                 } else {
                                     colors.divider
@@ -2341,7 +2406,11 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             FontId::proportional(14.0),
                             colors.muted,
                         );
-                        if add_resp.clicked() {
+                        if add_resp.hovered() {
+                            selected = add_idx;
+                            ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
+                        }
+                        if add_resp.clicked() || (activate_selected && selected == add_idx) {
                             add_account = true;
                         }
                     });
@@ -2455,7 +2524,19 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     if submit_resp.has_focus() {
                         submit_resp.scroll_to_me(None);
                     }
-                    if submit_resp.clicked() {
+                    let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let tab_from_username = (username_response.has_focus()
+                        || username_response.lost_focus())
+                        && ui.input(|input| {
+                            input.key_pressed(egui::Key::Tab) && !input.modifiers.shift
+                        });
+                    if (username_response.lost_focus() && enter_pressed) || tab_from_username {
+                        password_response.request_focus();
+                    }
+                    let password_enter = (password_response.lost_focus()
+                        || password_response.has_focus())
+                        && enter_pressed;
+                    if submit_resp.clicked() || password_enter {
                         app.start_connection();
                     }
                     ui.add_space(if compact { 6.0 } else { 8.0 });
@@ -3169,12 +3250,6 @@ fn home_view(
         let tex = app
             .home_hero_backdrops
             .get(backdrop_id)
-            .or_else(|| {
-                app.home_hero_backdrop
-                    .as_ref()
-                    .filter(|(shown, _)| shown == backdrop_id)
-                    .map(|(_, texture)| texture)
-            })
             .map(|texture| egui::load::SizedTexture::new(texture.id(), texture.size_vec2()));
         let color = app.home_hero_colors.get(backdrop_id).copied();
         let logo = app
@@ -3205,9 +3280,35 @@ fn home_view(
         dispatch_home_action(ui.ctx(), app, action);
     }
     app.show_surprise_me(ui.ctx(), colors);
-    if app.hovered_backdrop_id != app.home.hovered_backdrop_id {
-        app.hovered_backdrop_id = app.home.hovered_backdrop_id.clone();
-        ui.ctx().request_repaint();
+    // Debounce poster hover backdrop switches by 250 ms so sweeping across a row
+    // does not strobe the background artwork on every intermediate card.
+    const HOVER_BACKDROP_DELAY: f64 = 0.25;
+    let debounce_id = egui::Id::unique("home-backdrop-hover-debounce");
+    let raw_hover = app.home.hovered_backdrop_id.clone();
+    let now = ui.ctx().input(|i| i.time);
+    let (pending, since): (Option<String>, f64) = ui
+        .ctx()
+        .data(|d| d.get_temp(debounce_id))
+        .unwrap_or((None, now));
+    if raw_hover != pending {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(debounce_id, (raw_hover.clone(), now)));
+        if raw_hover.is_some() {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(HOVER_BACKDROP_DELAY));
+        } else if app.hovered_backdrop_id.is_some() {
+            app.hovered_backdrop_id = None;
+            ui.ctx().request_repaint();
+        }
+    } else if raw_hover != app.hovered_backdrop_id {
+        if raw_hover.is_none() || (now - since) >= HOVER_BACKDROP_DELAY {
+            app.hovered_backdrop_id = raw_hover;
+            ui.ctx().request_repaint();
+        } else {
+            let remaining = (HOVER_BACKDROP_DELAY - (now - since)).max(0.01);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(remaining));
+        }
     }
 }
 
@@ -3257,6 +3358,16 @@ fn render_connected(
     let (gamepad_actions, enter_content, topbar) = navigation;
     if app.navigation.view == AppView::Home {
         home_view(ui, app, colors, entries, visible_artwork);
+        // Ensure TV-mode / keyboard focus changes scroll the OUTER page vertically even when
+        // the focused card sits inside a nested horizontal ScrollArea.
+        let tv_scroll_id = egui::Id::unique("tv-outer-scroll-target");
+        if let Some(target_rect) = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<Option<egui::Rect>>(tv_scroll_id))
+            .flatten()
+        {
+            ui.scroll_to_rect(target_rect, Some(Align::Center));
+        }
         return;
     }
     if app.navigation.page == Page::Settings {
@@ -3932,10 +4043,8 @@ fn render_connected(
             .to_owned(),
         _ => app.navigation.page.label().to_owned(),
     };
-    let show_play_actions = matches!(
-        app.navigation.page,
-        Page::Movies | Page::Series | Page::Collections
-    );
+    // Play All / Shuffle belong only on Music views, never on Movies, Series, or Collections.
+    let show_play_actions = matches!(app.navigation.page, Page::Music);
     let hide_unwatched_spoilers = general.hide_unwatched_episode_spoilers;
     let mut catalog_view = CatalogView {
         colors,
@@ -7366,6 +7475,11 @@ fn paint_empty_state_icon(painter: &egui::Painter, rect: egui::Rect, colors: Pal
     );
 }
 
+fn centered_empty_state(ui: &mut egui::Ui, colors: Palette, title: &str, message: &str) {
+    ui.add_space(theme::SPACE_XL);
+    ui.vertical_centered(|ui| empty_state_panel(ui, colors, title, message));
+}
+
 /// Icon + title + supporting copy shared by empty-state panels across pages.
 pub(super) fn empty_state_panel(ui: &mut egui::Ui, colors: Palette, title: &str, message: &str) {
     let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 48.0), egui::Sense::hover());
@@ -7534,6 +7648,12 @@ fn move_media_focus(
         let target = entries.iter().find(|entry| entry.id == target_id)?;
         target.response.request_focus();
         target.response.scroll_to_me(Some(Align::Center));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("tv-outer-scroll-target"),
+                Some(target.response.rect),
+            );
+        });
         if let Some((group, index)) = target.home_poster {
             home.queue_poster_focus(group, index);
         }

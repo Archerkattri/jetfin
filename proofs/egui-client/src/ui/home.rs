@@ -73,7 +73,6 @@ pub struct HomeRowState {
     pub status: RowStatus,
     request_id: u64,
     cards: Vec<HomeCard>,
-    poster: PosterRow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +134,6 @@ impl HomeRowState {
             status: RowStatus::Idle,
             request_id: 0,
             cards: Vec::new(),
-            poster: PosterRow::default(),
         }
     }
 
@@ -271,6 +269,7 @@ pub struct HomeState {
     /// The sections drawn; hidden ones are neither drawn nor loaded.
     pub sections: HomeSections,
     rows: [HomeRowState; 4],
+    posters: [PosterRow; 4],
     suppression: HomeSuppression,
     /// Whether this server/profile may hide cards at all (a valid scope is known).
     can_hide: bool,
@@ -295,9 +294,11 @@ pub struct HomeState {
 
 #[derive(Clone, Default)]
 struct SurpriseDiceState {
+    roll_requested: bool,
     rolling_until: Option<f64>,
     roll_seed: u64,
-    picked: Option<HomeCard>,
+    // Resolve by ID on each frame. A stored card would outlive removal and rating changes.
+    picked: Option<String>,
 }
 
 /// Hidden Home cards: series ids hide every card of that show, item ids hide one card.
@@ -310,12 +311,16 @@ pub(crate) struct HomeSuppression {
 impl HomeSuppression {
     /// True when the card is hidden by either its series or its own item id.
     fn contains(&self, card: &HomeCard) -> bool {
-        card.media
-            .series_id
-            .as_deref()
-            .and_then(canonical_guid)
-            .is_some_and(|series_id| self.series.contains(&series_id))
-            || canonical_guid(&card.media.id).is_some_and(|item_id| self.items.contains(&item_id))
+        !self.series.is_empty()
+            && card
+                .media
+                .series_id
+                .as_deref()
+                .and_then(canonical_guid)
+                .is_some_and(|series_id| self.series.contains(&series_id))
+            || !self.items.is_empty()
+                && canonical_guid(&card.media.id)
+                    .is_some_and(|item_id| self.items.contains(&item_id))
     }
 }
 
@@ -324,6 +329,7 @@ impl Default for HomeState {
         Self {
             sections: HomeSections::default(),
             rows: HomeRowKind::ALL.map(HomeRowState::new),
+            posters: Default::default(),
             suppression: HomeSuppression::default(),
             can_hide: false,
             hero: HeroBanner::default(),
@@ -359,6 +365,7 @@ pub enum HomeAction {
     OpenLibrary(MyMediaTile),
     /// Open the Surprise Me random picker modal.
     OpenSurpriseMe,
+    RollSurprise,
     /// Toggle the quick Kids Mode ceiling on Home.
     ToggleKidsMode,
 }
@@ -380,7 +387,7 @@ impl HomeState {
         item_ids: impl IntoIterator<Item = String>,
     ) {
         self.can_hide = can_hide;
-        self.suppression = if can_hide {
+        let suppression = if can_hide {
             HomeSuppression {
                 series: series_ids
                     .into_iter()
@@ -394,68 +401,38 @@ impl HomeState {
         } else {
             HomeSuppression::default()
         };
-        self.hero_content_version = self.hero_content_version.wrapping_add(1);
+        if self.suppression != suppression {
+            self.suppression = suppression;
+            self.content_changed();
+        }
     }
 
-    fn combined_cards(&self) -> Vec<&HomeCard> {
-        combined_home_cards(
-            &self.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-            &self.rows[row_index(HomeRowKind::NextUp)].cards,
-            self.sections.continue_watching,
-            self.sections.next_up,
-            &self.suppression,
-        )
+    pub(crate) fn set_sections(&mut self, sections: HomeSections) {
+        if self.sections != sections {
+            self.sections = sections;
+            self.content_changed();
+        }
+    }
+
+    pub(crate) fn request_roll(&mut self) {
+        self.surprise_dice.roll_requested = true;
     }
 
     fn hero_card(&self) -> Option<&HomeCard> {
-        let combined_slot = self.sections.combined_row_slot();
-        for section in self.sections.order {
-            if combined_slot == Some(section) {
-                if let Some(card) = self.combined_cards().first().copied() {
-                    return Some(card);
-                }
-                continue;
-            }
-            let card = match section {
-                HomeSection::ContinueWatching
-                    if !self.sections.combine_continue_next_up
-                        && self.sections.continue_watching =>
-                {
-                    visible_row_cards(
-                        HomeRowKind::ContinueWatching,
-                        &self.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &self.suppression,
-                    )
-                    .into_iter()
-                    .next()
-                }
-                HomeSection::NextUp
-                    if !self.sections.combine_continue_next_up && self.sections.next_up =>
-                {
-                    visible_row_cards(
-                        HomeRowKind::NextUp,
-                        &self.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &self.suppression,
-                    )
-                    .into_iter()
-                    .next()
-                }
-                HomeSection::Latest if self.sections.latest => self.rows
-                    [row_index(HomeRowKind::LatestMovies)]
-                .cards
-                .first()
-                .or_else(|| self.rows[row_index(HomeRowKind::LatestShows)].cards.first()),
-                HomeSection::ContinueWatching
-                | HomeSection::NextUp
-                | HomeSection::Latest
-                | HomeSection::MyMedia
-                | HomeSection::Collections => None,
-            };
-            if card.is_some() {
-                return card;
-            }
+        self.hero_candidates().into_iter().next()
+    }
+
+    fn content_changed(&mut self) {
+        self.hero_content_version = self.hero_content_version.wrapping_add(1);
+        if self.surprise_dice.picked.is_some()
+            && self
+                .surprise_dice
+                .resolve(&self.rows, &self.suppression, self.sections)
+                .is_none()
+        {
+            self.surprise_dice.picked = None;
+            self.surprise_dice.rolling_until = None;
         }
-        None
     }
 
     /// Marks a row as loading under `request_id`; only the matching response is applied.
@@ -492,7 +469,7 @@ impl HomeState {
         }
         row.cards = cards;
         row.status = RowStatus::Ready;
-        self.hero_content_version = self.hero_content_version.wrapping_add(1);
+        self.content_changed();
         true
     }
 
@@ -599,7 +576,7 @@ impl HomeState {
     /// Applies a graph-selected index to the matching poster row next frame.
     pub(super) fn queue_poster_focus(&mut self, group: HomePosterGroup, index: usize) {
         match group {
-            HomePosterGroup::Row(kind) => self.row_mut(kind).poster.queue_focus(index),
+            HomePosterGroup::Row(kind) => self.posters[row_index(kind)].queue_focus(index),
         }
     }
 
@@ -619,6 +596,7 @@ impl HomeState {
     }
 
     pub(crate) fn update_position(&mut self, id: &str, ticks: i64) {
+        let mut changed = false;
         for card in self
             .rows
             .iter_mut()
@@ -627,8 +605,13 @@ impl HomeState {
         {
             if card.media.id == id {
                 card.media.playback_position_ticks = Some(ticks);
-                card.progress = progress_fraction(None, Some(ticks), card.media.run_time_ticks);
+                let progress = progress_fraction(None, Some(ticks), card.media.run_time_ticks);
+                changed |= has_progress(card) != progress.is_some_and(|p| p > 0.0);
+                card.progress = progress;
             }
+        }
+        if changed {
+            self.content_changed();
         }
     }
     /// Drops `item_id` from every row, after the server deleted it.
@@ -643,7 +626,7 @@ impl HomeState {
         self.collections.retain(|card| card.media.id != item_id);
         removed |= self.collections.len() != before;
         if removed {
-            self.hero_content_version = self.hero_content_version.wrapping_add(1);
+            self.content_changed();
         }
     }
 
@@ -665,48 +648,14 @@ impl HomeState {
             .retain(|card| item_is_shown(Some(ceiling), card.official_rating.as_deref()));
         changed |= self.collections.len() != before;
         if changed {
-            self.hero_content_version = self.hero_content_version.wrapping_add(1);
+            self.content_changed();
         }
     }
 }
 
 impl HomeState {
     fn hero_candidates(&self) -> Vec<&HomeCard> {
-        let mut candidates = Vec::new();
-        let combined_slot = self.sections.combined_row_slot();
-        for section in self.sections.order {
-            if combined_slot == Some(section) {
-                candidates.extend(self.combined_cards());
-                continue;
-            }
-            match section {
-                HomeSection::ContinueWatching
-                    if !self.sections.combine_continue_next_up
-                        && self.sections.continue_watching =>
-                {
-                    candidates.extend(visible_row_cards(
-                        HomeRowKind::ContinueWatching,
-                        &self.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &self.suppression,
-                    ));
-                }
-                HomeSection::NextUp
-                    if !self.sections.combine_continue_next_up && self.sections.next_up =>
-                {
-                    candidates.extend(visible_row_cards(
-                        HomeRowKind::NextUp,
-                        &self.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &self.suppression,
-                    ));
-                }
-                HomeSection::Latest if self.sections.latest => {
-                    candidates.extend(self.rows[row_index(HomeRowKind::LatestMovies)].cards.iter());
-                    candidates.extend(self.rows[row_index(HomeRowKind::LatestShows)].cards.iter());
-                }
-                _ => {}
-            }
-        }
-        candidates
+        ordered_candidates(&self.rows, &self.suppression, self.sections)
     }
 
     /// Version counter bumped whenever Home row cards or suppressions change.
@@ -719,33 +668,40 @@ impl HomeState {
         self.hero.rotation_index()
     }
 
-    /// Id of the item the hero currently shows, so the app can fetch its backdrop.
     pub fn hero_item_id(&self) -> Option<String> {
         let candidates = self.hero_candidates();
-        let slide_index = self.hero.rotation_index().unwrap_or(0);
-        candidates
-            .get(slide_index)
-            .copied()
-            .or_else(|| candidates.first().copied())
-            .or_else(|| self.hero_card())
-            .map(|card| card.media.backdrop_id.clone())
+        self.current_slide(&candidates).map(str::to_owned)
     }
 
-    /// Backdrop ids for all visible hero carousel slides so every slide has 16:9 artwork ready.
-    pub fn hero_candidate_backdrop_ids(&self) -> Vec<String> {
+    fn current_slide<'a>(&self, candidates: &[&'a HomeCard]) -> Option<&'a str> {
+        candidates
+            .get(self.hero.rotation_index().unwrap_or(0))
+            .or_else(|| candidates.first())
+            .map(|card| card.media.backdrop_id.as_str())
+    }
+
+    /// Put the visible slide and the incoming pick ahead of speculative prefetch.
+    pub(crate) fn hero_backdrop_plan(&self) -> (Option<String>, Vec<String>) {
+        let candidates = self.hero_candidates();
+        let current = self.current_slide(&candidates);
+        let pick = self
+            .surprise_dice
+            .resolve(&self.rows, &self.suppression, self.sections)
+            .map(|card| card.media.backdrop_id.as_str());
         let mut seen = BTreeSet::new();
-        let mut ids = Vec::new();
-        for card in self.hero_candidates().into_iter().take(12) {
-            if seen.insert(card.media.backdrop_id.clone()) {
-                ids.push(card.media.backdrop_id.clone());
-            }
-        }
-        if ids.is_empty()
-            && let Some(card) = self.hero_card()
-        {
-            ids.push(card.media.backdrop_id.clone());
-        }
-        ids
+        let ids = current
+            .into_iter()
+            .chain(pick)
+            .chain(
+                candidates
+                    .iter()
+                    .take(12)
+                    .map(|card| card.media.backdrop_id.as_str()),
+            )
+            .filter(|id| seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
+        (current.map(str::to_owned), ids)
     }
 
     pub fn hero_artwork(&self) -> Option<egui::load::SizedTexture> {
@@ -791,6 +747,10 @@ fn combined_home_cards<'a>(
     combined
 }
 
+fn has_progress(card: &HomeCard) -> bool {
+    card.progress.is_some_and(|p| p > 0.0)
+}
+
 fn visible_row_cards<'a>(
     kind: HomeRowKind,
     cards: &'a [HomeCard],
@@ -800,9 +760,7 @@ fn visible_row_cards<'a>(
         .iter()
         .filter(|card| match kind {
             HomeRowKind::ContinueWatching => !suppression.contains(card),
-            HomeRowKind::NextUp => {
-                !suppression.contains(card) && card.progress.is_none_or(|p| p <= 0.0)
-            }
+            HomeRowKind::NextUp => !suppression.contains(card) && !has_progress(card),
             HomeRowKind::LatestMovies | HomeRowKind::LatestShows => true,
         })
         .collect()
@@ -1159,23 +1117,33 @@ enum NextUpRowEntry<'a> {
     Card(&'a HomeCard),
     Surprise {
         picked: Option<&'a HomeCard>,
+        backdrop: Option<SizedTexture>,
         rolling: bool,
     },
 }
 
 impl RowItem for NextUpRowEntry<'_> {
+    fn image_aspect(&self, row_aspect: f32) -> f32 {
+        match self {
+            Self::Surprise { .. } => 9.0 / 16.0,
+            Self::Card(_) => row_aspect.clamp(0.5, 2.0),
+        }
+    }
+
     fn poster(&self) -> PosterView<'_> {
         match self {
             Self::Card(card) => card.poster(),
             Self::Surprise {
                 picked: Some(card),
+                backdrop,
                 rolling: false,
             } => PosterView {
                 id: &card.media.id,
                 title: &card.media.title,
                 subtitle: Some("Surprise pick \u{00b7} Click to play"),
                 progress: None,
-                image: card_artwork(card),
+                image: (*backdrop)
+                    .or_else(|| card_artwork(card).filter(|image| image.size.x >= image.size.y)),
             },
             Self::Surprise { rolling: true, .. } => PosterView {
                 id: "home:surprise_dice",
@@ -1200,24 +1168,153 @@ impl RowItem for NextUpRowEntry<'_> {
             Self::Surprise {
                 picked: Some(card),
                 rolling: false,
+                ..
             } => format!("Surprise pick: {}", card.media.title),
             Self::Surprise { .. } => "Surprise Me".to_owned(),
         }
     }
 }
 
-/// Paints the animated tumbling die inside the trailing Next Up Surprise Me card.
-/// Returns `true` if the user clicked the small re-roll badge on an already-revealed card.
+fn ordered_candidates<'a>(
+    rows: &'a [HomeRowState; 4],
+    suppression: &HomeSuppression,
+    sections: HomeSections,
+) -> Vec<&'a HomeCard> {
+    let mut candidates = Vec::new();
+    let combined_slot = sections.combined_row_slot();
+    for section in sections.order {
+        if combined_slot == Some(section) {
+            candidates.extend(combined_home_cards(
+                &rows[row_index(HomeRowKind::ContinueWatching)].cards,
+                &rows[row_index(HomeRowKind::NextUp)].cards,
+                sections.continue_watching,
+                sections.next_up,
+                suppression,
+            ));
+            continue;
+        }
+        match section {
+            HomeSection::ContinueWatching
+                if !sections.combine_continue_next_up && sections.continue_watching =>
+            {
+                candidates.extend(visible_row_cards(
+                    HomeRowKind::ContinueWatching,
+                    &rows[row_index(HomeRowKind::ContinueWatching)].cards,
+                    suppression,
+                ));
+            }
+            HomeSection::NextUp if !sections.combine_continue_next_up && sections.next_up => {
+                candidates.extend(visible_row_cards(
+                    HomeRowKind::NextUp,
+                    &rows[row_index(HomeRowKind::NextUp)].cards,
+                    suppression,
+                ));
+            }
+            HomeSection::Latest if sections.latest => {
+                candidates.extend(rows[row_index(HomeRowKind::LatestMovies)].cards.iter());
+                candidates.extend(rows[row_index(HomeRowKind::LatestShows)].cards.iter());
+            }
+            _ => {}
+        }
+    }
+    candidates
+}
+
+const STEP: f64 = 1.0 / 12.0;
+const POSES: [(f32, f32, f32); 9] = [
+    (0., 0., 0.),
+    (-0.12, 0.24, -0.12),
+    (0.2, -0.36, 0.45),
+    (0.5, -0.60, 1.15),
+    (0.62, -0.53, 2.1),
+    (0.45, -0.21, 2.75),
+    (0.25, 0.23, 3.28),
+    (0.10, -0.12, 3.05),
+    (0., 0., std::f32::consts::PI),
+];
+
+impl SurpriseDiceState {
+    fn resolve<'a>(
+        &self,
+        rows: &'a [HomeRowState; 4],
+        hidden: &HomeSuppression,
+        sections: HomeSections,
+    ) -> Option<&'a HomeCard> {
+        let id = self.picked.as_ref()?;
+        rows.iter()
+            .filter(|row| sections.shows_row(row.kind))
+            .find_map(|row| {
+                row.cards
+                    .iter()
+                    .find(|card| &card.media.id == id && Self::eligible(row.kind, card, hidden))
+            })
+    }
+
+    fn eligible(kind: HomeRowKind, card: &HomeCard, hidden: &HomeSuppression) -> bool {
+        !card.media.id.is_empty()
+            && super::is_playable_item_type(card.media.remote_type.as_deref())
+            && (kind != HomeRowKind::NextUp || !has_progress(card))
+            && !hidden.contains(card)
+    }
+
+    fn roll(
+        &mut self,
+        rows: &[HomeRowState; 4],
+        hidden: &HomeSuppression,
+        sections: HomeSections,
+        now: f64,
+        reduced: bool,
+    ) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pool: Vec<_> = rows
+            .iter()
+            .filter(|row| sections.shows_row(row.kind))
+            .flat_map(|row| {
+                row.cards
+                    .iter()
+                    .filter(move |card| Self::eligible(row.kind, card, hidden))
+            })
+            .filter(|card| seen.insert(&card.media.id))
+            .collect();
+        if pool.len() > 1 {
+            pool.retain(|card| self.picked.as_ref() != Some(&card.media.id));
+        }
+        if pool.is_empty() {
+            return false;
+        }
+        self.roll_seed = self
+            .roll_seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(now.to_bits() | 1);
+        let idx = ((self.roll_seed >> 32) as usize) % pool.len();
+        self.picked = Some(pool[idx].media.id.clone());
+        self.rolling_until = (!reduced).then_some(now + STEP * POSES.len() as f64);
+        true
+    }
+
+    fn frame(&mut self, now: f64, reduced: bool) -> Option<(usize, std::time::Duration)> {
+        let remaining = self.rolling_until? - now;
+        if reduced || remaining <= 0.0 {
+            self.rolling_until = None;
+            return None;
+        }
+        let left = ((remaining / STEP).ceil() as usize).clamp(1, POSES.len());
+        let delay = (remaining - (left - 1) as f64 * STEP).clamp(0.001, STEP);
+        Some((
+            POSES.len() - left,
+            std::time::Duration::from_secs_f64(delay),
+        ))
+    }
+}
+
+/// Two hand-cut faces held for 1/12 second per pose.
 fn paint_surprise_dice_card(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     colors: Palette,
-    dice: &SurpriseDiceState,
-    now_seconds: f64,
-    reduce_motion: bool,
-) -> bool {
-    let rolling = dice.rolling_until.is_some_and(|until| now_seconds < until);
-    let revealed = dice.picked.is_some() && !rolling;
+    frame: Option<(usize, std::time::Duration)>,
+    revealed: bool,
+) -> Option<egui::Response> {
     let painter = ui.painter_at(rect);
 
     if revealed {
@@ -1232,7 +1329,10 @@ fn paint_surprise_dice_card(
             ui.scope_id().with("home_surprise_reroll"),
             egui::Sense::click(),
         );
-        let bg = if badge_resp.hovered() {
+        badge_resp
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Roll again"));
+        let active = badge_resp.hovered() || badge_resp.has_focus();
+        let bg = if active {
             colors.accent
         } else {
             egui::Color32::from_rgba_unmultiplied(15, 17, 24, 215)
@@ -1249,97 +1349,99 @@ fn paint_surprise_dice_card(
             egui::Align2::CENTER_CENTER,
             "Roll again",
             egui::FontId::proportional(11.0),
-            egui::Color32::WHITE,
-        );
-        return badge_resp.clicked();
-    }
-
-    // Idle or rolling card face: rich dark accent gradient + animated tumbling die.
-    let radius = crate::theme::corner_radius(crate::theme::RADIUS_CARD);
-    painter.rect_filled(rect, radius, colors.surface());
-    painter.rect_filled(rect, radius, colors.accent.gamma_multiply(0.16));
-    painter.rect_stroke(
-        rect,
-        radius,
-        egui::Stroke::new(
-            1.5,
-            if rolling {
-                colors.accent
+            if active {
+                crate::theme::readable_on(bg)
             } else {
-                colors.accent.gamma_multiply(0.45)
+                egui::Color32::WHITE
             },
-        ),
-        egui::StrokeKind::Inside,
-    );
-
-    let progress = if rolling {
-        let remaining = dice
-            .rolling_until
-            .map_or(0.0, |until| (until - now_seconds).max(0.0));
-        (1.0 - (remaining / 0.75)).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
-    let angle = if rolling && !reduce_motion {
-        progress * std::f32::consts::TAU * 2.5
-    } else {
-        -0.12
-    };
-    let bounce = if rolling && !reduce_motion {
-        (progress * std::f32::consts::PI * 3.0).sin().abs() * 10.0
-    } else {
-        0.0
-    };
-    let center = rect.center() - egui::vec2(0.0, bounce);
-    let die_half = (rect.height() * 0.24).clamp(20.0, 34.0);
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
-    let rot = |dx: f32, dy: f32| -> egui::Pos2 {
-        egui::pos2(
-            center.x + dx * cos_a - dy * sin_a,
-            center.y + dx * sin_a + dy * cos_a,
-        )
-    };
-    // Soft glow behind the die
-    painter.circle_filled(
-        center,
-        die_half * 1.45,
-        colors
-            .accent
-            .gamma_multiply(if rolling { 0.30 } else { 0.16 }),
-    );
-    let corners = vec![
-        rot(-die_half, -die_half),
-        rot(die_half, -die_half),
-        rot(die_half, die_half),
-        rot(-die_half, die_half),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        corners,
-        egui::Color32::from_rgb(245, 247, 252),
-        egui::Stroke::new(1.5, colors.accent.gamma_multiply(0.8)),
-    ));
-
-    let face: u8 = if rolling {
-        (((now_seconds * 14.0) as u64 + dice.roll_seed) % 6) as u8 + 1
-    } else {
-        5
-    };
-    let p = die_half * 0.48;
-    let pip_r = (die_half * 0.14).max(2.6);
-    let pips: &[(f32, f32)] = match face {
-        1 => &[(0.0, 0.0)],
-        2 => &[(-p, -p), (p, p)],
-        3 => &[(-p, -p), (0.0, 0.0), (p, p)],
-        4 => &[(-p, -p), (p, -p), (-p, p), (p, p)],
-        5 => &[(-p, -p), (p, -p), (0.0, 0.0), (-p, p), (p, p)],
-        _ => &[(-p, -p), (p, -p), (-p, 0.0), (p, 0.0), (-p, p), (p, p)],
-    };
-    let pip_color = egui::Color32::from_rgb(24, 27, 38);
-    for &(px, py) in pips {
-        painter.circle_filled(rot(px, py), pip_r, pip_color);
+        );
+        return Some(badge_resp);
     }
-    false
+
+    paint_paper_dice(&painter, rect, frame.map_or(0, |(i, _)| i));
+    None
+}
+
+pub(super) fn paint_paper_dice(painter: &egui::Painter, rect: egui::Rect, pose: usize) {
+    use egui::{Color32, Shape, Stroke, vec2};
+    let ink = Color32::from_rgb(42, 32, 45);
+    let kraft = Color32::from_rgb(180, 114, 65);
+    let cream = Color32::from_rgb(255, 228, 171);
+    let coral = Color32::from_rgb(244, 107, 75);
+    let mint = Color32::from_rgb(136, 217, 190);
+    painter.rect_filled(
+        rect,
+        crate::theme::corner_radius(crate::theme::RADIUS_CARD),
+        ink,
+    );
+    let unit = (rect.width() / 7.6).min(rect.height() / 4.55);
+    let (spread, lift, twist) = POSES[pose];
+    let origin = rect.center() + vec2(0., 0.13) * unit;
+    for side in [-1.0, 1.0] {
+        let paper = if side < 0. { cream } else { coral };
+        let center = origin + vec2(side * (0.87 + spread), lift + side * 0.17) * unit;
+        let angle = side * (0.24 + twist);
+        let rot = egui::emath::Rot2::from_angle(angle);
+        let at = |x, y| center + rot * vec2(x, y) * unit;
+        // Offset layers expose a strip of corrugation along the cut edge.
+        let outline = [
+            at(-0.91, -0.69),
+            at(-0.72, -0.91),
+            at(0.72, -0.86),
+            at(0.9, -0.65),
+            at(0.86, 0.74),
+            at(0.67, 0.9),
+            at(-0.74, 0.86),
+            at(-0.93, 0.65),
+        ];
+        for (offset, fill) in [(vec2(0.09, 0.19), kraft), (vec2(0., 0.), paper)] {
+            painter.add(Shape::convex_polygon(
+                outline.map(|p| p + offset * unit).to_vec(),
+                fill,
+                Stroke::new(1.6, ink),
+            ));
+        }
+        let face = if side < 0. {
+            [5, 5, 2, 3, 6, 4, 1, 5, 5][pose]
+        } else {
+            [3, 3, 6, 1, 4, 5, 2, 3, 3][pose]
+        };
+        for (x, y, minimum) in [
+            (-0.46, -0.46, 2),
+            (0.46, 0.46, 2),
+            (0.46, -0.46, 4),
+            (-0.46, 0.46, 4),
+            (-0.46, 0., 6),
+            (0.46, 0., 6),
+        ] {
+            if face >= minimum {
+                painter.circle_filled(at(x, y), unit * 0.16, ink);
+            }
+        }
+        if face % 2 == 1 {
+            painter.circle_filled(at(0., 0.), unit * 0.175, ink);
+        }
+        for (x, y) in [
+            (-0.65, 0.18),
+            (0.08, -0.66),
+            (0.49, 0.73),
+            (-0.26, 0.57),
+            (0.51, -0.20),
+        ] {
+            painter.line_segment(
+                [at(x, y), at(x + 0.10, y - 0.04)],
+                Stroke::new(1., Color32::from_black_alpha(42)),
+            );
+        }
+        for (dx, dy) in [(2.37, -0.92), (2.62, -0.25), (2.44, 0.42)] {
+            let dir = vec2(side * dx, dy);
+            let start = origin + dir * (unit * (1. + spread * 0.26));
+            painter.line_segment(
+                [start, start + vec2(side * 0.31, dy * 0.28) * unit],
+                Stroke::new(unit * 0.095, mint),
+            );
+        }
+    }
 }
 
 pub(super) fn show(
@@ -1403,55 +1505,10 @@ pub(super) fn show(
     let hero_rotation_active = window_focused && hero_was_visible;
     let pointer_hover = ui.input(|i| i.pointer.hover_pos());
     let hero_rotation_paused = ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
-    let suppression = state.suppression.clone();
+    let suppression = &state.suppression;
     let can_hide = state.can_hide;
     let sections = state.sections;
-    // Collect borrowed references to the ordered, filtered hero candidates without
-    // cloning every HomeCard on every frame.
-    let hero_candidates: Vec<&HomeCard> = {
-        let mut candidates = Vec::new();
-        let combined_slot = sections.combined_row_slot();
-        for section in sections.order {
-            if combined_slot == Some(section) {
-                candidates.extend(combined_home_cards(
-                    &state.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                    &state.rows[row_index(HomeRowKind::NextUp)].cards,
-                    sections.continue_watching,
-                    sections.next_up,
-                    &suppression,
-                ));
-                continue;
-            }
-            match section {
-                HomeSection::ContinueWatching
-                    if !sections.combine_continue_next_up && sections.continue_watching =>
-                {
-                    candidates.extend(visible_row_cards(
-                        HomeRowKind::ContinueWatching,
-                        &state.rows[row_index(HomeRowKind::ContinueWatching)].cards,
-                        &suppression,
-                    ));
-                }
-                HomeSection::NextUp if !sections.combine_continue_next_up && sections.next_up => {
-                    candidates.extend(visible_row_cards(
-                        HomeRowKind::NextUp,
-                        &state.rows[row_index(HomeRowKind::NextUp)].cards,
-                        &suppression,
-                    ));
-                }
-                HomeSection::Latest if sections.latest => {
-                    candidates.extend(
-                        state.rows[row_index(HomeRowKind::LatestMovies)]
-                            .cards
-                            .iter(),
-                    );
-                    candidates.extend(state.rows[row_index(HomeRowKind::LatestShows)].cards.iter());
-                }
-                _ => {}
-            }
-        }
-        candidates
-    };
+    let hero_candidates = ordered_candidates(&state.rows, suppression, sections);
     let interval = interval_seconds.max(3.0);
     state.hero.advance_if_due(
         now_seconds,
@@ -1475,35 +1532,27 @@ pub(super) fn show(
     let hero_card = hero_candidates
         .get(slide_index)
         .copied()
-        .or_else(|| hero_candidates.first().copied())
-        .or_else(|| state.hero_card())
-        .cloned();
+        .or_else(|| hero_candidates.first().copied());
     let library_tiles: Vec<_> = state
         .my_media_tiles()
         .into_iter()
         .filter(|tile| tile.target == HomeViewTarget::AllItems)
         .collect();
     let library_empty_message = state.my_media_empty_message();
-    // Collect a pool of candidate HomeCards for the inline Surprise Me dice card before splitting borrows.
-    let surprise_pool: Vec<HomeCard> = state
-        .rows
-        .iter()
-        .flat_map(|row| row.cards.iter())
-        .filter(|card| !suppression.contains(card))
-        .cloned()
-        .collect();
     let HomeState {
-        rows,
+        posters,
+        surprise_dice,
+        hero_content_version,
         hero,
         libraries,
-        surprise_dice,
         libraries_status,
         hero_visible: hero_visible_out,
         hovered_backdrop_id,
         ..
     } = state;
 
-    if let Some(card) = hero_card.as_ref() {
+    let rows = &state.rows;
+    if let Some(card) = hero_card {
         let overview = card
             .media
             .overview
@@ -1582,13 +1631,13 @@ pub(super) fn show(
     macro_rules! render_row {
         ($selected_kind:expr, $focus_row:expr) => {{
             for row in rows
-                .iter_mut()
+                .iter()
                 .filter(|row| row.kind == $selected_kind && sections.shows_row(row.kind))
             {
                 let kind = row.kind;
                 let title = title_for(kind);
-                let visible_cards = visible_row_cards(kind, &row.cards, &suppression);
-                if home_row_is_hidden(kind, &row.cards, &suppression, &row.status) {
+                let visible_cards = visible_row_cards(kind, &row.cards, suppression);
+                if home_row_is_hidden(kind, &row.cards, suppression, &row.status) {
                     continue;
                 }
                 ui.add_space(26.0);
@@ -1637,43 +1686,42 @@ pub(super) fn show(
                     ..RowOptions::default()
                 };
                 if kind == HomeRowKind::NextUp {
-                    let is_rolling = surprise_dice
-                        .rolling_until
-                        .is_some_and(|until| now_seconds < until);
-                    if let Some(until) = surprise_dice.rolling_until
-                        && now_seconds >= until
-                    {
-                        surprise_dice.rolling_until = None;
-                    }
-                    if is_rolling {
-                        ui.ctx().request_repaint();
-                    }
+                    let live_picked = surprise_dice.resolve(rows, suppression, sections);
+                    let frame =
+                        surprise_dice.frame(now_seconds, reduce_motion || live_picked.is_none());
+                    let is_rolling = frame.is_some();
                     let mut entries: Vec<NextUpRowEntry<'_>> = visible_cards
                         .iter()
                         .copied()
                         .map(NextUpRowEntry::Card)
                         .collect();
                     let dice_index = entries.len();
+                    let surprise_backdrop = live_picked.and_then(|picked| {
+                        resolve_hero_artwork(&picked.media.backdrop_id, &picked.media.id).0
+                    });
                     entries.push(NextUpRowEntry::Surprise {
-                        picked: surprise_dice.picked.as_ref(),
+                        picked: live_picked,
+                        backdrop: surprise_backdrop,
                         rolling: is_rolling,
                     });
-                    let response = row.poster.show(ui, title, &entries, &options);
+                    let response = posters[row_index(kind)].show(ui, title, &entries, &options);
                     let dice_poster_rect = response
                         .visible_posters
                         .iter()
                         .find(|(idx, _)| *idx == dice_index)
                         .map(|(_, rect)| *rect);
-                    let mut reroll_clicked = false;
+                    let mut reroll = None;
                     if let Some(poster_rect) = dice_poster_rect {
-                        reroll_clicked = paint_surprise_dice_card(
+                        reroll = paint_surprise_dice_card(
                             ui,
                             poster_rect,
                             colors,
-                            surprise_dice,
-                            now_seconds,
-                            reduce_motion,
+                            frame,
+                            live_picked.is_some() && !is_rolling,
                         );
+                        if let Some((_, delay)) = frame {
+                            ui.ctx().request_repaint_after(delay);
+                        }
                     }
                     if hovered_backdrop_id.is_none() {
                         if let Some(pos) = pointer_hover
@@ -1685,7 +1733,7 @@ pub(super) fn show(
                             if let Some(card) = visible_cards.get(*index) {
                                 *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                             } else if *index == dice_index
-                                && let Some(picked) = surprise_dice.picked.as_ref()
+                                && let Some(picked) = live_picked
                             {
                                 *hovered_backdrop_id = Some(picked.media.backdrop_id.clone());
                             }
@@ -1718,11 +1766,9 @@ pub(super) fn show(
                     }
                     if let Some(&dice_center_x) = response.card_centers.get(dice_index) {
                         let focus_response = response.focus_response.clone();
-                        let dice_selection = surprise_dice
-                            .picked
-                            .as_ref()
+                        let dice_selection = live_picked
                             .filter(|_| !is_rolling)
-                            .map_or(HomeAction::OpenSurpriseMe, |picked| {
+                            .map_or(HomeAction::RollSurprise, |picked| {
                                 HomeAction::Play(picked.media.id.clone())
                             });
                         focus_entries.push(CardFocus {
@@ -1736,51 +1782,50 @@ pub(super) fn show(
                             selection: dice_selection,
                         });
                     }
+                    // Prefetch while the paper dice animate.
+                    if let Some(picked) = live_picked
+                        && let Some(tag) = picked.media.primary_image_tag.as_deref()
+                    {
+                        visible_artwork.push((picked.media.artwork_id.clone(), tag.to_owned()));
+                    }
                     for index in response.visible.clone() {
                         if let Some(card) = visible_cards.get(index)
                             && let Some(tag) = card.media.primary_image_tag.as_deref()
                         {
                             visible_artwork.push((card.media.artwork_id.clone(), tag.to_owned()));
-                        } else if index == dice_index
-                            && let Some(picked) = surprise_dice.picked.as_ref()
-                            && let Some(tag) = picked.media.primary_image_tag.as_deref()
-                        {
-                            visible_artwork.push((picked.media.artwork_id.clone(), tag.to_owned()));
                         }
                     }
-                    let trigger_roll = reroll_clicked
-                        || (response.activated == Some(dice_index)
-                            && (surprise_dice.picked.is_none() || is_rolling));
+                    let reroll_clicked = reroll.as_ref().is_some_and(egui::Response::clicked);
+                    if let Some(badge) = reroll {
+                        focus_entries.push(CardFocus {
+                            row: focus_row,
+                            id: FocusId::new("home:surprise_reroll"),
+                            center_x: badge.rect.center().x,
+                            focused: badge.has_focus(),
+                            response: badge,
+                            home_poster: None,
+                            selection: HomeAction::RollSurprise,
+                        });
+                    }
+                    let trigger_roll = std::mem::take(&mut surprise_dice.roll_requested)
+                        || reroll_clicked
+                        || (response.activated == Some(dice_index) && live_picked.is_none());
                     if trigger_roll {
-                        if !surprise_pool.is_empty() {
-                            surprise_dice.roll_seed = surprise_dice
-                                .roll_seed
-                                .wrapping_mul(6_364_136_223_846_793_005)
-                                .wrapping_add(
-                                    (now_seconds.to_bits() ^ (surprise_pool.len() as u64)) | 1,
-                                );
-                            let current_id =
-                                surprise_dice.picked.as_ref().map(|c| c.media.id.as_str());
-                            let mut pick_idx =
-                                (surprise_dice.roll_seed as usize) % surprise_pool.len();
-                            if surprise_pool.len() > 1
-                                && Some(surprise_pool[pick_idx].media.id.as_str()) == current_id
-                            {
-                                pick_idx = (pick_idx + 1) % surprise_pool.len();
-                            }
-                            surprise_dice.picked = Some(surprise_pool[pick_idx].clone());
-                            surprise_dice.rolling_until = if reduce_motion {
-                                None
-                            } else {
-                                Some(now_seconds + 0.75)
-                            };
+                        if surprise_dice.roll(
+                            rows,
+                            suppression,
+                            sections,
+                            now_seconds,
+                            reduce_motion,
+                        ) {
+                            *hero_content_version = hero_content_version.wrapping_add(1);
                             ui.ctx().request_repaint();
-                        } else if action.is_none() {
-                            action = Some(HomeAction::OpenSurpriseMe);
+                        } else {
+                            action = action.or(Some(HomeAction::OpenSurpriseMe));
                         }
                     } else if !overlay_handled && let Some(index) = response.activated {
                         if index == dice_index {
-                            if let Some(picked) = surprise_dice.picked.as_ref() {
+                            if !is_rolling && let Some(picked) = live_picked {
                                 action = action
                                     .or_else(|| Some(HomeAction::Play(picked.media.id.clone())));
                             }
@@ -1790,7 +1835,8 @@ pub(super) fn show(
                         }
                     }
                 } else {
-                    let response = row.poster.show(ui, title, &visible_cards, &options);
+                    let response =
+                        posters[row_index(kind)].show(ui, title, &visible_cards, &options);
                     if hovered_backdrop_id.is_none() {
                         if let Some(pos) = pointer_hover
                             && let Some((index, _)) = response
@@ -1983,12 +2029,12 @@ pub(super) fn show(
                     &next_up_row.cards,
                     sections.continue_watching,
                     sections.next_up,
-                    &suppression,
+                    suppression,
                 );
 
                 if !combined_cards.is_empty() {
                     ui.add_space(26.0);
-                    let response = continue_row.poster.show(
+                    let response = posters[row_index(HomeRowKind::ContinueWatching)].show(
                         ui,
                         &title,
                         &combined_cards,
@@ -2260,6 +2306,117 @@ mod tests {
             });
         }
         card_from_item(dto)
+    }
+
+    #[test]
+    fn roll_never_repeats_when_another_playable_id_exists() {
+        let mut state = HomeState::default();
+        let row = state.row_mut(HomeRowKind::NextUp);
+        let mut folder = episode_card("folder", None);
+        folder.media.remote_type = Some("Series".to_owned());
+        row.cards = vec![
+            folder,
+            episode_card("A", None),
+            episode_card("A", None),
+            episode_card("B", None),
+        ];
+        for roll in 0..128 {
+            let dice = &mut state.surprise_dice;
+            let previous = dice.picked.clone();
+            let now = 100.0 + roll as f64;
+            let reduced = roll % 2 == 0;
+            assert!(dice.roll(
+                &state.rows,
+                &state.suppression,
+                state.sections,
+                now,
+                reduced
+            ));
+            assert!(matches!(dice.picked.as_deref(), Some("A" | "B")));
+            assert_ne!(dice.picked, previous);
+            for i in 0..POSES.len() {
+                let frame = dice.frame(now + (i as f64 + 0.5) * STEP, false);
+                assert_eq!(frame.map(|(pose, _)| pose), (!reduced).then_some(i));
+            }
+            assert!(dice.frame(now + 0.75, false).is_none());
+            assert!(dice.rolling_until.is_none());
+        }
+    }
+
+    #[test]
+    fn current_slide_and_pick_have_priority_beyond_the_prefetch_window() {
+        let mut state = HomeState::default();
+        state.row_mut(HomeRowKind::NextUp).cards = (0..100)
+            .map(|i| episode_card(&i.to_string(), None))
+            .collect();
+        state.surprise_dice.picked = Some("99".into());
+        for i in 0..100 {
+            state.hero.set_rotation_index(i, 0.);
+            let (current, ids) = state.hero_backdrop_plan();
+            assert_eq!(current.as_ref(), ids.first());
+            assert_eq!(ids[0], i.to_string());
+            assert!(ids.iter().take(2).any(|id| id == "99"));
+            assert!(ids.len() <= 14);
+            assert_eq!(ids.len(), ids.iter().collect::<BTreeSet<_>>().len());
+        }
+    }
+
+    #[test]
+    fn removed_surprise_must_not_survive_as_a_playable_card() {
+        let mut state = HomeState::default();
+        let card = episode_card("removed", None);
+        state.row_mut(HomeRowKind::NextUp).cards.push(card.clone());
+        state.surprise_dice.picked = Some(card.media.id);
+        state.remove_item("removed");
+        assert!(state.surprise_dice.picked.is_none());
+    }
+
+    #[test]
+    fn unchanged_suppressions_keep_the_hero_plan_and_changed_sections_invalidate_it() {
+        let mut state = HomeState::default();
+        let ids = ["00000000-0000-4000-8000-000000000001".to_owned()];
+        state.set_home_suppressions(true, [], ids.clone());
+        let version = state.hero_content_version();
+        state.set_home_suppressions(true, [], ids);
+        assert_eq!(state.hero_content_version(), version);
+        state
+            .row_mut(HomeRowKind::LatestMovies)
+            .cards
+            .push(episode_card("a", None));
+        state.surprise_dice.picked = Some("a".into());
+        state.set_sections(HomeSections {
+            latest: false,
+            ..state.sections
+        });
+        assert_ne!(state.hero_content_version(), version);
+        assert!(state.surprise_dice.picked.is_none());
+    }
+
+    #[test]
+    fn next_up_progress_removes_a_pick_until_its_visible_again() {
+        let mut state = HomeState::default();
+        state
+            .row_mut(HomeRowKind::NextUp)
+            .cards
+            .push(episode_card("episode", None));
+        state.surprise_dice.picked = Some("episode".into());
+        state.update_position("episode", 500_000);
+        assert!(state.surprise_dice.picked.is_none());
+        assert!(!state.surprise_dice.roll(
+            &state.rows,
+            &state.suppression,
+            state.sections,
+            1.0,
+            true
+        ));
+        state.update_position("episode", 0);
+        assert!(state.surprise_dice.roll(
+            &state.rows,
+            &state.suppression,
+            state.sections,
+            2.0,
+            true
+        ));
     }
 
     #[test]

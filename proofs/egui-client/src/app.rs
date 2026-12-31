@@ -3933,7 +3933,6 @@ pub struct KattriApp {
     detail_artwork_request_id: u64,
     detail_backdrop_attempted: bool,
     /// Sharp backdrop texture for the Home hero, keyed by the item it belongs to.
-    pub(crate) home_hero_backdrop: Option<(String, egui::TextureHandle)>,
     pub(crate) home_hero_backdrops: HashMap<String, egui::TextureHandle>,
     pub(crate) home_hero_colors: HashMap<String, egui::Color32>,
     pub(crate) item_logos: HashMap<String, egui::TextureHandle>,
@@ -3947,8 +3946,6 @@ pub struct KattriApp {
     home_ambient_requests: HashMap<u64, String>,
     home_ambient_failures: VecDeque<String>,
     pub(crate) hovered_backdrop_id: Option<String>,
-    /// The backdrop requests in flight or already tried for the Home hero.
-    home_hero_request: Option<(u64, String)>,
     pub(crate) ambient_backdrop: crate::ui::ambient::AmbientBackdrop,
     /// Runtime facts the native host reports, such as the real libmpv and GPU identity.
     pub(crate) runtime_about: RuntimeAbout,
@@ -4269,6 +4266,8 @@ pub struct KattriApp {
     /// Last redacted stream addon keyring/config error shown under Stream Addons.
     requests_stream_addon_error: Option<String>,
     stream_launch: StreamLaunch<ExternalStreamPlayback>,
+    /// Newest in-flight stream-addon or torrent-release lookup request id.
+    requests_stream_lookup: Option<u64>,
     /// The newest list read per tab. An older reply for the same tab is stale.
     requests_pending: HashMap<RequestsTab, u64>,
     /// Mutations waiting for a reply, mapping request id to its action dedupe key
@@ -5083,6 +5082,7 @@ struct RequestsLoadKey {
     discover_feed: jellyfin_api::seerr::SeerrDiscoverFeed,
     query: String,
     page: u32,
+    calendar_month: Option<(i32, u32)>,
 }
 
 impl RequestsLoadKey {
@@ -5108,6 +5108,7 @@ impl RequestsLoadKey {
             discover_feed,
             query,
             page,
+            calendar_month: (tab == RequestsTab::Calendar).then(|| app.requests.calendar_month()),
         }
     }
 }
@@ -5838,7 +5839,6 @@ impl KattriApp {
             selected_artwork_texture: None,
             detail_artwork_request_id: 0,
             detail_backdrop_attempted: false,
-            home_hero_backdrop: None,
             home_hero_backdrops: HashMap::new(),
             home_hero_colors: HashMap::new(),
             item_logos: HashMap::new(),
@@ -5852,7 +5852,6 @@ impl KattriApp {
             home_ambient_requests: HashMap::new(),
             home_ambient_failures: VecDeque::new(),
             hovered_backdrop_id: None,
-            home_hero_request: None,
             ambient_backdrop: crate::ui::ambient::AmbientBackdrop::default(),
             runtime_about: RuntimeAbout::default(),
             custom_backdrop_texture: None,
@@ -6077,6 +6076,7 @@ impl KattriApp {
             requests_stream_addon_op: None,
             requests_stream_addon_error: None,
             stream_launch: StreamLaunch::Idle,
+            requests_stream_lookup: None,
             requests_pending: HashMap::new(),
             requests_mutations: HashMap::new(),
             remote_play_item: None,
@@ -9596,8 +9596,6 @@ impl KattriApp {
         self.missing_artwork.clear();
         self.artwork_failures.clear();
         self.artwork_access_ticks.clear();
-        self.home_hero_backdrop = None;
-        self.home_hero_request = None;
         self.home_hero_backdrops.clear();
         self.home_hero_colors.clear();
         self.item_logos.clear();
@@ -9668,6 +9666,7 @@ impl KattriApp {
 
     fn reset_requests_session(&mut self) {
         self.stream_launch = StreamLaunch::Idle;
+        self.requests_stream_lookup = None;
         self.requests_stream_addon_op = None;
         self.requests_stream_addon_request_id = None;
         self.requests_stream_addon_restored = false;
@@ -9998,6 +9997,7 @@ impl KattriApp {
             self.requests.search_request(),
             self.requests.discover_feed(),
             self.requests.page(),
+            key.calendar_month,
             configured,
         ) {
             Ok(Some(command)) => {
@@ -10025,9 +10025,16 @@ impl KattriApp {
             }
             let request_id = self.allocate_request_id();
             let queue_refresh = matches!(&action, MediaRequestsAction::RefreshQueue);
-            if let MediaRequestsAction::LoadStreams { title, .. }
-            | MediaRequestsAction::FindMovieTorrents { title, .. }
-            | MediaRequestsAction::FindEpisodeTorrents { title, .. } = &action
+            let stream_lookup = matches!(
+                &action,
+                MediaRequestsAction::LoadStreams { .. }
+                    | MediaRequestsAction::FindMovieTorrents { .. }
+                    | MediaRequestsAction::FindEpisodeTorrents { .. }
+            );
+            if stream_lookup
+                && let MediaRequestsAction::LoadStreams { title, .. }
+                | MediaRequestsAction::FindMovieTorrents { title, .. }
+                | MediaRequestsAction::FindEpisodeTorrents { title, .. } = &action
             {
                 self.requests.begin_stream_lookup(title.clone());
             }
@@ -10037,9 +10044,27 @@ impl KattriApp {
                     if let Some(tab) = failed_tab {
                         self.requests.begin_load(tab);
                     }
-                    self.submit_requests_command(command, failed_tab, Some(dedupe_key));
+                    let submitted =
+                        self.submit_requests_command(command, failed_tab, Some(dedupe_key));
+                    if stream_lookup {
+                        if submitted {
+                            self.requests_stream_lookup = Some(request_id);
+                        } else {
+                            self.requests_stream_lookup = None;
+                            self.requests.fail_stream_lookup(
+                                "The network worker is unavailable.".to_owned(),
+                            );
+                        }
+                    }
                 }
-                Err(error) => self.requests_notice = Some(error.to_string()),
+                Err(error) => {
+                    let message = error.to_string();
+                    if stream_lookup {
+                        self.requests_stream_lookup = None;
+                        self.requests.fail_stream_lookup(message.clone());
+                    }
+                    self.requests_notice = Some(message);
+                }
             }
         }
     }
@@ -10055,6 +10080,7 @@ impl KattriApp {
         self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
         self.requests_config_request_id = Some(request_id);
         self.requests_last_load = None;
+        self.requests_stream_lookup = None;
         self.requests_pending.clear();
         self.requests_mutations.clear();
         self.requests.clear_all_rows();
@@ -11015,7 +11041,7 @@ impl KattriApp {
         command: crate::worker::media_requests::MediaRequestsCommand,
         failed_tab: Option<RequestsTab>,
         mutation_key: Option<String>,
-    ) {
+    ) -> bool {
         let request_id = command.request_id();
         let tab = command.tab();
         let is_read = command.is_read();
@@ -11032,24 +11058,47 @@ impl KattriApp {
                 let key = mutation_key.unwrap_or_else(|| request_id.to_string());
                 self.requests_mutations.insert(request_id, key);
             }
-            return;
+            return true;
         }
         if let Some(tab) = failed_tab {
             self.requests.fail_load(tab);
         }
         self.requests_notice = Some("The network worker is unavailable.".to_owned());
+        false
     }
 
     fn apply_media_requests_event(
         &mut self,
         event: crate::worker::media_requests::MediaRequestsEvent,
     ) {
+        use crate::worker::media_requests::MediaRequestsEvent;
         let request_id = event.request_id();
         let tab = event.tab();
+        if matches!(
+            &event,
+            MediaRequestsEvent::StreamsLoaded { .. } | MediaRequestsEvent::ReleasesLoaded { .. }
+        ) || matches!(&event, MediaRequestsEvent::Failed { .. })
+            && self.requests_stream_lookup == Some(request_id)
+        {
+            if self.requests_stream_lookup != Some(request_id) {
+                return;
+            }
+            self.requests_stream_lookup = None;
+            if !self.requests.has_stream_picker() {
+                return;
+            }
+            if let MediaRequestsEvent::Failed { error, .. } = &event {
+                let message = error.to_string();
+                self.requests.fail_stream_lookup(message.clone());
+            } else if let Some(notice) =
+                crate::worker::media_requests::apply_event(&mut self.requests, event)
+            {
+                self.requests_notice = Some(notice);
+            }
+            return;
+        }
         let finished_action = match &event {
-            crate::worker::media_requests::MediaRequestsEvent::ActionFinished {
-                action, ..
-            } => Some(action.clone()),
+            MediaRequestsEvent::ActionFinished { action, .. } => Some(action.clone()),
             _ => None,
         };
         if let Some(action) = finished_action {
@@ -11659,7 +11708,7 @@ impl KattriApp {
             for kind in hidden_rows {
                 self.home.cancel_load(kind);
             }
-            self.home.sections = sections;
+            self.home.set_sections(sections);
         }
         self.sync_home_suppressions();
         if self.user_name.is_none() {
@@ -12833,6 +12882,7 @@ impl KattriApp {
                 }
             },
             HomeAction::OpenSurpriseMe => self.open_surprise_me(),
+            HomeAction::RollSurprise => self.home.request_roll(),
             // The Home view handles this action with its egui context so the PIN run-unlock
             // state and the Settings section request are available. This branch keeps the
             // action total for non-UI callers.
@@ -17302,6 +17352,20 @@ impl KattriApp {
         }
     }
 
+    // A late texture must not resurrect an evicted slide. Failed attempts and outstanding
+    // tickets follow the same lifetime as the decoded images, even on a server with no artwork.
+    fn retain_hero_artwork(&mut self, candidates: &[String]) {
+        let keep: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        self.home_hero_backdrops
+            .retain(|id, _| keep.contains(id.as_str()));
+        self.home_hero_colors
+            .retain(|id, _| keep.contains(id.as_str()));
+        self.home_hero_backdrop_attempted
+            .retain(|id| keep.contains(id.as_str()));
+        self.home_hero_backdrop_requests
+            .retain(|_, id| keep.contains(id.as_str()));
+    }
+
     /// Loads separate sharp hero and blurred ambient textures for the selected item.
     fn request_home_hero_backdrop(&mut self) {
         if self.navigation.view == AppView::Library {
@@ -17327,14 +17391,8 @@ impl KattriApp {
             self.worker.is_some(),
         );
         if self.home_hero_candidates_key != Some(hero_key) {
-            let candidate_ids = self.home.hero_candidate_backdrop_ids();
-            if self.home_hero_backdrops.len() > 16 {
-                let keep: HashSet<&str> = candidate_ids.iter().map(String::as_str).collect();
-                self.home_hero_backdrops
-                    .retain(|id, _| keep.contains(id.as_str()));
-                self.home_hero_colors
-                    .retain(|id, _| keep.contains(id.as_str()));
-            }
+            let (item_id, candidate_ids) = self.home.hero_backdrop_plan();
+            self.retain_hero_artwork(&candidate_ids);
             for candidate_id in candidate_ids {
                 if !self.home_hero_backdrops.contains_key(&candidate_id)
                     && !self.home_hero_backdrop_attempted.contains(&candidate_id)
@@ -17358,32 +17416,6 @@ impl KattriApp {
                 }
                 // Preload blurred ambient textures alongside sharp hero slides so rotation stays in sync.
                 self.request_ambient_backdrop_id(&candidate_id);
-            }
-            let item_id = self.home.hero_item_id();
-            if let Some(ref item_id) = item_id {
-                let sharp_loaded = self
-                    .home_hero_backdrop
-                    .as_ref()
-                    .is_some_and(|(shown, _)| shown == item_id)
-                    || self.home_hero_backdrops.contains_key(item_id);
-                let sharp_requested = self
-                    .home_hero_request
-                    .as_ref()
-                    .is_some_and(|(_, wanted)| wanted == item_id)
-                    || self
-                        .home_hero_backdrop_requests
-                        .values()
-                        .any(|wanted| wanted == item_id);
-                if !sharp_loaded && !sharp_requested {
-                    let request_id = self.allocate_request_id();
-                    if self.worker.as_ref().is_some_and(|worker| {
-                        worker
-                            .get_backdrop_artwork(request_id, item_id.clone())
-                            .is_ok()
-                    }) {
-                        self.home_hero_request = Some((request_id, item_id.clone()));
-                    }
-                }
             }
             self.home_hero_current_item_id = item_id;
             self.home_hero_candidates_key = Some(hero_key);
@@ -18861,8 +18893,6 @@ impl KattriApp {
         self.missing_artwork.clear();
         self.artwork_failures.clear();
         self.artwork_access_ticks.clear();
-        self.home_hero_backdrop = None;
-        self.home_hero_request = None;
         self.home_hero_backdrops.clear();
         self.home_hero_colors.clear();
         self.item_logos.clear();
@@ -20998,13 +21028,7 @@ impl KattriApp {
                     width,
                     height,
                     rgba,
-                } if self.home_hero_backdrop_requests.get(&request_id) == Some(&item_id)
-                    || self.home_hero_request.as_ref().is_some_and(
-                        |(wanted_request, wanted_item)| {
-                            *wanted_request == request_id && *wanted_item == item_id
-                        },
-                    ) =>
-                {
+                } if self.home_hero_backdrop_requests.get(&request_id) == Some(&item_id) => {
                     self.home_hero_backdrop_requests.remove(&request_id);
                     if let Some(color) = Self::sample_backdrop_accent(width, height, &rgba) {
                         self.home_hero_colors.insert(item_id.clone(), color);
@@ -21018,11 +21042,7 @@ impl KattriApp {
                         color_image,
                         egui::TextureOptions::LINEAR,
                     );
-                    self.home_hero_backdrops
-                        .insert(item_id.clone(), texture.clone());
-                    if self.home.hero_item_id().as_deref() == Some(item_id.as_str()) {
-                        self.home_hero_backdrop = Some((item_id, texture));
-                    }
+                    self.home_hero_backdrops.insert(item_id, texture);
                 }
                 WorkerEvent::BackdropArtworkLoaded {
                     request_id,
@@ -21075,13 +21095,7 @@ impl KattriApp {
                 | WorkerEvent::BackdropArtworkFailed {
                     request_id,
                     item_id,
-                } if self.home_hero_backdrop_requests.get(&request_id) == Some(&item_id)
-                    || self.home_hero_request.as_ref().is_some_and(
-                        |(wanted_request, wanted_item)| {
-                            *wanted_request == request_id && *wanted_item == item_id
-                        },
-                    ) =>
-                {
+                } if self.home_hero_backdrop_requests.get(&request_id) == Some(&item_id) => {
                     self.home_hero_backdrop_requests.remove(&request_id);
                     // No backdrop for this item: the hero falls back to its primary artwork.
                     // The request stays recorded so the same item is not asked for again.
@@ -32857,5 +32871,113 @@ mod requests_load_tests {
             app.requests.visible_discover().is_empty(),
             "a reply from the previous configuration is stale"
         );
+    }
+
+    #[test]
+    fn hero_tickets_and_failed_attempts_are_bounded_even_without_a_single_texture() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        for index in 0..1000 {
+            let id = format!("slide-{index}");
+            app.home_hero_backdrop_attempted.insert(id.clone());
+            app.home_hero_backdrop_requests.insert(index, id.clone());
+            app.retain_hero_artwork(std::slice::from_ref(&id));
+            assert_eq!(app.home_hero_backdrop_attempted.len(), 1);
+            assert_eq!(app.home_hero_backdrop_requests.len(), 1);
+            assert_eq!(app.home_hero_backdrop_requests.get(&index), Some(&id));
+        }
+        app.retain_hero_artwork(&[]);
+        assert!(app.home_hero_backdrop_attempted.is_empty());
+        assert!(app.home_hero_backdrop_requests.is_empty());
+    }
+
+    #[test]
+    fn late_lookup_cannot_replace_or_reopen_the_latest_picker() {
+        for late_first in [true, false] {
+            for late_failure in [true, false] {
+                for leave in [true, false] {
+                    let mut app = KattriApp::new_for_test(egui::Context::default());
+                    app.requests.set_service(Service::Radarr, true);
+                    app.requests.select_tab(RequestsTab::Movies);
+                    // Dequeue each read before submitting the next so both are in flight.
+                    let ids = [7, 8].map(|movie_id| {
+                        app.submit_media_requests(vec![MediaRequestsAction::FindMovieTorrents {
+                            movie_id,
+                            title: "Same title".to_owned(),
+                        }]);
+                        queued_ids(&app)[0]
+                    });
+                    assert_ne!(ids[0], ids[1]);
+                    if leave {
+                        app.requests.select_tab(RequestsTab::Series);
+                    }
+                    let success = |request_id| MediaRequestsEvent::ReleasesLoaded {
+                        request_id,
+                        title: "Same title".to_owned(),
+                        releases: vec![],
+                    };
+                    let failure = |request_id| MediaRequestsEvent::Failed {
+                        request_id,
+                        tab: None,
+                        error: MediaRequestsError::QueueNotConfigured,
+                    };
+                    let old = if late_failure {
+                        failure(ids[0])
+                    } else {
+                        success(ids[0])
+                    };
+                    let new = if late_failure {
+                        success(ids[1])
+                    } else {
+                        failure(ids[1])
+                    };
+                    for event in if late_first { [old, new] } else { [new, old] } {
+                        app.apply_media_requests_event(event);
+                    }
+                    assert_eq!(app.requests.has_stream_picker(), !leave);
+                    assert_eq!(
+                        app.requests.stream_picker_error().is_some(),
+                        !leave && !late_failure
+                    );
+                    assert_eq!(
+                        app.requests.stream_picker_release_count(),
+                        (!leave && late_failure).then_some(0)
+                    );
+                    assert!(app.requests_stream_lookup.is_none());
+                    assert!(app.requests_mutations.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn torrent_release_results_and_failures_reach_the_stream_picker() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.requests.set_service(Service::Radarr, true);
+        app.submit_media_requests(vec![MediaRequestsAction::FindMovieTorrents {
+            movie_id: 7,
+            title: "Dune".to_owned(),
+        }]);
+        let request_id = queued_ids(&app)[0];
+        assert_eq!(app.requests_stream_lookup, Some(request_id));
+        app.apply_media_requests_event(MediaRequestsEvent::ReleasesLoaded {
+            request_id,
+            title: "Dune".to_owned(),
+            releases: Vec::new(),
+        });
+        assert_eq!(app.requests.stream_picker_release_count(), Some(0));
+        assert_eq!(app.requests_stream_lookup, None);
+
+        app.submit_media_requests(vec![MediaRequestsAction::FindMovieTorrents {
+            movie_id: 8,
+            title: "Arrival".to_owned(),
+        }]);
+        let failed_id = queued_ids(&app)[0];
+        app.apply_media_requests_event(MediaRequestsEvent::Failed {
+            request_id: failed_id,
+            tab: None,
+            error: MediaRequestsError::QueueNotConfigured,
+        });
+        assert!(app.requests.stream_picker_error().is_some());
+        assert_eq!(app.requests_stream_lookup, None);
     }
 }

@@ -740,7 +740,12 @@ pub(crate) fn show(
                 app.request_remote_sessions();
             }
         } else if app.devices.loaded() {
-            ui.label(RichText::new("No other devices").color(colors.muted));
+            super::centered_empty_state(
+                ui,
+                colors,
+                "No other devices",
+                "Open Jellyfin on another device, then choose Refresh.",
+            );
         } else {
             ui.label(
                 RichText::new("Choose Refresh to find other Jellyfin sessions.")

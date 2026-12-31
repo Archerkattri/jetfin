@@ -320,224 +320,372 @@ pub(crate) fn paint_avatar(
     };
     let preset = AVATAR_PRESETS[preset_idx];
     let painter = painter.with_clip_rect(rect);
+    // Smooth vertical gradient (no harsh mid-card seam).
     painter.rect_filled(rect, radius, preset.bg_bottom);
-    let top_rect = Rect::from_min_max(
-        rect.left_top(),
-        Pos2::new(rect.right(), rect.center().y + rect.height() * 0.12),
+    super::row::gradient_quad(
+        &painter,
+        rect,
+        [
+            preset.bg_top,
+            preset.bg_top.lerp_to_gamma(preset.bg_bottom, 0.25),
+            preset.bg_bottom,
+            preset.bg_bottom.lerp_to_gamma(Color32::BLACK, 0.22),
+        ],
     );
-    painter.rect_filled(top_rect, radius, preset.bg_top.gamma_multiply(0.85));
 
-    // Stylized character portrait silhouette per preset.
+    // Stylized shaded portrait silhouette per preset.
     let _ = username;
     let c = rect.center();
     let w = rect.width();
     let h = rect.height();
-    let dark = Color32::from_rgba_unmultiplied(12, 14, 20, 220);
-    let light = Color32::from_rgba_unmultiplied(245, 247, 252, 235);
-    let eye_r = (w * 0.055).clamp(1.6, 5.0);
+    let dark = Color32::from_rgba_unmultiplied(12, 14, 22, 232);
+    let light = Color32::from_rgba_unmultiplied(248, 250, 255, 245);
+    let eye_r = (w * 0.052).clamp(1.6, 5.0);
 
-    // Shoulders / bust (inset rounded pill so it never clips rounded or circular avatar corners)
-    let bust_r = ((w * 0.11).clamp(2.0, 20.0)).round() as u8;
-    painter.rect_filled(
-        Rect::from_center_size(
-            Pos2::new(c.x, rect.bottom() - h * 0.14),
-            Vec2::new(w * 0.48, h * 0.22),
-        ),
-        CornerRadius::same(bust_r),
-        Color32::from_rgba_unmultiplied(18, 20, 28, 175),
+    // Soft radial ambient glow behind the character.
+    painter.circle_filled(
+        Pos2::new(c.x, c.y - h * 0.08),
+        w * 0.44,
+        Color32::from_white_alpha(26),
     );
-    // Head
-    let head_center = Pos2::new(c.x, c.y - h * 0.04);
-    let head_r = w * 0.24;
+    painter.circle_filled(
+        Pos2::new(c.x - w * 0.14, c.y - h * 0.22),
+        w * 0.24,
+        Color32::from_white_alpha(18),
+    );
+
+    // Grounded curved shoulder silhouette with soft rim highlight.
+    let shoulder_center = Pos2::new(c.x, rect.bottom() + h * 0.06);
+    painter.add(egui::Shape::ellipse_filled(
+        shoulder_center,
+        Vec2::new(w * 0.42, h * 0.28),
+        Color32::from_rgba_unmultiplied(14, 16, 26, 205),
+    ));
+    painter.add(egui::Shape::ellipse_stroke(
+        shoulder_center,
+        Vec2::new(w * 0.42, h * 0.28),
+        Stroke::new(1.0, Color32::from_white_alpha(38)),
+    ));
+
+    // Soft drop shadow + head sphere with subtle top-left specular shading.
+    let head_center = Pos2::new(c.x, c.y - h * 0.05);
+    let head_r = w * 0.235;
+    painter.circle_filled(
+        Pos2::new(head_center.x, head_center.y + head_r * 0.16),
+        head_r * 1.02,
+        Color32::from_black_alpha(68),
+    );
     painter.circle_filled(head_center, head_r, light);
+    painter.circle_filled(
+        Pos2::new(head_center.x - head_r * 0.26, head_center.y - head_r * 0.28),
+        head_r * 0.46,
+        Color32::from_white_alpha(48),
+    );
+    painter.circle_stroke(
+        head_center,
+        head_r,
+        Stroke::new(1.0, Color32::from_white_alpha(90)),
+    );
 
     match preset_idx {
         0 => {
-            // Masked Hero: domino mask + glowing eyes
+            // Masked Hero: crimson scarf collar + contoured domino mask + glowing eyes
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(c.x, rect.bottom() - h * 0.14),
+                    Vec2::new(w * 0.34, h * 0.11),
+                ),
+                CornerRadius::same(6),
+                Color32::from_rgb(200, 32, 58),
+            );
             let mask = Rect::from_center_size(
                 Pos2::new(head_center.x, head_center.y - h * 0.01),
-                Vec2::new(head_r * 1.85, head_r * 0.65),
+                Vec2::new(head_r * 1.92, head_r * 0.68),
             );
-            painter.rect_filled(mask, CornerRadius::same(4), dark);
-            painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.38, head_center.y),
-                eye_r,
-                Color32::WHITE,
+            painter.rect_filled(mask, CornerRadius::same(7), dark);
+            painter.rect_stroke(
+                mask,
+                CornerRadius::same(7),
+                Stroke::new(1.0, Color32::from_white_alpha(45)),
+                egui::StrokeKind::Inside,
             );
-            painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.38, head_center.y),
-                eye_r,
-                Color32::WHITE,
-            );
+            for dx in [-0.38_f32, 0.38_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y);
+                painter.circle_filled(
+                    eye,
+                    eye_r * 1.55,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+                );
+                painter.circle_filled(eye, eye_r, Color32::WHITE);
+            }
         }
         1 => {
-            // Cyber Visor: neon visor bar
+            // Cyber Visor: neon visor with sheen + side ear pods + tech collar
+            for dx in [-1.06_f32, 1.06_f32] {
+                painter.rect_filled(
+                    Rect::from_center_size(
+                        Pos2::new(head_center.x + head_r * dx, head_center.y - h * 0.02),
+                        Vec2::new(head_r * 0.28, head_r * 0.62),
+                    ),
+                    CornerRadius::same(4),
+                    dark,
+                );
+            }
             let visor = Rect::from_center_size(
                 Pos2::new(head_center.x, head_center.y - h * 0.02),
-                Vec2::new(head_r * 1.9, head_r * 0.56),
+                Vec2::new(head_r * 1.96, head_r * 0.56),
             );
-            painter.rect_filled(visor, CornerRadius::same(3), Color32::from_rgb(0, 235, 255));
+            painter.rect_filled(visor, CornerRadius::same(5), Color32::from_rgb(0, 210, 255));
+            let shine = Rect::from_min_max(
+                Pos2::new(visor.left() + 3.0, visor.top() + 2.0),
+                Pos2::new(visor.right() - 3.0, visor.center().y),
+            );
+            painter.rect_filled(shine, CornerRadius::same(3), Color32::from_white_alpha(95));
             painter.rect_stroke(
                 visor,
-                CornerRadius::same(3),
+                CornerRadius::same(5),
                 Stroke::new(1.5, dark),
                 egui::StrokeKind::Outside,
             );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - w * 0.18, rect.bottom() - h * 0.14),
+                    Pos2::new(c.x + w * 0.18, rect.bottom() - h * 0.14),
+                ],
+                Stroke::new(2.0, Color32::from_rgb(0, 235, 255)),
+            );
         }
         2 => {
-            // Mecha Bot: antenna + rectangular visor eyes
+            // Mecha Bot: glowing antenna + ear bolts + dark glass LED visor
             painter.line_segment(
                 [
                     Pos2::new(head_center.x, head_center.y - head_r),
                     Pos2::new(head_center.x, head_center.y - head_r - h * 0.14),
                 ],
-                Stroke::new(2.0, light),
+                Stroke::new(2.2, light),
+            );
+            let tip = Pos2::new(head_center.x, head_center.y - head_r - h * 0.15);
+            painter.circle_filled(
+                tip,
+                (w * 0.09).clamp(3.0, 9.0),
+                Color32::from_rgba_unmultiplied(100, 225, 255, 70),
             );
             painter.circle_filled(
-                Pos2::new(head_center.x, head_center.y - head_r - h * 0.15),
-                (w * 0.045).clamp(1.5, 4.0),
-                Color32::from_rgb(120, 230, 255),
+                tip,
+                (w * 0.048).clamp(1.8, 4.5),
+                Color32::from_rgb(130, 240, 255),
             );
+            for dx in [-1.04_f32, 1.04_f32] {
+                painter.circle_filled(
+                    Pos2::new(head_center.x + head_r * dx, head_center.y),
+                    (w * 0.055).clamp(2.0, 5.5),
+                    Color32::from_rgb(148, 163, 184),
+                );
+            }
             let eyes_bg =
-                Rect::from_center_size(head_center, Vec2::new(head_r * 1.5, head_r * 0.68));
-            painter.rect_filled(eyes_bg, CornerRadius::same(3), dark);
-            painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.32, head_center.y),
-                eye_r,
-                Color32::from_rgb(100, 225, 255),
-            );
-            painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.32, head_center.y),
-                eye_r,
-                Color32::from_rgb(100, 225, 255),
-            );
+                Rect::from_center_size(head_center, Vec2::new(head_r * 1.56, head_r * 0.7));
+            painter.rect_filled(eyes_bg, CornerRadius::same(5), dark);
+            for dx in [-0.34_f32, 0.34_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y);
+                painter.circle_filled(
+                    eye,
+                    eye_r * 1.45,
+                    Color32::from_rgba_unmultiplied(100, 225, 255, 65),
+                );
+                painter.circle_filled(eye, eye_r, Color32::from_rgb(120, 238, 255));
+                painter.circle_filled(
+                    Pos2::new(eye.x - eye_r * 0.3, eye.y - eye_r * 0.3),
+                    eye_r * 0.32,
+                    Color32::WHITE,
+                );
+            }
         }
         3 => {
-            // Ranger: hood + eyes
+            // Ranger: layered emerald hood + gold clasp + glowing mint eyes
             painter.circle_filled(
                 Pos2::new(head_center.x, head_center.y - h * 0.03),
-                head_r * 1.15,
-                Color32::from_rgb(12, 80, 52),
+                head_r * 1.18,
+                Color32::from_rgb(10, 74, 48),
             );
-            painter.circle_filled(head_center, head_r * 0.85, dark);
+            painter.circle_stroke(
+                Pos2::new(head_center.x, head_center.y - h * 0.03),
+                head_r * 1.18,
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(110, 231, 183, 95)),
+            );
+            painter.circle_filled(head_center, head_r * 0.84, dark);
             painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.3, head_center.y),
-                eye_r,
-                Color32::from_rgb(140, 255, 180),
+                Pos2::new(c.x, rect.bottom() - h * 0.14),
+                (w * 0.05).clamp(2.0, 4.5),
+                Color32::from_rgb(250, 204, 21),
             );
-            painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.3, head_center.y),
-                eye_r,
-                Color32::from_rgb(140, 255, 180),
-            );
+            for dx in [-0.31_f32, 0.31_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y);
+                painter.circle_filled(
+                    eye,
+                    eye_r * 1.45,
+                    Color32::from_rgba_unmultiplied(140, 255, 180, 60),
+                );
+                painter.circle_filled(eye, eye_r, Color32::from_rgb(155, 255, 195));
+            }
         }
         4 => {
-            // Ace Pilot: aviator goggles on forehead
+            // Ace Pilot: leather strap + brass aviator goggles with blue lenses + warm scarf
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(c.x, rect.bottom() - h * 0.14),
+                    Vec2::new(w * 0.36, h * 0.1),
+                ),
+                CornerRadius::same(5),
+                Color32::from_rgb(180, 83, 9),
+            );
             let goggle_y = head_center.y - head_r * 0.32;
-            painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.38, goggle_y),
-                head_r * 0.36,
-                Color32::from_rgb(255, 210, 90),
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(head_center.x, goggle_y),
+                    Vec2::new(head_r * 2.04, head_r * 0.24),
+                ),
+                CornerRadius::same(2),
+                Color32::from_rgb(120, 53, 15),
             );
-            painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.38, goggle_y),
-                head_r * 0.36,
-                Color32::from_rgb(255, 210, 90),
-            );
-            painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.32, head_center.y + head_r * 0.2),
-                eye_r * 0.85,
-                dark,
-            );
-            painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.32, head_center.y + head_r * 0.2),
-                eye_r * 0.85,
-                dark,
-            );
+            for dx in [-0.38_f32, 0.38_f32] {
+                let lens = Pos2::new(head_center.x + head_r * dx, goggle_y);
+                painter.circle_filled(lens, head_r * 0.38, Color32::from_rgb(245, 188, 66));
+                painter.circle_filled(lens, head_r * 0.27, Color32::from_rgb(56, 189, 248));
+                painter.circle_filled(
+                    Pos2::new(lens.x - head_r * 0.08, lens.y - head_r * 0.09),
+                    head_r * 0.09,
+                    Color32::from_white_alpha(180),
+                );
+            }
+            for dx in [-0.32_f32, 0.32_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y + head_r * 0.22);
+                painter.circle_filled(eye, eye_r * 0.88, dark);
+                painter.circle_filled(
+                    Pos2::new(eye.x - eye_r * 0.25, eye.y - eye_r * 0.25),
+                    eye_r * 0.28,
+                    Color32::WHITE,
+                );
+            }
         }
         5 => {
-            // Sorcerer: pointed hat
+            // Sorcerer: pointed hat with gold band & star emblem + amber eyes
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    Pos2::new(head_center.x, head_center.y - head_r * 1.9),
-                    Pos2::new(head_center.x - head_r * 1.1, head_center.y - head_r * 0.55),
-                    Pos2::new(head_center.x + head_r * 1.1, head_center.y - head_r * 0.55),
+                    Pos2::new(head_center.x, head_center.y - head_r * 1.92),
+                    Pos2::new(head_center.x - head_r * 1.05, head_center.y - head_r * 0.56),
+                    Pos2::new(head_center.x + head_r * 1.05, head_center.y - head_r * 0.56),
                 ],
-                dark,
-                Stroke::NONE,
+                Color32::from_rgb(30, 27, 75),
+                Stroke::new(1.0, Color32::from_white_alpha(40)),
             ));
-            painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.3, head_center.y + head_r * 0.08),
-                eye_r * 0.9,
-                dark,
+            painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new(head_center.x, head_center.y - head_r * 0.56),
+                    Vec2::new(head_r * 2.25, head_r * 0.22),
+                ),
+                CornerRadius::same(4),
+                Color32::from_rgb(245, 190, 56),
             );
             painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.3, head_center.y + head_r * 0.08),
-                eye_r * 0.9,
-                dark,
+                Pos2::new(head_center.x, head_center.y - head_r * 1.15),
+                (w * 0.042).clamp(1.6, 3.8),
+                Color32::from_rgb(253, 224, 71),
             );
+            for dx in [-0.30_f32, 0.30_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y + head_r * 0.1);
+                painter.circle_filled(eye, eye_r * 0.9, Color32::from_rgb(251, 191, 36));
+                painter.circle_filled(eye, eye_r * 0.42, dark);
+            }
         }
         6 => {
-            // Detective: fedora brim + sunglasses
+            // Detective: fedora with burgundy band + glossy sunglasses + trench collar
             painter.rect_filled(
                 Rect::from_center_size(
                     Pos2::new(head_center.x, head_center.y - head_r * 0.72),
-                    Vec2::new(head_r * 2.3, head_r * 0.34),
+                    Vec2::new(head_r * 2.34, head_r * 0.32),
                 ),
-                CornerRadius::same(2),
-                dark,
+                CornerRadius::same(4),
+                Color32::from_rgb(24, 24, 32),
             );
             painter.rect_filled(
                 Rect::from_center_size(
-                    Pos2::new(head_center.x, head_center.y - head_r * 1.05),
-                    Vec2::new(head_r * 1.35, head_r * 0.55),
+                    Pos2::new(head_center.x, head_center.y - head_r * 1.06),
+                    Vec2::new(head_r * 1.38, head_r * 0.56),
                 ),
-                CornerRadius::same(3),
-                dark,
+                CornerRadius::same(4),
+                Color32::from_rgb(30, 30, 42),
             );
             painter.rect_filled(
                 Rect::from_center_size(
-                    Pos2::new(head_center.x - head_r * 0.34, head_center.y),
-                    Vec2::new(head_r * 0.56, head_r * 0.36),
+                    Pos2::new(head_center.x, head_center.y - head_r * 0.84),
+                    Vec2::new(head_r * 1.38, head_r * 0.14),
                 ),
-                CornerRadius::same(2),
-                dark,
+                CornerRadius::same(1),
+                Color32::from_rgb(159, 18, 57),
             );
-            painter.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(head_center.x + head_r * 0.34, head_center.y),
-                    Vec2::new(head_r * 0.56, head_r * 0.36),
-                ),
-                CornerRadius::same(2),
-                dark,
+            for dx in [-0.36_f32, 0.36_f32] {
+                let glass = Rect::from_center_size(
+                    Pos2::new(head_center.x + head_r * dx, head_center.y),
+                    Vec2::new(head_r * 0.62, head_r * 0.38),
+                );
+                painter.rect_filled(glass, CornerRadius::same(4), dark);
+                painter.line_segment(
+                    [
+                        Pos2::new(glass.left() + 2.0, glass.bottom() - 2.0),
+                        Pos2::new(glass.center().x, glass.top() + 2.0),
+                    ],
+                    Stroke::new(1.2, Color32::from_white_alpha(95)),
+                );
+            }
+            painter.line_segment(
+                [
+                    Pos2::new(head_center.x - head_r * 0.08, head_center.y - head_r * 0.08),
+                    Pos2::new(head_center.x + head_r * 0.08, head_center.y - head_r * 0.08),
+                ],
+                Stroke::new(1.6, dark),
             );
         }
         _ => {
-            // Royalty: golden crown
-            let crown_y = head_center.y - head_r * 0.85;
+            // Royalty: sculpted golden crown with ruby/sapphire jewels + velvet collar
+            let crown_y = head_center.y - head_r * 0.82;
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    Pos2::new(head_center.x - head_r * 0.75, crown_y),
-                    Pos2::new(head_center.x - head_r * 0.8, crown_y - head_r * 0.65),
-                    Pos2::new(head_center.x - head_r * 0.3, crown_y - head_r * 0.25),
-                    Pos2::new(head_center.x, crown_y - head_r * 0.78),
-                    Pos2::new(head_center.x + head_r * 0.3, crown_y - head_r * 0.25),
-                    Pos2::new(head_center.x + head_r * 0.8, crown_y - head_r * 0.65),
-                    Pos2::new(head_center.x + head_r * 0.75, crown_y),
+                    Pos2::new(head_center.x - head_r * 0.78, crown_y),
+                    Pos2::new(head_center.x - head_r * 0.84, crown_y - head_r * 0.68),
+                    Pos2::new(head_center.x - head_r * 0.32, crown_y - head_r * 0.26),
+                    Pos2::new(head_center.x, crown_y - head_r * 0.82),
+                    Pos2::new(head_center.x + head_r * 0.32, crown_y - head_r * 0.26),
+                    Pos2::new(head_center.x + head_r * 0.84, crown_y - head_r * 0.68),
+                    Pos2::new(head_center.x + head_r * 0.78, crown_y),
                 ],
                 Color32::from_rgb(250, 204, 21),
-                Stroke::NONE,
+                Stroke::new(1.0, Color32::from_rgb(180, 120, 10)),
             ));
+            let jewel_r = (w * 0.032).clamp(1.2, 3.0);
             painter.circle_filled(
-                Pos2::new(head_center.x - head_r * 0.32, head_center.y),
-                eye_r * 0.9,
-                dark,
+                Pos2::new(head_center.x, crown_y - head_r * 0.22),
+                jewel_r,
+                Color32::from_rgb(225, 29, 72),
             );
             painter.circle_filled(
-                Pos2::new(head_center.x + head_r * 0.32, head_center.y),
-                eye_r * 0.9,
-                dark,
+                Pos2::new(head_center.x - head_r * 0.44, crown_y - head_r * 0.18),
+                jewel_r * 0.85,
+                Color32::from_rgb(14, 165, 233),
             );
+            painter.circle_filled(
+                Pos2::new(head_center.x + head_r * 0.44, crown_y - head_r * 0.18),
+                jewel_r * 0.85,
+                Color32::from_rgb(14, 165, 233),
+            );
+            for dx in [-0.32_f32, 0.32_f32] {
+                let eye = Pos2::new(head_center.x + head_r * dx, head_center.y);
+                painter.circle_filled(eye, eye_r * 0.9, dark);
+                painter.circle_filled(
+                    Pos2::new(eye.x - eye_r * 0.25, eye.y - eye_r * 0.25),
+                    eye_r * 0.28,
+                    Color32::WHITE,
+                );
+            }
         }
     }
     painter.rect_stroke(

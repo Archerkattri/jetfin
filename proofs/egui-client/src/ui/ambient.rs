@@ -153,14 +153,14 @@ impl AmbientBackdrop {
                         190,
                         39,
                         70,
-                        (warm * if light { 23.0 } else { 63.0 }) as u8,
+                        (warm * if light { 34.0 } else { 63.0 }) as u8,
                     )
                 } else {
                     Color32::from_rgba_unmultiplied(
                         105,
                         83,
                         162,
-                        (cool * if light { 30.0 } else { 56.0 }) as u8,
+                        (cool * if light { 42.0 } else { 56.0 }) as u8,
                     )
                 };
                 mesh.colored_vertex(
@@ -193,14 +193,14 @@ fn paint_scrim(painter: &egui::Painter, rect: Rect, palette: Palette) {
             palette.background.r(),
             palette.background.g(),
             palette.background.b(),
-            175,
+            140,
         )
     } else {
         Color32::from_black_alpha(205)
     };
     let clear = Color32::TRANSPARENT;
     let left_ratio = if is_light { 0.52 } else { 0.72 };
-    let bottom_start = if is_light { 0.58 } else { 0.28 };
+    let bottom_start = if is_light { 0.64 } else { 0.28 };
     gradient_quad(
         painter,
         Rect::from_min_max(

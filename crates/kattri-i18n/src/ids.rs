@@ -472,7 +472,6 @@ pub const UPDATE_BUTTON_ROLL_BACK: &str = "update.button.roll_back";
 pub const RELEASE_CHECK_BUTTON: &str = "release_check.button.check";
 pub const RELEASE_CHECK_OFFICIAL_LINK: &str = "release_check.link.official";
 pub const RELEASE_CHECK_DOWNLOAD_LINK: &str = "release_check.link.download";
-pub const RELEASE_CHECK_HELP: &str = "release_check.help.informational";
 pub const RELEASE_CHECK_CURRENT: &str = "release_check.status.current";
 pub const RELEASE_CHECK_NEWER: &str = "release_check.status.newer";
 pub const RELEASE_CHECK_ERROR: &str = "release_check.status.error";
@@ -483,7 +482,6 @@ pub const RELEASE_CHECK_ERROR_TOO_LARGE: &str = "release_check.error.too_large";
 pub const RELEASE_CHECK_ERROR_INVALID: &str = "release_check.error.invalid";
 pub const UPDATE_HEADING_TITLE: &str = "update.heading.title";
 pub const UPDATE_HELP_NO_DOWNLOAD: &str = "update.help.no_download";
-pub const UPDATE_INSTALL_UNAVAILABLE: &str = "update.install.unavailable";
 pub const UPDATE_FIELD_ENVELOPE: &str = "update.field.envelope";
 pub const UPDATE_FIELD_STAGED: &str = "update.field.staged";
 pub const UPDATE_FIELD_STORE_DIR: &str = "update.field.store_dir";
@@ -615,8 +613,6 @@ pub const SETTINGS_DIAGNOSTICS_LOG_HELP: &str = "settings.diagnostics.log_help";
 pub const SETTINGS_BUTTON_SIGN_OUT: &str = "settings.button.sign_out";
 pub const SETTINGS_VALUE_NOT_SIGNED_IN: &str = "settings.value.not_signed_in";
 pub const SETTINGS_BUTTON_RETURN_TO_SIGN_IN: &str = "settings.button.return_to_sign_in";
-pub const SETTINGS_ABOUT_READ_ONLY: &str = "settings.about.read_only";
-pub const SETTINGS_ABOUT_CURRENT_SCOPE: &str = "settings.about.current_scope";
 pub const PARENTAL_ERROR_PIN_MISMATCH: &str = "parental.error.pin_mismatch";
 pub const PARENTAL_ERROR_PIN_LENGTH: &str = "parental.error.pin_length";
 pub const PARENTAL_HEADING_TITLE: &str = "parental.heading.title";
@@ -643,7 +639,6 @@ pub const PARENTAL_RATING_LIMIT: &str = "parental.rating.limit";
 pub const PARENTAL_RATING_HIGHEST: &str = "parental.rating.highest";
 pub const PARENTAL_RATING_HELP: &str = "parental.rating.help";
 pub const PARENTAL_ERROR_FOLDER: &str = "parental.error.folder";
-pub const SETTINGS_SCOPE_TEXT: &str = "settings.scope.text";
 pub const SETTINGS_LABEL_ADDRESS: &str = "settings.label.address";
 pub const SETTINGS_SERVER_TLS_HEADING: &str = "settings.server.tls_heading";
 pub const SETTINGS_SERVER_CUSTOM_CA: &str = "settings.server.custom_ca";
@@ -1672,7 +1667,6 @@ pub const ALL: &[&str] = &[
     RELEASE_CHECK_BUTTON,
     RELEASE_CHECK_OFFICIAL_LINK,
     RELEASE_CHECK_DOWNLOAD_LINK,
-    RELEASE_CHECK_HELP,
     RELEASE_CHECK_CURRENT,
     RELEASE_CHECK_NEWER,
     RELEASE_CHECK_ERROR,
@@ -1683,7 +1677,6 @@ pub const ALL: &[&str] = &[
     RELEASE_CHECK_ERROR_INVALID,
     UPDATE_HEADING_TITLE,
     UPDATE_HELP_NO_DOWNLOAD,
-    UPDATE_INSTALL_UNAVAILABLE,
     UPDATE_FIELD_ENVELOPE,
     UPDATE_FIELD_STAGED,
     UPDATE_FIELD_STORE_DIR,
@@ -1807,8 +1800,6 @@ pub const ALL: &[&str] = &[
     SETTINGS_BUTTON_SIGN_OUT,
     SETTINGS_VALUE_NOT_SIGNED_IN,
     SETTINGS_BUTTON_RETURN_TO_SIGN_IN,
-    SETTINGS_ABOUT_READ_ONLY,
-    SETTINGS_ABOUT_CURRENT_SCOPE,
     PARENTAL_ERROR_PIN_MISMATCH,
     PARENTAL_ERROR_PIN_LENGTH,
     PARENTAL_HEADING_TITLE,
@@ -1835,7 +1826,6 @@ pub const ALL: &[&str] = &[
     PARENTAL_RATING_HIGHEST,
     PARENTAL_RATING_HELP,
     PARENTAL_ERROR_FOLDER,
-    SETTINGS_SCOPE_TEXT,
     SETTINGS_LABEL_ADDRESS,
     SETTINGS_SERVER_TLS_HEADING,
     SETTINGS_SERVER_CUSTOM_CA,

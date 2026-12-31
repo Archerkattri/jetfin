@@ -93,6 +93,18 @@ fn fixture(ctx: &Context, dir: &Path, shot: &str) -> KattriApp {
         "series" => "Series",
         _ => "Movie",
     };
+    if shot == "requests" {
+        use crate::ui::media_requests::{MediaRequestsState, ServiceConfig};
+        app.requests = MediaRequestsState::with_services(ServiceConfig::new(true, true, true));
+        let backdrop = image::open(dir.join("wide.png")).unwrap().into_rgba8();
+        app.requests.store_artwork(
+            ctx,
+            "seerr:hero:Movie:1".into(),
+            backdrop.width() as usize,
+            backdrop.height() as usize,
+            backdrop.into_raw(),
+        );
+    }
     let mut dtos = Vec::new();
     let first = match shot {
         "series" => 7,
@@ -123,8 +135,35 @@ fn fixture(ctx: &Context, dir: &Path, shot: &str) -> KattriApp {
         })).unwrap();
         let mut item = MediaItem::poster_from_api(dto.clone());
         item.artwork_texture = Some(texture(ctx, name, &tile));
+        if shot == "requests" {
+            app.requests.store_artwork(
+                ctx,
+                format!("seerr:poster:Movie:{}", i + 1),
+                tile.width() as usize,
+                tile.height() as usize,
+                tile.into_raw(),
+            );
+        }
         app.items.push(item);
         dtos.push(dto);
+    }
+    if shot == "requests" {
+        // Prime the normal load key so subsequent frames retain the offline response.
+        app.load_requests_tab();
+        app.requests.set_discover(
+            dtos.iter()
+                .enumerate()
+                .map(|(i, dto)| jellyfin_api::seerr::SeerrSearchResult {
+                    id: i as i64 + 1,
+                    title: Some(names[i].into()),
+                    media_type: Some("movie".into()),
+                    overview: dto.overview.clone(),
+                    vote_average: Some(8.6),
+                    release_date: Some(format!("{}-01-01", 2026 - i % 6)),
+                    ..Default::default()
+                })
+                .collect(),
+        );
     }
     app.total_record_count = Some(names.len() as u32);
     app.browse.catalog_loaded = true;
@@ -167,7 +206,6 @@ fn fixture(ctx: &Context, dir: &Path, shot: &str) -> KattriApp {
     for dto in &dtos {
         app.home_hero_backdrops.insert(dto.id.clone(), wide.clone());
     }
-    app.home_hero_backdrop = Some((dtos[0].id.clone(), wide.clone()));
     if shot == "detail" {
         app.browse.details.selected_item_id = Some(dtos[0].id.clone());
         app.browse.details.selected_details = Some(dtos[0].clone());
@@ -301,8 +339,21 @@ mod film_draw;
 fn export_film_layers() {
     let dir =
         std::env::var_os("JETFIN_FILM").expect("set JETFIN_FILM to a disposable film workspace");
-    let scenes=std::env::var("JETFIN_SCENES").unwrap_or_else(|_|"connect home movies series detail search music pick roll kids live sync devices downloads requests general audio playback subtitles video input warm light".to_owned());
+    let scenes=std::env::var("JETFIN_SCENES").unwrap_or_else(|_|"connect home movies series detail search music dice pick roll kids live sync devices downloads requests general audio playback subtitles video input warm light".to_owned());
     for shot in scenes.split_whitespace() {
+        if shot == "dice" {
+            for pose in 0..9 {
+                let ctx = Context::default();
+                film_draw::export(Path::new(&dir), &format!("dice-{pose}"), &ctx, |ui| {
+                    let rect = egui::Rect::from_center_size(
+                        egui::pos2(640., 360.),
+                        egui::vec2(480., 270.),
+                    );
+                    home::paint_paper_dice(ui.painter(), rect, pose);
+                });
+            }
+            continue;
+        }
         let ctx = Context::default();
         let mut app = fixture(&ctx, Path::new(&dir), shot);
         film_draw::export(Path::new(&dir), shot, &ctx, |ui| {

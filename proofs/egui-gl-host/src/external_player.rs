@@ -139,8 +139,12 @@ fn configure_player_environment(
     command.envs(custom_player_environment(kind, resume_ticks, ipc_address));
 }
 
-fn known_install_locations() -> Vec<PathBuf> {
+fn known_install_locations(kind: PlayerKind) -> Vec<PathBuf> {
     let mut locations = Vec::new();
+    // The resolver trusts every fallback. Never pass mpv IPC arguments to VLC.
+    if kind != PlayerKind::Vlc {
+        return locations;
+    }
     if cfg!(windows) {
         for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(root) = std::env::var_os(variable) {
@@ -322,7 +326,7 @@ impl ExternalPlayback {
             IpcSupport::Unsupported => None,
         };
         let path = std::env::var_os("PATH");
-        let locations = known_install_locations();
+        let locations = known_install_locations(kind);
         let search = ExecutableSearch {
             path: path.as_deref(),
             extra_candidates: &locations,
@@ -489,6 +493,19 @@ impl Drop for ExternalPlayback {
 mod tests {
     use super::*;
     use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn player_fallbacks_are_specific_to_the_selected_program() {
+        for kind in [PlayerKind::Mpv, PlayerKind::Vlc, PlayerKind::Custom] {
+            for path in known_install_locations(kind) {
+                assert_eq!(kind, PlayerKind::Vlc);
+                assert!(matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("vlc.exe" | "VLC")
+                ));
+            }
+        }
+    }
 
     fn test_address(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

@@ -208,7 +208,7 @@ pub fn show(
             &mut response,
             colors,
         );
-    } else {
+    } else if !input.playlists.is_empty() {
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(ui_text(ids::PLAYLISTS_EMPTY_CHOOSE))

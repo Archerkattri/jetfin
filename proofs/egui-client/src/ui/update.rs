@@ -196,8 +196,24 @@ pub(crate) fn status_line(status: &UpdateStatus) -> Option<String> {
     Some(line)
 }
 
+/// Windows Installer rejects a lower ProductVersion. Keep the download link
+/// available without closing the app for an install that cannot succeed.
+pub(super) fn install_action(version: &str, running: &str, url: &str) -> Option<&'static str> {
+    if url.ends_with(".zip") {
+        Some("Download and open ZIP")
+    } else if cfg!(windows) && crate::worker::release_check::is_channel_switch(version, running) {
+        None
+    } else {
+        Some("Update now")
+    }
+}
+
 /// Draw the GitHub Releases check/install controls, last update result, and rollback button.
 pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
+    show_for_version(ui, app, colors, env!("CARGO_PKG_VERSION"));
+}
+
+fn show_for_version(ui: &mut Ui, app: &mut KattriApp, colors: Palette, running: &str) {
     let installing = matches!(
         app.update.release_install,
         ReleaseInstallStatus::Installing { .. }
@@ -211,12 +227,6 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     {
         app.check_releases();
     }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(ui_text(ids::RELEASE_CHECK_HELP))
-            .size(12.0)
-            .color(colors.muted),
-    );
     let mut install_clicked = false;
     match &app.update.release_check {
         ReleaseCheckStatus::Idle => {}
@@ -226,13 +236,18 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         }
         ReleaseCheckStatus::Current { version } => {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(ui_text_args(
-                    ids::RELEASE_CHECK_CURRENT,
-                    &[("version", version)],
-                ))
-                .color(colors.text),
-            );
+            let text = if running != version.as_str() {
+                format!(
+                    "Running {running} (latest {} release: {version}).",
+                    match app.settings.settings().updates.channel {
+                        kattri_settings::UpdateChannel::Stable => "stable",
+                        kattri_settings::UpdateChannel::Nightly => "nightly",
+                    }
+                )
+            } else {
+                ui_text_args(ids::RELEASE_CHECK_CURRENT, &[("version", version)])
+            };
+            ui.label(RichText::new(text).color(colors.text));
             ui.hyperlink_to(
                 ui_text(ids::RELEASE_CHECK_OFFICIAL_LINK),
                 crate::worker::release_check::RELEASE_PAGE_URL,
@@ -244,19 +259,35 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             sha256_url,
         } => {
             ui.add_space(4.0);
-            let message_id = if crate::worker::release_check::is_prerelease_version(version) {
-                ids::RELEASE_CHECK_NEWER_PRERELEASE
-            } else {
-                ids::RELEASE_CHECK_NEWER
-            };
-            ui.label(
-                RichText::new(ui_text_args(message_id, &[("version", version)])).color(colors.text),
+            let switching = crate::worker::release_check::is_channel_switch(version, running);
+            let action = install_action(
+                version,
+                running,
+                download_url.as_deref().unwrap_or_default(),
             );
+            let message = if action.is_none() {
+                format!(
+                    "Stable {version} is older than this nightly. Download the installer first, then uninstall the nightly in Windows Settings before installing Stable. Back up your profiles before switching."
+                )
+            } else if switching {
+                format!(
+                    "Stable {version} is older than this nightly. Back up your profiles before switching."
+                )
+            } else {
+                let message_id = if crate::worker::release_check::is_prerelease_version(version) {
+                    ids::RELEASE_CHECK_NEWER_PRERELEASE
+                } else {
+                    ids::RELEASE_CHECK_NEWER
+                };
+                ui_text_args(message_id, &[("version", version)]).to_owned()
+            };
+            ui.label(RichText::new(message).color(colors.text));
             ui.horizontal(|ui| {
-                if download_url.is_some()
+                if let Some(action) = action
+                    && download_url.is_some()
                     && sha256_url.is_some()
                     && !installing
-                    && ui.button("Update now").clicked()
+                    && ui.button(action).clicked()
                 {
                     install_clicked = true;
                 }
@@ -362,15 +393,9 @@ pub(crate) fn show(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
 pub(crate) fn show_install(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     let id = Id::unique(INSTALL_FORM_ID);
     if !Keyring::release().is_ok_and(|keyring| !keyring.is_empty()) {
-        show(ui, app, colors);
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(ui_text(ids::UPDATE_INSTALL_UNAVAILABLE))
-                .size(12.0)
-                .color(colors.muted),
-        );
         return;
     }
+    ui.add_space(8.0);
     let mut form: InstallForm = ui.data(|data| data.get_temp(id)).unwrap_or_default();
     ui.label(
         RichText::new(ui_text(ids::UPDATE_HELP_NO_DOWNLOAD))
@@ -404,8 +429,6 @@ pub(crate) fn show_install(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
     {
         install_from_form(app, &form);
     }
-    ui.add_space(8.0);
-    show(ui, app, colors);
     ui.data_mut(|data| data.insert_temp(id, form));
 }
 
@@ -674,17 +697,50 @@ mod tests {
     }
 
     #[test]
+    fn nightly_switch_respects_msi_downgrade_guard_and_labels_portable_downloads() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        for (version, extension, update_now) in [
+            ("1.0.15", "msi", !cfg!(windows)),
+            ("1.0.16", "msi", true),
+            ("1.0.17", "zip", false),
+        ] {
+            let url = format!("https://example.org/Jetfin-{version}.{extension}");
+            app.update.release_check = ReleaseCheckStatus::Newer {
+                version: version.into(),
+                sha256_url: Some(format!("{url}.sha256")),
+                download_url: Some(url),
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::show_for_version(
+                    ui,
+                    &mut app,
+                    palette_for(ThemePreset::JellyfinDark),
+                    "1.0.16-dev.4",
+                );
+            });
+            output.textures_delta.clear();
+            assert_eq!(has_button(&output, "Update now"), update_now);
+            assert_eq!(
+                has_button(&output, "Download and open ZIP"),
+                extension == "zip"
+            );
+        }
+    }
+
+    #[test]
     fn show_renders_check_button_and_gates_update_now_while_installing() {
         let context = egui::Context::default();
         let mut app = KattriApp::new_for_test(context.clone());
         app.update.release_check = ReleaseCheckStatus::Newer {
-            version: "1.0.15".to_owned(),
+            version: "2.0.0".to_owned(),
             download_url: Some(
-                "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi"
+                "https://github.com/Archerkattri/jetfin/releases/download/v2.0.0/Jetfin.msi"
                     .to_owned(),
             ),
             sha256_url: Some(
-                "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin.msi.sha256"
+                "https://github.com/Archerkattri/jetfin/releases/download/v2.0.0/Jetfin.msi.sha256"
                     .to_owned(),
             ),
         };
@@ -693,7 +749,7 @@ mod tests {
         assert!(has_button(&idle_out, "Update now"));
 
         app.update.release_install = ReleaseInstallStatus::Installing {
-            version: "1.0.15".to_owned(),
+            version: "2.0.0".to_owned(),
             stage: ReleaseInstallStage::Downloading {
                 downloaded_bytes: 24 * 1024 * 1024,
                 total_bytes: Some(48 * 1024 * 1024),

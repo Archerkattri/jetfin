@@ -1301,6 +1301,16 @@ fn every_read_command_has_a_bounded_intentional_key_and_all_slots_are_covered() 
             },
         ),
         (
+            PICKER_READ_KEY,
+            WorkerCommand::MediaRequests {
+                command: MediaRequestsCommand::LoadMovieReleases {
+                    request_id: 42,
+                    movie_id: 1,
+                    title: "Test".into(),
+                },
+            },
+        ),
+        (
             MEDIA_REQUESTS_READ_KEY,
             WorkerCommand::MediaRequests {
                 command: MediaRequestsCommand::LoadDiscover {
@@ -1388,7 +1398,22 @@ fn configuring_services_invalidates_media_request_reads() {
         state.reads.front().expect("newer ticket").ticket
     };
 
-    // Replacing the clients makes the newer read obsolete too.
+    for request_id in 4..12 {
+        queue
+            .send(WorkerCommand::MediaRequests {
+                command: MediaRequestsCommand::LoadMovieReleases {
+                    request_id,
+                    movie_id: 1,
+                    title: "Test".into(),
+                },
+            })
+            .unwrap();
+        assert!(queue.current(second));
+        assert_eq!(queue.state.lock().unwrap().reads.len(), 2);
+    }
+    let picker = queue.state.lock().unwrap().reads.back().unwrap().ticket;
+    assert_eq!(picker.key, Some(PICKER_READ_KEY));
+    // Replacing the clients makes both outstanding reads obsolete.
     queue
         .send(WorkerCommand::ConfigureMediaRequests {
             request_id: 3,
@@ -1396,6 +1421,7 @@ fn configuring_services_invalidates_media_request_reads() {
         })
         .expect("queue configuration");
     assert!(!queue.current(second));
+    assert!(!queue.current(picker));
     assert!(queue.state.lock().expect("queue lock").reads.is_empty());
 }
 
