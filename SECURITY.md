@@ -4,8 +4,11 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.0.15` (latest release) | Yes |
+| `1.0.15` (latest published stable) | Yes |
+| `1.0.16` (release candidate) | Not yet published &mdash; pending QA |
 | `< 1.0.15` | No &mdash; please upgrade |
+
+`1.0.16-dev.3` remains the latest published Dev / Nightly pre-release.
 
 ## Reporting a Vulnerability
 

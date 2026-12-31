@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective date: December 26, 2026
+Effective date: December 31, 2026
 
 Jetfin is an open-source, self-hosted media client for Jellyfin (`GPL-3.0-only`). Jetfin has **no developer-operated backend**, **no analytics**, **no telemetry**, **no crash reporting service**, and **no advertising SDKs**.
 
@@ -24,7 +24,7 @@ If you explicitly start playback of a magnet URI or torrent stream, the embedded
 ## On-Device Storage & Credentials
 - **Desktop Credentials:** On Windows (Credential Manager), macOS (Keychain), and Linux (Secret Service), session tokens are stored in the operating system's credential store. If no OS credential store is available, tokens remain in memory only; Jetfin never falls back to plaintext token files.
 - **Android TV Preview:** Session tokens are currently kept in memory only and cleared when the app restarts.
-- **Settings, Caches & Downloads:** Application settings, artwork caches, optional offline downloads, and redacted logs are stored locally inside private OS application directories (for example, `~/Library/Application Support/org.Jellyfin.Kattri` and `~/Library/Caches/org.Jellyfin.Kattri` on macOS, private app storage on Android, and standard XDG/AppData folders on Linux/Windows).
+- **Settings, Caches & Downloads:** Application settings, artwork caches, optional offline downloads, and redacted logs are stored locally inside private OS application directories (for example, `~/Library/Application Support/org.Jellyfin.Kattri` and `~/Library/Caches/org.Jellyfin.Kattri` on macOS in published 1.0.15; the 1.0.16 candidate uses `~/Library/Application Support/org.Jetfin.Jetfin` and `~/Library/Caches/org.Jetfin.Jetfin`; private app storage on Android; and standard XDG/AppData folders on Linux/Windows). On desktop, the 1.0.16 candidate copies existing settings, local configuration, and local data once from the legacy `Jellyfin Kattri` directories into the new Jetfin directories; legacy files stay in place, existing destination files are not overwritten, and caches are not copied. Android private storage is unchanged.
 - **No Secret Logging:** Passwords, access tokens, API keys, and upstream authenticated URLs are never intentionally written to settings files, download manifests, or logs.
 
 ## Your Controls

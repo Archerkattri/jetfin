@@ -4,6 +4,38 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.16 release candidate (December 31, 2026)
+
+The candidate is in testing. The latest published builds are Stable 1.0.15 and Dev / Nightly 1.0.16-dev.3.
+
+### Home and browsing
+
+- Roll the paper dice in Next Up to get a widescreen Surprise Me pick. Reduced motion reveals the pick immediately. A title that leaves the visible rows can no longer be played from an old pick.
+- Fit long hero titles to the available space. Limit retained hero artwork and failed requests to the current candidates.
+- Browse responsive poster grids in Requests & Manage. Expand seasons without hiding later shows, move between Calendar months, and filter releases by day. A refresh no longer cancels a simultaneous torrent lookup.
+- Use the keyboard to select a viewer and move between sign-in fields. Search results announce the media type once.
+
+### Playback
+
+- Resume short previews during the current session or choose Start over. Leaving playback restores the previous window placement and fullscreen state.
+- Search loaded subtitles for a line of dialogue and jump to its timestamp. Escape closes the active search or popup before leaving playback.
+- Recognize more intro and credits chapter names and use Credits media segments for the outro button.
+- Try opt-in interactive stories with [example subtitles](examples/interactive/Crossroads.srt). Anime Canon Mode skips episodes explicitly tagged as filler and retains mixed canon episodes.
+- Limit VLC installation fallbacks to VLC launches.
+
+### Settings and updates
+
+- Keep Settings navigation and the Normal / Advanced switch accessible while scrolling. Find updates under About, and advanced theme colors, diagnostics and TLS options in Advanced mode.
+- Reduce glare in the Light theme and improve dialog contrast, profile icons and empty screens.
+- Restore a saved Nightly channel that earlier builds placed under `[updates._unknown]`. Stable checks the latest stable release. Nightly selects the highest version among recent releases, including prereleases.
+- Show checksum, download and installer progress. On Windows, a switch to an older Stable MSI requires manual removal of the newer nightly. Portable ZIPs open for manual extraction.
+- Copy existing desktop settings and local data to the new Jetfin folders on first use, retaining the originals for older builds. Android storage stays unchanged.
+- Record the packaged Linux ARM64 executable in release validation. Nightly AppImages no longer direct external updates to the Stable channel.
+
+### Validation status
+
+The stable tag is pending packaged testing. Physical Fire TV operation, HDR and Dolby Vision output, and end-to-end offline downloads remain unvalidated. Android TV remains a preview.
+
 ## 1.0.15 - 2026-12-29 UTC ([release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15))
 
 ### Browsing and playback

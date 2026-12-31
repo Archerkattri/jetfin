@@ -18,20 +18,20 @@ CUTS = [
     (10, "movies", "Movies", "", None),
     (12, "series", "Series", "", None),
     (14, "search", "Find a title.", "Search your library", (257, 232, 494)),
-    (16, "pick", "Surprise me.", "Filter by genre or runtime", (640, 360, 645)),
-    (18.25, "roll", "Roll again.", "See what comes up next", (640, 360, 645)),
+    (16, "dice", "Surprise me.", "Roll the dice on Home", (640, 360, 478)),
+    (17.75, "roll", "Your pick.", "Filter by genre or runtime", (640, 360, 645)),
     (20, "detail", "", "", None),
     (
         21.75,
         "requests",
         "Request a title.",
         "Seerr, Radarr and Sonarr",
-        (349, 169, 663),
+        (530, 322, 1020),
     ),
-    (23.5, "downloads", "Take it offline.", "Manage downloads", (322, 284, 618)),
-    (25.5, "live", "On air.", "Tune in or record", (320, 253, 589)),
-    (27.5, "devices", "Play on TV.", "Control another session", (310, 274, 602)),
-    (29.5, "sync", "Watch together.", "Join a SyncPlay group", (332, 296, 642)),
+    (23.5, "downloads", "Downloads.", "Track transfers in one place", (355, 284, 693)),
+    (25.5, "live", "On air.", "Tune in or record", (320, 253, 580)),
+    (27.5, "devices", "Play on TV.", "Control another session", (390, 274, 776)),
+    (29.5, "sync", "Watch together.", "Join a SyncPlay group", (436, 296, 864)),
     (32, "cinema", "", "", None),
     (35.5, "cast", "", "", None),
     (38, "pip", "", "", None),
@@ -41,7 +41,7 @@ CUTS = [
     (47, "subtitles", "Make it legible.", "Subtitle styling", (738, 329, 811)),
     (49.5, "video", "Tune the picture.", "Video settings", (738, 329, 811)),
     (52, "input", "From the sofa.", "Keyboard and gamepad", (738, 329, 811)),
-    (54, "kids", "Kids Mode", "Limit titles by rating", (185, 131, 360)),
+    (54, "kids", "Kids Mode", "Limit titles by rating", (180, 116, 345)),
     (56, "warm", "Warm Dark", "", None),
     (57.5, "light", "Light", "", None),
     (59, "home", "", "", None),
@@ -95,12 +95,15 @@ WINDOWS = (
 BENCHMARKS = ("launch", "memory", "windows")
 SETTINGS = ("playback", "audio", "subtitles", "video", "input")
 PANEL_HEIGHTS = {
+    "dice": 560,
     "connect": 510,
-    "requests": 404,
-    "sync": 724,
-    "live": 716,
-    "kids": 327,
+    "requests": 565,
+    "sync": 690,
+    "devices": 555,
+    "live": 761,
+    "kids": 258,
     "music": 486,
+    "downloads": 688,
 }
 SETTINGS_HEIGHT = 506
 WHITE = 0xFFF9F8FA
@@ -214,13 +217,14 @@ def window(c, name, x, y, w, h, camera, alpha=1):
 def split(c, name, title, caption, cam, t, p):
     # Glide from the complete panel towards the native control in question.
     cx, cy, field = cam
-    hero = name in ("pick", "roll", "connect")
+    hero = name in ("dice", "roll", "connect")
     x = 820 if hero else 720
     width = 1000 if hero else 1100
     height = PANEL_HEIGHTS.get(name, 900 if hero else 720)
     if name in SETTINGS:
         x, width, height = 728, 1120, SETTINGS_HEIGHT
-    field *= 1.06 - 0.07 * ease(p * 1.5)
+    if name != "dice":
+        field *= 1.06 - 0.07 * ease(p * 1.5)
     if name in ("requests", "live", "devices", "downloads", "sync", "search"):
         # Preserve the full left margin while moving past the native top bar.
         cx = field / 2
@@ -240,7 +244,9 @@ def split(c, name, title, caption, cam, t, p):
         height / width * field * 0.5 + 2, min(718 - height / width * field * 0.5, cy)
     )
     cx = max(field * 0.5 + 2, min(1278 - field * 0.5, cx))
-    window(c, name, x + dx, 540 - height / 2, width, height, (cx, cy, field))
+    # Use the native nine cut-paper poses at the same cadence as Home.
+    shot = f"dice-{max(0, min(8, int((t - 0.6) * 12)))}" if name == "dice" else name
+    window(c, shot, x + dx, 540 - height / 2, width, height, (cx, cy, field))
     lockup(c, 98, 78, 65)
     lines = title.rsplit(" ", 1) if len(title) > 9 else [title]
     y = 536 if len(lines) > 1 else 562
@@ -267,11 +273,9 @@ def split(c, name, title, caption, cam, t, p):
         480,
         x - 152,
     )
-    if name in ("pick", "roll", "connect", "devices", "live"):
+    if name in ("connect", "devices", "live"):
         # Give the native action a short remote-selection pulse.
         tx, ty = {
-            "pick": (696, 545),
-            "roll": (586, 545),
             "connect": (459, 440),
             "devices": (78, 287),
             "live": (360, 194),
