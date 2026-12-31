@@ -10,7 +10,7 @@ or closes the current view, and leaves Jetfin from the home screen.
 
 ## Download
 
-[Jetfin 1.0.15](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15) includes
+[Jetfin 1.0.16](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16) includes
 two owner-signed APKs with SHA-256 checksums. Choose ARM64 for a 64-bit TV or
 universal for a TV with a 32-bit ARM operating system. A debug build uses a
 different signing key. Moving from debug to release requires an uninstall and

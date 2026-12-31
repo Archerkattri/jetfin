@@ -4,9 +4,7 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.16 release candidate (December 31, 2026)
-
-The candidate is in testing. The latest published builds are Stable 1.0.15 and Dev / Nightly 1.0.16-dev.3.
+## 1.0.16 - 2026-12-31 UTC ([release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16))
 
 ### Home and browsing
 

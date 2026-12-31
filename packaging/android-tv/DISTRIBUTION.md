@@ -13,11 +13,11 @@ linked primary sources before submitting.
 | Item | State |
 | --- | --- |
 | Debug-signed APK path | Preserved as the default (`--signing debug`). Output name still ends in `-debug.apk`. Debug APKs from `4490648` (1.0.13, ARM64 and x86-64) were rebuilt, signature-checked, and exercised on the API 36 TV emulator; the UI uses the shared desktop egui components in TV mode. The older `v1.0.12-dev` preview APK predates this UI and is stale. |
-| Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a` and universal `arm64-v8a` + `armeabi-v7a` release builds using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; GitHub Actions run [`52431815282`](https://github.com/Archerkattri/jetfin/actions/runs/52431815282) published the owner-signed 1.0.15 APKs. |
+| Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a` and universal `arm64-v8a` + `armeabi-v7a` release builds using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; GitHub Actions run [`53004627166`](https://github.com/Archerkattri/jetfin/actions/runs/53004627166) published the owner-signed 1.0.16 APKs. |
 | Stable app ID and device data | Application ID remains `org.jetfin.tv`; JNI entry point and manifest package are unchanged. In-place updates with the same certificate keep app data. |
-| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.15`, `versionCode` is `1000015` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
-| GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; `52431815282` succeeded and produced `Jetfin-TV-1.0.15-arm64-v8a.apk` (28,592,655 bytes, SHA-256 `3352ea9a67804c4d11b090fa49d722ef929f1386a8e2f8044631f7dce94e07b8`) and `Jetfin-TV-1.0.15-universal.apk` (42,371,832 bytes, SHA-256 `24d016ef0267e2d706ac33909653d31f263578ac85059db8ce88700914842e4d`), each with `.sha256`, attached to `v1.0.15`. Certificate signer SHA-256: `3c6dc267010bbf7ce8aafe12dd1e41678e8afd59eaeb3d69a499786139aeacb2`. |
-| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner, 6 Android TV emulator screenshots in `images/tvScreenshots/`, and changelog `1000015.txt` (older changelogs kept for earlier preview codes) are in `fastlane/metadata/android/en-US/`. Physical TV hardware screenshots are still missing. |
+| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.16`, `versionCode` is `1000016` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
+| GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; `53004627166` succeeded and produced `Jetfin-TV-1.0.16-arm64-v8a.apk` (29,628,943 bytes, SHA-256 `1ae276052da97a48d86f36f1c30bdf2ee247af2b88e180f10091d37fcd2963cc`) and `Jetfin-TV-1.0.16-universal.apk` (44,382,968 bytes, SHA-256 `491440b46cc1e6208cb5f1649271fef589e0cad527d5568f0fcc87c5f4146e9e`), each with `.sha256`, attached to `v1.0.16`. Certificate signer SHA-256: `3c6dc267010bbf7ce8aafe12dd1e41678e8afd59eaeb3d69a499786139aeacb2`. |
+| Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner, 6 Android TV emulator screenshots in `images/tvScreenshots/`, and changelog `1000016.txt` (older changelogs kept for earlier preview codes) are in `fastlane/metadata/android/en-US/`. Physical TV hardware screenshots are still missing. |
 | Obtainium / Downloader | Instructions below. No short code was registered. |
 | Store submissions / AAB / Vega / phone-tablet | Not implemented. See blockers and feasibility notes below. |
 
@@ -150,8 +150,8 @@ and verify the checksum in the same format the workflow publishes:
 
 ```sh
 (cd target/android-tv && \
-  sha256sum Jetfin-TV-1.0.15-arm64-v8a.apk > Jetfin-TV-1.0.15-arm64-v8a.apk.sha256 && \
-  sha256sum -c Jetfin-TV-1.0.15-arm64-v8a.apk.sha256)
+  sha256sum Jetfin-TV-1.0.16-arm64-v8a.apk > Jetfin-TV-1.0.16-arm64-v8a.apk.sha256 && \
+  sha256sum -c Jetfin-TV-1.0.16-arm64-v8a.apk.sha256)
 ```
 
 On Windows PowerShell, `Get-FileHash -Algorithm SHA256 <apk>` gives the same digest; the
@@ -192,7 +192,7 @@ desktop update feed.
 
 ## Obtainium and Downloader (no registered code)
 
-Both owner-signed APKs and their `.sha256` files are published on the `v1.0.15`
+Both owner-signed APKs and their `.sha256` files are published on the `v1.0.16`
 GitHub Release for `https://github.com/Archerkattri/jetfin` (check the canonical
 repository before relying on the URL).
 
@@ -219,12 +219,12 @@ repository before relying on the URL).
    the Amazon Appstore. Enable unknown-source installation for Downloader when Fire OS
    asks.
 2. Enter the full GitHub Release asset URL directly:
-   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk`.
+   `https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/Jetfin-TV-1.0.16-arm64-v8a.apk`.
    No Downloader short code was registered.
 3. Download and open the APK, then confirm installation. Downloader is not available on
    Vega OS devices, which cannot run APKs at all.
 4. To compare the download with the release checksum when ADB is available:
-   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.15-arm64-v8a.apk` (the exact
+   `adb shell sha256sum /sdcard/Download/Jetfin-TV-1.0.16-arm64-v8a.apk` (the exact
    Downloader folder can vary). Compare with the `.sha256` file from the release.
 
 ## Fastlane metadata
@@ -240,7 +240,7 @@ for IzzyOnDroid).
 | `images/icon.png` | 512x512 RGBA PNG, upscaled from `packaging/icons/kattri-128.rgba` |
 | `images/featureGraphic.png` | 1024x500 24-bit RGB PNG (no alpha) |
 | `images/tvBanner.png` | 1280x720 24-bit RGB PNG (Play store TV banner size; in-APK launcher banner is separately generated at 320x180) |
-| `changelogs/1000015.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.15` (earlier changelogs remain for published versions) |
+| `changelogs/1000016.txt` | ASCII, under 500 bytes, matches `versionCode` for workspace `1.0.16` (earlier changelogs remain for published versions) |
 
 Six emulator 16:9 Android TV screenshots are committed under
 `images/tvScreenshots/` (`01-tv-home.png` through `06-tv-collections.png`).
@@ -257,8 +257,8 @@ hardware-validated.
 
 | Channel | What is viable now | Blockers / decisions before submission |
 | --- | --- | --- |
-| GitHub Releases + Obtainium | Owner-signed, non-debuggable ARM64 and universal ARM64+ARMv7 APKs + checksums are attached to the `v1.0.15` GitHub Release; Obtainium and Downloader URLs are live. | No real-device/playback validation was done. Debug-preview users must uninstall once to move to the owner key. |
-| IzzyOnDroid | Matches the preferred model: developer-signed release APK attached to GitHub Releases, FOSS app, stable package ID, Fastlane metadata, and 6 emulator TV screenshots. The updated ARM64 APK is 28,592,655 bytes (under the 30 MB limit); the universal APK is 42,371,832 bytes and over the limit. It does not require building from source. | **Submitted:** Codeberg issue #1254 is open and awaiting review. **AI policy:** apps fully or partly created by generative AI are rejected, including code; the submission is flagged for LLM review. Physical-device validation and real hardware screenshots are still missing. |
+| GitHub Releases + Obtainium | Owner-signed, non-debuggable ARM64 and universal ARM64+ARMv7 APKs + checksums are attached to the `v1.0.16` GitHub Release; Obtainium and Downloader URLs are live. | No real-device/playback validation was done. Debug-preview users must uninstall once to move to the owner key. |
+| IzzyOnDroid | Matches the preferred model: developer-signed release APK attached to GitHub Releases, FOSS app, stable package ID, Fastlane metadata, and 6 emulator TV screenshots. The updated ARM64 APK is 29,628,943 bytes (under the 30 MB limit); the universal APK is 44,382,968 bytes and over the limit. It does not require building from source. | **Submitted:** Codeberg issue #1254 is open and awaiting review. **AI policy:** apps fully or partly created by generative AI are rejected, including code; the submission is flagged for LLM review. Physical-device validation and real hardware screenshots are still missing. |
 | F-Droid main | Fastlane metadata and FOSS license are suitable starting points. `build.py` now supports `--signing unsigned` (aligned `-unsigned.apk`, no signer key) and `--offline`/`--artifact-dir`; an unvalidated draft source-only recipe and disabled metadata live in `packaging/fdroid/` (source-built libmpv/FFmpeg/libplacebo/dav1d harness, source-built Rustls verifier AAR, Cargo vendoring, SHA-256 offline wrapper). | **Not yet buildable/proven:** the draft metadata is disabled and has not been run through `fdroid lint`/`fdroid build`, a Linux buildserver, NDK, or a real APK build. `build.py`'s default network path still downloads the prebuilt libmpv archive from a GitHub Release (`jason-yau/mpv-prebuilt`) and the Rustls verifier AAR from `raw.githubusercontent.com`; the recipe still needs Linux validation, buildserver network/cache and toolchain confirmation, Cargo source staging, a post-recipe commit SHA, and real device/playback validation. Upgrade tracking stays static/manual because `versionCode` is computed by `build.py` and passed to `aapt2` rather than stored in `AndroidManifest.xml`. F-Droid signs builds with its own key unless reproducible builds are established; switching loses Android app data. No adopted AI-specific rule was found in the published Inclusion Policy; a GitLab proposal exists (see AI section). |
 | Amazon Appstore (Fire OS) | Account registered, identity verified, app created (`amzn1.devportal.mobileapp.df832444ac464754b5251ab70c5d7442`), universal ARM64+ARMv7 APK uploaded, and 81 of 106 Fire TV entries selected (all entries Amazon enabled for the APK). Store listing, 6 1920x1080 TV screenshots, 13/13 content rating, privacy label, and free pricing saved. | Fire OS 16 requires `targetSdkVersion` 36, so API 34 is not eligible for Fire OS 16; 22 legacy Fire TV entries were disabled in the console and 3 Vega TV entries require VPKG. The last reported submission state was in review. Confirm the current state in the developer console before resubmitting. Amazon re-signs/wraps the APK; reviewer test credentials/public demo server and physical Fire TV validation remain. No separate AI-code ban was found in the Appstore Policy Center, but Appstore Content Policy still applies. |
 | Google Play TV | Target API 34 satisfies the current Play Android TV target requirement. Manifest has Leanback launcher, 320x180 banner, touchscreen and other mobile hardware marked optional, and the universal release path now bundles both ARM64 and ARMv7 native libraries. | **Hard blockers:** (1) Google Play requires an Android App Bundle for new apps and all TV app updates (TV-G1); this repository has no Gradle/AAB pipeline. (2) TV-G6 (effective 2026-08-01) requires both 32-bit and 64-bit architectures plus 16 KB page-size support; the universal APK covers both ABIs, but 16 KB readiness of the 32-bit libmpv and AAB output remain unvalidated. (3) Only emulator Android TV screenshots exist so far. Also needs a Play Console account (US$25 one-time fee), Play App Signing, new-personal-account closed testing with 12 continuous testers for 14 days and production-access review, reviewer sign-in credentials, privacy/data-safety/content-rating declarations. Play re-signing/certificate strategy must be decided before mixing GitHub and Play installs. |
