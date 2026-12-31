@@ -106,6 +106,7 @@ PANEL_HEIGHTS = {
     "downloads": 688,
 }
 SETTINGS_HEIGHT = 506
+SETTINGS_HEIGHTS = {"playback": 478, "subtitles": 552}
 WHITE = 0xFFF9F8FA
 PINK = 0xFFFF6875
 SUB = 0xFFCED1DF
@@ -222,7 +223,8 @@ def split(c, name, title, caption, cam, t, p):
     width = 1000 if hero else 1100
     height = PANEL_HEIGHTS.get(name, 900 if hero else 720)
     if name in SETTINGS:
-        x, width, height = 728, 1120, SETTINGS_HEIGHT
+        x, width = 728, 1120
+        height = SETTINGS_HEIGHTS.get(name, SETTINGS_HEIGHT)
     if name != "dice":
         field *= 1.06 - 0.07 * ease(p * 1.5)
     if name in ("requests", "live", "devices", "downloads", "sync", "search"):
@@ -253,7 +255,7 @@ def split(c, name, title, caption, cam, t, p):
     for i, line in enumerate(lines):
         reveal(
             c,
-            t - 0.08 * i,
+            t - 0.38 - 0.08 * i,
             line,
             94,
             y + i * 109,
@@ -264,7 +266,7 @@ def split(c, name, title, caption, cam, t, p):
         )
     reveal(
         c,
-        t - 0.18,
+        t - 0.56,
         caption,
         100,
         y + 109 * (len(lines) - 1) + 80,
@@ -300,16 +302,17 @@ def fullscreen(c, name, title, t, p):
         x = -360 * p if name == "movies" else -360 * (1 - p)
         image(c, layer(name), XY(x, -H * zoom * 0.366, W * zoom, H * zoom))
     else:
-        zoom = 1.0 + 0.085 * ease(p)
+        # Keep the top bar and its profile pill inside the frame while still moving slightly.
+        zoom = 1.0 + 0.02 * ease(p)
         image(
-            c, layer(name), XY(-720 * (zoom - 1), -400 * (zoom - 1), W * zoom, H * zoom)
+            c, layer(name), XY(-W * (zoom - 1) / 2, 0, W * zoom, H * zoom)
         )
     if title:
         shader = s.GradientShader.MakeLinear(
             [(0, 650), (0, 988)], [0x0007080E, 0xFC07080E]
         )
         c.drawRect(XY(0, 610, W, 470), s.Paint(Shader=shader))
-        reveal(c, t, title, 92, 976, 103)
+        reveal(c, t - 0.48, title, 92, 976, 103)
 
 
 def benchmark(c, name, title, date, t):
