@@ -4,6 +4,16 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.16-dev.4 - 2026-12-31 UTC (development preview)
+
+### Networking and sign-in
+
+- Accept a bare hostname, IP, or `host:port` in the server address field and probe HTTPS then HTTP automatically. Explicit `http://` or `https://` entries try the typed scheme first, then fall back to the other scheme when it fails and the transport policy allows it.
+- Clarify the plain-HTTP opt-in: rename the checkbox to **Allow unencrypted HTTP for this server**, hide it for localhost and private IP literals that do not need it, and explain that plain HTTP to a hostname (including an intranet DNS name) is blocked until enabled.
+- Reset the plain-HTTP opt-in when the address is edited so an earlier choice cannot carry over to a different server.
+- Explain the plain-HTTP rejection in plain language and point to the checkbox.
+- LAN discovery remains local-subnet Jellyfin UDP discovery on port 7359; servers on another VLAN still need their address entered manually.
+
 ## 1.0.16 - 2026-12-31 UTC ([release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16))
 
 ### Home and browsing

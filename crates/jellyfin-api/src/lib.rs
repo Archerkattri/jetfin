@@ -1035,6 +1035,28 @@ impl JellyfinClient {
     }
 }
 
+/// Add `http://` when the user typed a bare host or `host:port` in the server field.
+///
+/// Explicit schemes are left untouched. Plain HTTP to a non-private hostname still
+/// requires the caller's explicit `with_insecure_remote_http` opt-in.
+pub fn normalize_server_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// True when the URL is plain HTTP to a host that is not loopback, private, link-local,
+/// localhost, or `.localhost`. Such a URL needs the explicit insecure-HTTP opt-in.
+pub fn plain_http_requires_explicit_opt_in(base_url: &str) -> bool {
+    let Ok(url) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    url.scheme().eq_ignore_ascii_case("http") && !is_local_host(url.host_str().unwrap_or_default())
+}
+
 fn is_local_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
@@ -1296,7 +1318,9 @@ pub enum ApiError {
     Tls,
     #[error("Jellyfin request timed out")]
     Timeout,
-    #[error("unencrypted HTTP to a public server requires explicit opt-in")]
+    #[error(
+        "Plain HTTP is blocked for this hostname. Enable \"Allow unencrypted HTTP for this server\" and check the server again."
+    )]
     InsecureRemoteTransport,
     #[error("Jellyfin requires authentication again (HTTP 401)")]
     ReauthenticationRequired,
@@ -1573,7 +1597,10 @@ mod connection_security_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{ApiError, ClientConfig, JellyfinClient, StatusCode, transport_error};
+    use super::{
+        ApiError, ClientConfig, JellyfinClient, StatusCode, normalize_server_address,
+        plain_http_requires_explicit_opt_in, transport_error,
+    };
 
     fn config(base_url: &str) -> Result<ClientConfig, ApiError> {
         ClientConfig::new(base_url, "Kattri test", "test device", "device-id", "1.0")
@@ -1664,6 +1691,52 @@ mod connection_security_tests {
             "http://[fe80::1]:8096",
         ] {
             assert!(client_result(url).is_ok(), "{url} should be accepted");
+        }
+    }
+
+    #[test]
+    fn server_address_normalization_only_adds_http_when_scheme_is_missing() {
+        assert_eq!(
+            normalize_server_address("  jellyfin.home.arpa:8096  "),
+            "http://jellyfin.home.arpa:8096"
+        );
+        assert_eq!(
+            normalize_server_address("192.168.1.20:8096"),
+            "http://192.168.1.20:8096"
+        );
+        assert_eq!(
+            normalize_server_address("https://jellyfin.example.com:8920/jf"),
+            "https://jellyfin.example.com:8920/jf"
+        );
+        assert_eq!(
+            normalize_server_address("http://10.0.0.10:8096"),
+            "http://10.0.0.10:8096"
+        );
+        assert_eq!(normalize_server_address("   "), "");
+    }
+
+    #[test]
+    fn hostname_and_public_http_require_opt_in_while_private_literals_do_not() {
+        for url in [
+            "http://jellyfin.home.arpa:8096",
+            "http://jellyfin.lan:8096",
+            "http://media.local:8096",
+            "http://jellyfin.example.com:8096",
+            "http://203.0.113.10:8096",
+        ] {
+            assert!(plain_http_requires_explicit_opt_in(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:8096",
+            "http://192.168.1.20:8096",
+            "http://10.0.0.10:8096",
+            "http://172.16.4.2:8096",
+            "http://localhost:8096",
+            "http://media.localhost:8096",
+            "https://jellyfin.home.arpa:8920",
+            "not a url",
+        ] {
+            assert!(!plain_http_requires_explicit_opt_in(url), "{url}");
         }
     }
 

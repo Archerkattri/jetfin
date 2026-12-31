@@ -4198,6 +4198,7 @@ fn sign_in_error_message(error: &ApiError, authenticating: bool) -> String {
             "Could not reach the Jellyfin server. Check its address and your network.".into()
         }
         ApiError::Timeout => "The Jellyfin server did not respond in time.".into(),
+        ApiError::InsecureRemoteTransport => error.to_string(),
         ApiError::HttpStatus(status) if status.as_u16() == 404 && !authenticating => {
             "Server not found at this address.".into()
         }
@@ -4221,6 +4222,10 @@ mod sign_in_error_tests {
         assert!(sign_in_error_message(&ApiError::Tls, false).contains("certificate"));
         assert!(sign_in_error_message(&ApiError::Unreachable, false).contains("Could not reach"));
         assert!(sign_in_error_message(&ApiError::Timeout, false).contains("did not respond"));
+        assert!(
+            sign_in_error_message(&ApiError::InsecureRemoteTransport, false)
+                .contains("Allow unencrypted HTTP")
+        );
         assert_eq!(
             sign_in_error_message(&ApiError::ReauthenticationRequired, true),
             "Sign-in failed. Check your username and password."

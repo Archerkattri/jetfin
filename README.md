@@ -13,7 +13,7 @@
   <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/downloads/Archerkattri/jetfin/total?label=GitHub%20downloads&color=2ea043" alt="Total GitHub downloads"></a>
   <a href="https://community.chocolatey.org/packages/jetfin"><img src="https://img.shields.io/chocolatey/dt/jetfin?label=Chocolatey%20downloads&color=80b5e3" alt="Total Chocolatey downloads"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.4"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@
 
 <p align="center">
   <strong>Latest published stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16"><code>v1.0.16</code></a> (dialogue search, paper dice, Requests and playback improvements) &middot;
-  <strong>Latest published Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><code>v1.0.16-dev.3</code></a> (UI polish, dialogue search, interactive stories, anime canon mode, intro/outro skip, unified card grids)<br>
+  <strong>Latest published Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.4"><code>v1.0.16-dev.4</code></a> (clearer intranet HTTP/DNS sign-in, scheme-less server addresses, dialogue search, interactive stories, anime canon mode)<br>
   <a href="#candidate">What changed in 1.0.16</a> &middot; <a href="#install">Download Jetfin</a>
 </p>
 
@@ -261,9 +261,9 @@ Keep a copy of the previous installer and your profile backup until you have ver
 <a id="nightly"></a>
 ### Dev / Nightly Downloads
 
-[**v1.0.16-dev.3**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3) is the latest published Dev / Nightly pre-release. It adds dialog/UI polish, Escape-ownership fixes, dialogue search, opt-in interactive stories, anime canon mode, intro/outro skip buttons, and off-thread QA screenshot encoding. [Stable 1.0.16](#install) is newer.
+[**v1.0.16-dev.4**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.4) is the latest published Dev / Nightly pre-release. It makes server sign-in easier on TV and desktop: bare `host:port` addresses are accepted, HTTPS and HTTP are tried automatically (HTTP to a hostname requires the explicit checkbox), the unencrypted-HTTP checkbox is clearer, and the opt-in resets when the address changes. [Stable 1.0.16](#install) remains the recommended release.
 
-Stable is the default. Published `1.0.16-dev.3` builds expose **Settings → General → Updates → Release channel → Dev / Nightly**; `1.0.16` moves the selector to **Settings → About → Updates**. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
+Stable is the default. `1.0.16-dev.4` builds use **Settings → About → Updates** for the release channel; older `1.0.16-dev.3` builds used **Settings → General → Updates**. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
 
 <a id="channels"></a>
 ### Stores &amp; Availability

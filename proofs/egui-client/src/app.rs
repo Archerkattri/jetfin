@@ -439,6 +439,31 @@ fn server_preview_matches(
     })
 }
 
+/// Candidate URLs to probe for one server-address entry.
+///
+/// A typed scheme is probed first, then the other scheme. A bare host or
+/// `host:port` probes HTTPS before HTTP. The HTTP attempt still goes through the
+/// explicit unencrypted-HTTP opt-in for non-local hosts.
+fn server_check_candidates(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return vec![format!("https://{trimmed}"), format!("http://{trimmed}")];
+    };
+    let lower = scheme.to_ascii_lowercase();
+    if lower != "http" && lower != "https" {
+        return vec![trimmed.to_owned()];
+    }
+    let (first, second) = if lower == "http" {
+        ("http", "https")
+    } else {
+        ("https", "http")
+    };
+    vec![format!("{first}://{rest}"), format!("{second}://{rest}")]
+}
+
 pub(crate) fn duration_from_egui_time(seconds: f64) -> Duration {
     if !seconds.is_finite() || seconds <= 0.0 {
         return Duration::ZERO;
@@ -4182,6 +4207,9 @@ pub struct KattriApp {
     pub(crate) quick_connect: Option<QuickConnectFlow>,
     server_preview: Option<(String, bool, ServerIdentity)>,
     server_check_pending: Option<(u64, String, bool)>,
+    server_check_candidates: VecDeque<String>,
+    server_check_blocked_http: bool,
+    server_check_prefer_opt_in_error: bool,
     pub(crate) server_check_error: Option<String>,
     quick_connect_probe_after: Option<Duration>,
     quick_connect_probe_pending: Option<(u64, String, bool)>,
@@ -6025,6 +6053,9 @@ impl KattriApp {
             quick_connect: None,
             server_preview: None,
             server_check_pending: None,
+            server_check_candidates: VecDeque::new(),
+            server_check_blocked_http: false,
+            server_check_prefer_opt_in_error: false,
             server_check_error: None,
             quick_connect_probe_after: None,
             quick_connect_probe_pending: None,
@@ -8704,6 +8735,9 @@ impl KattriApp {
     pub(crate) fn clear_server_selection(&mut self) {
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_candidates.clear();
+        self.server_check_blocked_http = false;
+        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.sign_in_show_form = false;
         self.compat_advisory = None;
@@ -9086,6 +9120,9 @@ impl KattriApp {
         self.saved_servers.cancel_pending_ack();
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_candidates.clear();
+        self.server_check_blocked_http = false;
+        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.quick_connect_probe_after = None;
         self.quick_connect_probe_pending = None;
@@ -9199,6 +9236,9 @@ impl KattriApp {
         self.linked_handoff.cancel();
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_candidates.clear();
+        self.server_check_blocked_http = false;
+        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.compat_advisory = None;
         self.ack_recheck_for = None;
@@ -9239,12 +9279,47 @@ impl KattriApp {
     }
 
     pub(crate) fn check_current_server(&mut self) {
-        let server_url = self.server_url.trim().to_owned();
-        if server_url.is_empty() {
+        let raw = self.server_url.trim().to_owned();
+        if raw.is_empty() {
             self.server_check_error = Some(ui_text(ids::CONNECT_ERROR_SERVER_REQUIRED).into());
             return;
         }
         if self.worker.is_none() {
+            self.server_check_error = Some(ui_text(ids::CONNECT_WORKER_UNAVAILABLE).into());
+            return;
+        }
+        let typed_scheme = raw
+            .split_once("://")
+            .map(|(scheme, _)| scheme.to_ascii_lowercase());
+        let prefer_opt_in_error = !matches!(typed_scheme.as_deref(), Some("https"));
+        let mut blocked_http = false;
+        let mut candidates = VecDeque::new();
+        for url in server_check_candidates(&raw) {
+            if url.to_ascii_lowercase().starts_with("http://")
+                && jellyfin_api::plain_http_requires_explicit_opt_in(&url)
+                && !self.allow_insecure_remote_http
+            {
+                blocked_http = true;
+                continue;
+            }
+            candidates.push_back(url);
+        }
+        let Some(first) = candidates.pop_front() else {
+            self.server_check_error =
+                Some(jellyfin_api::ApiError::InsecureRemoteTransport.to_string());
+            return;
+        };
+        self.server_address_changed(Duration::ZERO);
+        self.server_url = first.clone();
+        self.server_check_candidates = candidates;
+        self.server_check_blocked_http = blocked_http;
+        self.server_check_prefer_opt_in_error = prefer_opt_in_error;
+        self.dispatch_server_check(first);
+    }
+
+    fn dispatch_server_check(&mut self, server_url: String) {
+        if self.worker.is_none() {
+            self.server_check_pending = None;
             self.server_check_error = Some(ui_text(ids::CONNECT_WORKER_UNAVAILABLE).into());
             return;
         }
@@ -9261,6 +9336,7 @@ impl KattriApp {
             });
         if result.is_err() {
             self.server_check_pending = None;
+            self.server_check_candidates.clear();
             self.server_check_error = Some(ui_text(ids::APP_ERROR_QUEUE_NETWORK).into());
         }
     }
@@ -9288,7 +9364,7 @@ impl KattriApp {
     }
 
     fn tick_quick_connect_probe(&mut self, now: Duration) {
-        let server_url = self.server_url.trim().to_owned();
+        let server_url = jellyfin_api::normalize_server_address(&self.server_url);
         if server_url.is_empty() {
             self.quick_connect_probe_after = None;
             self.quick_connect_probe_pending = None;
@@ -19002,8 +19078,16 @@ impl KattriApp {
 
             match event {
                 WorkerEvent::ServerChecked { request_id, server } => {
-                    if let Some((url, allow_http)) = self.take_current_server_check(request_id) {
+                    if let Some((url, mut allow_http)) = self.take_current_server_check(request_id)
+                    {
+                        if url.starts_with("https://") {
+                            allow_http = false;
+                            self.allow_insecure_remote_http = false;
+                        }
                         self.server_preview = Some((url, allow_http, server));
+                        self.server_check_candidates.clear();
+                        self.server_check_blocked_http = false;
+                        self.server_check_prefer_opt_in_error = false;
                         self.server_check_error = None;
                         ctx.request_repaint();
                     }
@@ -19030,7 +19114,23 @@ impl KattriApp {
                             ctx.request_repaint();
                             continue;
                         }
+                        if let Some(next) = self.server_check_candidates.pop_front() {
+                            self.server_url = next.clone();
+                            self.dispatch_server_check(next);
+                            ctx.request_repaint();
+                            continue;
+                        }
                         self.server_preview = None;
+                        let message = if self.server_check_prefer_opt_in_error
+                            && self.server_check_blocked_http
+                        {
+                            jellyfin_api::ApiError::InsecureRemoteTransport.to_string()
+                        } else {
+                            message
+                        };
+                        self.server_check_candidates.clear();
+                        self.server_check_blocked_http = false;
+                        self.server_check_prefer_opt_in_error = false;
                         self.record_error_for_crash_report(&format!(
                             "server check failed: {message}"
                         ));
@@ -26134,7 +26234,134 @@ mod window_settings_tests {
 
 #[cfg(test)]
 mod quick_connect_availability_tests {
-    use super::{quick_connect_is_enabled_for, server_preview_matches};
+    use super::{quick_connect_is_enabled_for, server_check_candidates, server_preview_matches};
+
+    #[test]
+    fn server_check_candidates_probe_both_schemes_in_user_preferred_order() {
+        assert_eq!(
+            server_check_candidates("  jellyfin.home.arpa:8096  "),
+            vec![
+                "https://jellyfin.home.arpa:8096",
+                "http://jellyfin.home.arpa:8096"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("http://192.168.1.20:8096/jf"),
+            vec![
+                "http://192.168.1.20:8096/jf",
+                "https://192.168.1.20:8096/jf"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("HTTPS://media.example/jf"),
+            vec!["https://media.example/jf", "http://media.example/jf"]
+        );
+        assert_eq!(
+            server_check_candidates("ftp://media.example"),
+            vec!["ftp://media.example"]
+        );
+        assert!(server_check_candidates("   ").is_empty());
+    }
+
+    #[test]
+    fn check_current_server_starts_with_https_for_a_bare_intranet_hostname() {
+        let mut app = super::KattriApp::new_for_test(egui::Context::default());
+        app.server_url = "  jellyfin.home.arpa:8096  ".into();
+        app.check_current_server();
+        assert_eq!(app.server_url, "https://jellyfin.home.arpa:8096");
+        assert!(!app.allow_insecure_remote_http);
+        assert!(app.server_check_candidates.is_empty());
+        assert!(app.server_check_blocked_http);
+        assert!(app.server_check_prefer_opt_in_error);
+    }
+
+    #[test]
+    fn server_check_falls_back_from_https_to_http_and_keeps_the_working_scheme() {
+        let ctx = egui::Context::default();
+        let (worker, events) = super::ApiWorker::with_event_sender_for_test();
+        let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.server_url = "jellyfin.home.arpa:8096".into();
+        app.allow_insecure_remote_http = true;
+        app.check_current_server();
+        let (first_id, first_url, allow) = app.server_check_pending.clone().expect("pending");
+        assert_eq!(first_url, "https://jellyfin.home.arpa:8096");
+        assert!(allow);
+        events
+            .try_send(super::WorkerEvent::ServerCheckFailed {
+                request_id: first_id,
+                message: "Could not reach the Jellyfin server. Check its address and your network."
+                    .into(),
+            })
+            .unwrap();
+        app.receive_worker_events(&ctx);
+        let (second_id, second_url, allow) =
+            app.server_check_pending.clone().expect("fallback pending");
+        assert_eq!(second_url, "http://jellyfin.home.arpa:8096");
+        assert!(allow);
+        assert_eq!(app.server_url, second_url);
+        events
+            .try_send(super::WorkerEvent::ServerChecked {
+                request_id: second_id,
+                server: super::ServerIdentity {
+                    name: "Aurora".into(),
+                    version: None,
+                    id: Some("fixture".into()),
+                },
+            })
+            .unwrap();
+        app.receive_worker_events(&ctx);
+        assert!(!app.server_check_pending());
+        assert!(app.visible_server_preview().is_some());
+        assert!(app.server_check_candidates.is_empty());
+        assert!(!app.server_check_blocked_http);
+    }
+
+    #[test]
+    fn bare_intranet_http_without_opt_in_reports_the_checkbox_after_https_fails() {
+        let ctx = egui::Context::default();
+        let (worker, events) = super::ApiWorker::with_event_sender_for_test();
+        let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.server_url = "jellyfin.home.arpa:8096".into();
+        app.check_current_server();
+        let (request_id, url, _) = app.server_check_pending.clone().expect("pending");
+        assert_eq!(url, "https://jellyfin.home.arpa:8096");
+        events
+            .try_send(super::WorkerEvent::ServerCheckFailed {
+                request_id,
+                message: "Secure connection failed. Check the server certificate and TLS settings."
+                    .into(),
+            })
+            .unwrap();
+        app.receive_worker_events(&ctx);
+        assert!(!app.server_check_pending());
+        assert!(
+            app.server_check_error
+                .as_deref()
+                .is_some_and(|message| message.contains("Allow unencrypted HTTP"))
+        );
+    }
+
+    #[test]
+    fn explicit_https_failure_keeps_tls_error_when_http_is_not_enabled() {
+        let ctx = egui::Context::default();
+        let (worker, events) = super::ApiWorker::with_event_sender_for_test();
+        let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.server_url = "https://jellyfin.home.arpa:8096".into();
+        app.check_current_server();
+        let (request_id, _, _) = app.server_check_pending.clone().expect("pending");
+        events
+            .try_send(super::WorkerEvent::ServerCheckFailed {
+                request_id,
+                message: "Secure connection failed. Check the server certificate and TLS settings."
+                    .into(),
+            })
+            .unwrap();
+        app.receive_worker_events(&ctx);
+        assert_eq!(
+            app.server_check_error.as_deref(),
+            Some("Secure connection failed. Check the server certificate and TLS settings.")
+        );
+    }
 
     #[test]
     fn server_checks_consume_only_the_issued_request_with_the_same_address_and_transport() {

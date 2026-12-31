@@ -2674,6 +2674,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     )
                 });
                 if server_address_response.changed() {
+                    app.allow_insecure_remote_http = false;
                     app.server_address_changed(duration_from_egui_time(
                         ui.input(|input| input.time),
                     ));
@@ -2688,35 +2689,48 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     quick_connect_probe_requested = true;
                 }
 
-                let is_http = app
-                    .server_url
-                    .trim()
-                    .to_ascii_lowercase()
-                    .starts_with("http://");
-                if is_http {
+                let normalized = jellyfin_api::normalize_server_address(&app.server_url);
+                let lower = normalized.to_ascii_lowercase();
+                let is_http = lower.starts_with("http://");
+                let http_form = if lower.starts_with("https://") {
+                    format!("http://{}", &normalized[8..])
+                } else {
+                    normalized.clone()
+                };
+                let needs_opt_in = jellyfin_api::plain_http_requires_explicit_opt_in(&http_form);
+                let show_http_controls = is_http
+                    || (needs_opt_in
+                        && (app.allow_insecure_remote_http || app.server_check_error.is_some()));
+                if show_http_controls {
                     ui.add_space(gap);
-                    let opt_in_response = with_access_name(
-                        ui.checkbox(
-                            &mut app.allow_insecure_remote_http,
-                            ui_text(ids::CONNECT_OPTION_ALLOW_PUBLIC_HTTP),
-                        ),
-                        egui::Role::CheckBox,
-                        ids::ACCESS_CONNECT_ALLOW_PUBLIC_HTTP,
-                    );
+                    if needs_opt_in {
+                        let opt_in_response = with_access_name(
+                            ui.checkbox(
+                                &mut app.allow_insecure_remote_http,
+                                ui_text(ids::CONNECT_OPTION_ALLOW_PUBLIC_HTTP),
+                            ),
+                            egui::Role::CheckBox,
+                            ids::ACCESS_CONNECT_ALLOW_PUBLIC_HTTP,
+                        );
+                        if opt_in_response.changed() {
+                            app.server_address_changed(duration_from_egui_time(
+                                ui.input(|input| input.time),
+                            ));
+                            quick_connect_probe_requested = true;
+                        }
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new(ui_text(ids::CONNECT_HTTP_NOTE))
-                                .size(12.5)
-                                .color(colors.warning),
+                            RichText::new(ui_text(if needs_opt_in {
+                                ids::CONNECT_HTTP_HOSTNAME_NOTE
+                            } else {
+                                ids::CONNECT_HTTP_NOTE
+                            }))
+                            .size(12.5)
+                            .color(colors.warning),
                         );
                     });
-                    if opt_in_response.changed() {
-                        app.server_address_changed(duration_from_egui_time(
-                            ui.input(|input| input.time),
-                        ));
-                        quick_connect_probe_requested = true;
-                    }
                 }
                 ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
