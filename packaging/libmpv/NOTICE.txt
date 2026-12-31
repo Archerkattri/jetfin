@@ -5,7 +5,7 @@ by the selected build. Exact upstream releases, archive URLs, checksums and
 platform status are recorded in packaging/libmpv/manifest.toml.
 
 Windows x64 and ARM64 packaging pins the LGPL builds from:
-https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-01-6a98198312
+https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-12-31-26d96d4092
 
 The recorded build configuration disables GPL components and enables FFmpeg's
 version-3 components. The corresponding LGPL-3.0 license, upstream copyright

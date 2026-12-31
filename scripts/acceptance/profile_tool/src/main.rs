@@ -115,11 +115,11 @@ fn initialize_macos_runner(profiles_dir: &Path, profile_name: &str) -> Result<()
     let expected_profiles_dir = PathBuf::from(home)
         .join("Library")
         .join("Application Support")
-        .join("org.Jellyfin.Kattri")
+        .join("org.Jetfin.Jetfin")
         .join("profiles");
     if profiles_dir.to_path_buf() != expected_profiles_dir {
         return Err(
-            "runner profile path does not match Kattri's macOS ProjectDirs location".into(),
+            "runner profile path does not match Jetfin's macOS ProjectDirs location".into(),
         );
     }
     if profiles_dir.exists() {

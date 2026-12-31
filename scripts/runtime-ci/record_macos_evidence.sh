@@ -25,7 +25,7 @@ case "$(uname -m)" in
   x86_64) evidence_dir="$repo_root/runtime-evidence/macos-intel" ;;
   *) echo "unsupported macOS runner architecture" >&2; exit 2 ;;
 esac
-profiles_dir="$HOME/Library/Application Support/org.Jellyfin.Kattri/profiles"
+profiles_dir="$HOME/Library/Application Support/org.Jetfin.Jetfin/profiles"
 profile_index="$profiles_dir/index.toml"
 
 if [[ "$app_path" != "$repo_root/dist/macos/Jetfin.app" ||

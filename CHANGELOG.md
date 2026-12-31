@@ -34,7 +34,7 @@ The candidate is in testing. The latest published builds are Stable 1.0.15 and D
 
 ### Validation status
 
-The stable tag is pending packaged testing. Physical Fire TV operation, HDR and Dolby Vision output, and end-to-end offline downloads remain unvalidated. Android TV remains a preview.
+The two-hour packaged soak is deferred for this release. Physical Fire TV operation, HDR and Dolby Vision output, and end-to-end offline downloads remain unvalidated. Android TV remains a preview.
 
 ## 1.0.15 - 2026-12-29 UTC ([release](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15))
 

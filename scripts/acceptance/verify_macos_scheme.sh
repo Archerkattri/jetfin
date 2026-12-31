@@ -11,10 +11,10 @@ fi
 
 APP_PATH="$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")"
 EXECUTABLE="$APP_PATH/Contents/MacOS/jellyfin-kattri"
-PROFILE_ROOT="$HOME/Library/Application Support/org.Jellyfin.Kattri/profiles"
+PROFILE_ROOT="$HOME/Library/Application Support/org.Jetfin.Jetfin/profiles"
 PROFILE_SETTINGS="$PROFILE_ROOT/$PROFILE_NAME/settings.toml"
 PROFILE_INDEX="$PROFILE_ROOT/index.toml"
-LOG_FILE="$HOME/Library/Application Support/org.Jellyfin.Kattri/logs/kattri.log"
+LOG_FILE="$HOME/Library/Application Support/org.Jetfin.Jetfin/logs/kattri.log"
 BUNDLE_ID='org.kattri.jellyfin'
 app_started=0
 

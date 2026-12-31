@@ -13,7 +13,7 @@ if [[ "${GITHUB_ACTIONS:-}" != "true" || "${RUNNER_OS:-}" != "macOS" ||
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-profiles_dir="$HOME/Library/Application Support/org.Jellyfin.Kattri/profiles"
+profiles_dir="$HOME/Library/Application Support/org.Jetfin.Jetfin/profiles"
 if [[ -e "$profiles_dir" ]]; then
   echo "runner profile directory already exists; refusing to initialize unknown state" >&2
   exit 2

@@ -64,6 +64,23 @@ else {
     $failures.Add('syncplay-real-launch.ps1 is missing')
 }
 
+# macOS ProjectDirs uses the qualifier, organization and app name for storage.
+# The bundle identifier is independent and stays stable across application renames.
+$appDirs = Get-Content -LiteralPath (Join-Path $repoRoot 'crates/kattri-platform/src/app_dirs.rs') -Raw
+if ($appDirs -match 'let dirs = directories::ProjectDirs::from\("([^"]+)", "([^"]+)", "([^"]+)"\)') {
+    $folder = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+    foreach ($helper in @('acceptance/setup_macos_runner_profile.sh', 'acceptance/verify_macos_scheme.sh',
+            'runtime-ci/record_macos_evidence.sh', 'acceptance/profile_tool/src/main.rs')) {
+        $source = Get-Content -LiteralPath (Join-Path $repoRoot "scripts/$helper") -Raw
+        if (-not $source.Contains($folder) -or
+            ($helper -eq 'acceptance/verify_macos_scheme.sh' -and -not $source.Contains("$folder/logs/kattri.log"))) {
+            $failures.Add("$helper must use the current macOS storage folder $folder")
+        }
+    }
+} else {
+    $failures.Add('Cannot determine the macOS ProjectDirs storage folder')
+}
+
 if ($failures.Count -gt 0) {
     foreach ($failure in $failures) {
         Write-Output "FAIL: $failure"

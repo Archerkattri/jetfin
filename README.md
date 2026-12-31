@@ -41,7 +41,7 @@
 <p align="center">
   <strong>Latest published stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15"><code>v1.0.15</code></a> (Surprise Me, cast details, lower Linux/macOS sign-in memory) &middot;
   <strong>Latest published Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><code>v1.0.16-dev.3</code></a> (UI polish, dialogue search, interactive stories, anime canon mode, intro/outro skip, unified card grids)<br>
-  <strong>Release candidate:</strong> <code>1.0.16</code> is in QA and not yet tagged or published &mdash; <a href="#candidate">what changes</a>. No 1.0.16 download exists yet.
+  <strong>Release candidate:</strong> <code>1.0.16</code> is in packaging and QA &mdash; <a href="#candidate">what changes</a>. No 1.0.16 download exists yet.
 </p>
 
 ---
@@ -298,7 +298,7 @@ Active development covers Rust-native targets only. Roku and Samsung Tizen are [
 
 ## Build from Source
 
-The `1.0.16` release candidate is the current source tree and has not been tagged or released. Published stable `v1.0.15` was built from [`d235dd6`](https://github.com/Archerkattri/jetfin/commit/d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08) with Rust `1.99.1` (`rust-toolchain.toml`).
+The `1.0.16` release candidate is the current source tree. Downloads will appear on GitHub Releases once packaging is complete. Published stable `v1.0.15` was built from [`d235dd6`](https://github.com/Archerkattri/jetfin/commit/d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08) with Rust `1.99.1` (`rust-toolchain.toml`).
 
 ```sh
 cargo test --workspace --locked
