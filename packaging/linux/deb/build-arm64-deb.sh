@@ -60,11 +60,11 @@ install -m 0644 "$ROOT/NOTICE" "$PKG_ROOT/usr/share/doc/kattri/NOTICE"
 
 cat > "$PKG_ROOT/usr/share/doc/kattri/copyright" <<'COPYRIGHT'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: Jetfin (Jellyfin Kattri)
+Upstream-Name: Jetfin
 Source: https://github.com/Archerkattri/jetfin
 
 Files: *
-Copyright: 2026 Jellyfin Kattri contributors
+Copyright: 2026 Jetfin contributors
 License: GPL-3.0-only
  On Debian systems, the complete text of the GNU General Public License version 3
  can be found in `/usr/share/common-licenses/GPL-3'.
@@ -77,14 +77,14 @@ cat > "$PKG_ROOT/DEBIAN/control" <<CONTROL
 Package: kattri
 Version: ${DEB_VERSION}-1
 Architecture: arm64
-Maintainer: Jellyfin Kattri <krishiattriwork@gmail.com>
+Maintainer: Jetfin <krishiattriwork@gmail.com>
 Installed-Size: ${INSTALLED_SIZE}
 Section: video
 Priority: optional
 Homepage: https://github.com/Archerkattri/jetfin
 Depends: libmpv2, libc6 (>= 2.38), libgcc-s1, libstdc++6, libudev1, libegl1, libgl1, libdrm2, libgbm1, libxkbcommon-x11-0, libx11-6, libasound2t64 | libasound2
 Description: Native Rust desktop client for Jellyfin (ARM64 / Raspberry Pi)
- Jetfin (Jellyfin Kattri) is a native egui + libmpv client for Jellyfin media
+ Jetfin is a native egui + libmpv client for Jellyfin media
  servers. This ARM64 Debian package targets 64-bit Raspberry Pi OS (Pi 4/5),
  Debian 13+ arm64, and Ubuntu 24.04+ arm64 using the system libmpv2 runtime.
 CONTROL
@@ -92,7 +92,8 @@ chmod 0644 "$PKG_ROOT/DEBIAN/control"
 
 mkdir -p "$OUT_DIR"
 DEB_PATH="$OUT_DIR/kattri_${DEB_VERSION}-1_arm64.deb"
-dpkg-deb --root-owner-group --build "$PKG_ROOT" "$DEB_PATH" >/dev/null
+# Keep both tar members readable by the offline, cross-platform release verifier.
+dpkg-deb --root-owner-group -Zgzip --uniform-compression --build "$PKG_ROOT" "$DEB_PATH" >/dev/null
 (
   cd "$OUT_DIR"
   sha256sum "$(basename "$DEB_PATH")" > "$(basename "$DEB_PATH").sha256"

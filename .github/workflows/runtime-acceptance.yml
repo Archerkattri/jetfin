@@ -1,6 +1,6 @@
-# Manual, nonpublishing package and runtime checks on actual macOS/Linux runners.
+# Manual, nonpublishing desktop runtime and unsigned Android TV package checks.
 # Artifacts contain bounded evidence only; release packages are never uploaded or published.
-name: Runtime acceptance (macOS and Linux, manual)
+name: Desktop runtime and Android TV packaging (manual)
 
 on:
   workflow_dispatch:
@@ -12,6 +12,7 @@ on:
           - all
           - macos
           - linux
+          - android-tv
         default: all
 
 permissions:
@@ -25,8 +26,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  android-tv:
+    if: inputs.platform == 'android-tv' || inputs.platform == 'all'
+    name: Unsigned Android TV package (ARM64 and ARMv7)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.12"
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+        with:
+          target: aarch64-linux-android,armv7-linux-androideabi
+      - name: Check packaging and build without signing credentials
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check pillow==12.3.0
+          python -B -m unittest discover -s packaging/android-tv -p "test_*.py"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;36.1.0" "ndk;27.0.12077973"
+          python -B packaging/android-tv/build.py --abi universal --signing unsigned
+
   macos:
-    if: inputs.platform != 'linux'
+    if: inputs.platform == 'macos' || inputs.platform == 'all'
     name: macOS bundle and URL delivery
     runs-on: macos-15
     timeout-minutes: 120
@@ -92,7 +120,7 @@ jobs:
           retention-days: 7
 
   macos_intel:
-    if: inputs.platform != 'linux'
+    if: inputs.platform == 'macos' || inputs.platform == 'all'
     name: macOS Intel launch and URL delivery
     runs-on: macos-15-intel
     timeout-minutes: 120
@@ -167,7 +195,7 @@ jobs:
           retention-days: 7
 
   linux:
-    if: inputs.platform != 'macos'
+    if: inputs.platform == 'linux' || inputs.platform == 'all'
     name: Linux AppImage and software-frame acceptance
     runs-on: ubuntu-22.04
     timeout-minutes: 120

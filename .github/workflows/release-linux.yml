@@ -110,10 +110,10 @@ jobs:
             echo "error: tag $KATTRI_RELEASE_VERSION does not match workspace version $VERSION" >&2
             exit 1
           fi
-          # Update information is embedded only for tagged releases. It names the release
-          # asset pattern that AppImageUpdate reads. See the comment in build-appimage.sh.
+          # GitHub's latest endpoint only follows stable releases. Nightlies use
+          # Jetfin's channel-aware updater instead of advertising a downgrade.
           UPDATE_INFO=""
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$VERSION" != *-* ]]; then
             UPDATE_INFO="gh-releases-zsync|Archerkattri|jetfin|latest|kattri-*-linux-x64.AppImage.zsync"
           fi
           UPDATE_INFO="$UPDATE_INFO" \
@@ -508,6 +508,61 @@ jobs:
           dpkg-deb --info "dist/linux-arm64/kattri_${DEB_VERSION}-1_arm64.deb"
           file target/release/jellyfin-kattri
 
+      - name: Record native component manifest (arm64 deb)
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ROOT="dist/linux-arm64"
+          EVIDENCE="$ROOT/release-validation"
+          mkdir -p "$EVIDENCE/executables"
+          DEB="$(find "$ROOT" -maxdepth 1 -type f -name 'kattri_*_arm64.deb' | head -n 1)"
+          if [[ -z "$DEB" ]]; then
+            echo "error: expected one arm64 deb in $ROOT" >&2
+            exit 1
+          fi
+          DEB_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DEB_STAGE"' EXIT
+          dpkg-deb -x "$DEB" "$DEB_STAGE"
+          cp "$DEB_STAGE/usr/bin/kattri" "$EVIDENCE/executables/kattri-deb-arm64"
+          python3 - "$RUNNER_TEMP/release-native-components-input.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path("dist/linux-arm64")
+          evidence = "release-validation"
+          packages = sorted(p.name for p in root.glob("kattri_*_arm64.deb"))
+          if len(packages) != 1:
+              raise SystemExit(f"expected one arm64 deb, found {packages}")
+          spec = {
+              "source_commit": os.environ["SOURCE_COMMIT"],
+              "target": "linux-arm64",
+              "packages": packages,
+              "native_components": [],
+              "executables": [
+                  {
+                      "package_file": packages[0],
+                      "file": f"{evidence}/executables/kattri-deb-arm64",
+                      "audit_scope": "Exact executable payload bytes are exported. This release job did not produce cargo-auditable metadata or a cargo audit bin record.",
+                  }
+              ],
+              "inventory_gaps": [
+                  "Depends on system libmpv2 on arm64 Linux / Raspberry Pi OS; no native libmpv binary is bundled in this deb.",
+                  "This release job did not produce package-specific cargo audit bin records.",
+              ],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as output:
+              json.dump(spec, output, indent=2)
+              output.write("\n")
+          PY
+          python3 packaging/write-release-native-sidecar.py \
+            --artifact-root "$ROOT" \
+            --spec "$RUNNER_TEMP/release-native-components-input.json" \
+            --output release-native-components.json \
+            --libmpv-manifest packaging/libmpv/manifest.toml
+
       - name: Upload arm64 deb
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -515,6 +570,8 @@ jobs:
           path: |
             dist/linux-arm64/kattri_*_arm64.deb
             dist/linux-arm64/kattri_*_arm64.deb.sha256
+            dist/linux-arm64/release-native-components.json
+            dist/linux-arm64/release-validation/**
           if-no-files-found: error
           retention-days: 30
 

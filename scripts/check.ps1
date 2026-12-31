@@ -37,6 +37,11 @@ Write-Host '==> [release-targets] native host and packaging contract checks'
 $results += [pscustomobject]@{ Name = 'release-targets'; Code = $LASTEXITCODE }
 
 Write-Host ''
+Write-Host '==> [windows-updater] offline installer and channel checks'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'tests/update_jetfin.ps1')
+$results += [pscustomobject]@{ Name = 'windows-updater'; Code = $LASTEXITCODE }
+
+Write-Host ''
 Write-Host '==> [libmpv-runtime] durable development runtime selection checks'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'tests/libmpv_runtime.ps1')
 $results += [pscustomobject]@{ Name = 'libmpv-runtime'; Code = $LASTEXITCODE }
@@ -50,6 +55,11 @@ Write-Host ''
 Write-Host '==> [package-smoke] window-smoke contract with stubbed window tools'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'tests/package_smoke.ps1')
 $results += [pscustomobject]@{ Name = 'package-smoke'; Code = $LASTEXITCODE }
+
+Write-Host ''
+Write-Host '==> [windows-upgrade-rollback] per-user MSI upgrade/rollback offline fixture'
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'tests/windows_upgrade_rollback.ps1') -SelfTest
+$results += [pscustomobject]@{ Name = 'windows-upgrade-rollback'; Code = $LASTEXITCODE }
 
 Write-Host ''
 Write-Host '==> [qa-harness] offline click-through assertion checks'

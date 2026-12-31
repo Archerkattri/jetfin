@@ -17,6 +17,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-inventory:
+    name: Check release inventory and Debian package layout
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          dpkg-deb --version
+          python3 -B scripts/release-validation/test-release-validation.py
+
   secrets:
     name: Secret scan
     runs-on: ubuntu-latest

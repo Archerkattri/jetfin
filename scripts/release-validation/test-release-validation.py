@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import stat
 import struct
+import subprocess
+import tarfile
 import tempfile
 import unittest
 import urllib.error
@@ -354,6 +358,76 @@ class ReleaseValidationTests(unittest.TestCase):
         }
         kwargs.update(overrides)
         return self._bind_quietly(**kwargs)
+
+    @unittest.skipUnless(shutil.which("dpkg-deb") and shutil.which("bash"), "requires Debian packaging tools")
+    def test_arm64_deb_builder_matches_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "fixture"
+            binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00" + b"fixture")
+            subprocess.run(
+                ["bash", str(REPO_ROOT / "packaging/linux/deb/build-arm64-deb.sh"),
+                 "1.2.3-dev.1", str(binary), str(root)],
+                check=True, timeout=60,
+            )
+            binding.verify_arm64_deb(
+                root / "kattri_1.2.3~dev.1-1_arm64.deb", "1.2.3-dev.1",
+                [{"sha256": sha256(binary.read_bytes())}],
+            )
+
+    def test_arm64_deb_binds_system_dependency_and_exact_executable(self) -> None:
+        writer = load_script("arm_writer", REPO_ROOT / "packaging/write-release-native-sidecar.py")
+
+        def member(name, data):
+            header = f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode()
+            return header + data + (b"\n" if len(data) % 2 else b"")
+
+        def archive(name, files):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                for path, data in files:
+                    info = tarfile.TarInfo("./" + path)
+                    info.size = len(data)
+                    info.mode = 0o755 if path == "usr/bin/kattri" else 0o644
+                    tar.addfile(info, io.BytesIO(data))
+            return member(name, gzip.compress(buf.getvalue()))
+
+        binary = b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00" + b"fixture"
+        control = b"Package: kattri\nVersion: 1.2.3-1\nArchitecture: arm64\nDepends: libmpv2, libc6\n"
+        for case, metadata, payload, extras in (
+            ("valid", control, binary, []),
+            ("wrong architecture", control.replace(b"arm64", b"amd64"), binary, []),
+            ("optional dependency", control.replace(b"libmpv2", b"libmpv2 | alternative"), binary, []),
+            ("different executable", control, binary + b"changed", []),
+            ("bundled library", control, binary, [("usr/lib/libmpv.so.2", b"unexpected")]),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                assets, out, _ = self._write_binding_fixture(root)
+                arm = assets / "arm64"
+                arm.mkdir()
+                package = arm / "kattri_1.2.3-1_arm64.deb"
+                package.write_bytes(
+                    b"!<arch>\n" + member("debian-binary", b"2.0\n")
+                    + archive("control.tar.gz", [("control", metadata)])
+                    + archive("data.tar.gz", [("usr/bin/kattri", payload)] + extras)
+                )
+                (arm / "kattri").write_bytes(binary)
+                sidecar = writer.build_sidecar(arm.resolve(), {
+                    "source_commit": "a" * 40, "target": "linux-arm64",
+                    "packages": [package.name], "native_components": [],
+                    "executables": [{"package_file": package.name, "file": "kattri", "audit_scope": "test"}],
+                    "inventory_gaps": ["System libmpv2 version depends on the host."],
+                }, None)
+                (arm / "release-native-components.json").write_text(json.dumps(sidecar), encoding="utf-8")
+                result = self._run_fixture_binding(root, assets, out)
+                report = json.loads((out / "release-asset-binding.json").read_text(encoding="utf-8"))
+                if case == "valid":
+                    self.assertEqual(result, 0, report.get("issues"))
+                    record = next(p for p in report["release_assets"] if p["target"] == "linux-arm64")
+                    self.assertEqual(record["native_component_refs"], ["urn:kattri:system:libmpv2:" + record["sha256"]])
+                else:
+                    self.assertNotEqual(result, 0)
 
     def test_binder_links_real_package_hashes_and_preserves_claims(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

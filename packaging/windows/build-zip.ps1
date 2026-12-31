@@ -42,7 +42,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$productName = 'Jellyfin Kattri'
+$productName = 'Jetfin'
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 
 if (-not $OutputDir) {

@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
 import stat
 import sys
+import tarfile
 import uuid
 import zipfile
 import zlib
@@ -502,6 +505,72 @@ def package_suffix(path: Path) -> str | None:
     return suffix if suffix in PACKAGE_SUFFIXES else None
 
 
+def verify_arm64_deb(path: Path, version: str, executables: list[dict[str, Any]]) -> None:
+    """Check the exact system-libmpv package layout produced by build-arm64-deb.sh."""
+    deb_version = version.replace("-", "~") + "-1"
+    if path.name != f"kattri_{deb_version}_arm64.deb" or len(executables) != 1:
+        raise ValueError("unexpected ARM64 package or executable count")
+    # Read only our three ar members, in order. Never unpack paths onto the host.
+    with path.open("rb") as source:
+        if source.read(8) != b"!<arch>\n":
+            raise ValueError("invalid Debian archive")
+
+        def member(name: bytes, limit: int) -> bytes:
+            header = source.read(60)
+            if (len(header) != 60 or header[58:] != b"`\n"
+                    or header[:16].rstrip().removesuffix(b"/") != name):
+                raise ValueError("unexpected Debian archive member")
+            size = int(header[48:58])
+            if not 0 < size <= limit:
+                raise ValueError("Debian archive member outside size bounds")
+            data = source.read(size)
+            if len(data) != size or (size % 2 and source.read(1) != b"\n"):
+                raise ValueError("truncated Debian archive member")
+            return data
+
+        if member(b"debian-binary", 4) != b"2.0\n":
+            raise ValueError("unsupported Debian archive version")
+        for archive, limit in ((b"control.tar.gz", 1024**2), (b"data.tar.gz", 256 * 1024**2)):
+            with gzip.GzipFile(fileobj=io.BytesIO(member(archive, limit))) as compressed:
+                payload = compressed.read(limit + 1)
+            if len(payload) > limit:
+                raise ValueError("Debian payload outside size bounds")
+            required = "control" if archive.startswith(b"control") else "usr/bin/kattri"
+            verified = False
+            seen = set()
+            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as contents:
+                for index, item in enumerate(contents):
+                    name = item.name.removeprefix("./")
+                    if index >= 256 or name in seen or ".." in name.split("/") or name.startswith("/"):
+                        raise ValueError("invalid Debian member list")
+                    seen.add(name)
+                    if item.isdir():
+                        continue
+                    if item.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or item.size < 0 or item.size > limit:
+                        raise ValueError("unsupported Debian package member")
+                    if name != required:
+                        if required == "control" or not name.startswith("usr/share/") or ".so" in name or item.mode & 0o111:
+                            raise ValueError("unexpected payload in system-libmpv package")
+                        continue
+                    data = contents.extractfile(item).read()
+                    if required == "control":
+                        lines = data.decode("utf-8").splitlines()
+                        for field, value in (("Package", "kattri"), ("Architecture", "arm64"), ("Version", deb_version)):
+                            if [line for line in lines if line.startswith(field + ":")] != [field + ": " + value]:
+                                raise ValueError("incorrect Debian package metadata")
+                        depends = [line[8:] for line in lines if line.startswith("Depends:")]
+                        if len(depends) != 1 or "libmpv2" not in [part.strip() for part in depends[0].split(",")]:
+                            raise ValueError("missing required system libmpv2 dependency")
+                    elif (data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00"
+                          or not item.mode & 0o111 or hashlib.sha256(data).hexdigest() != executables[0]["sha256"]):
+                        raise ValueError("ARM64 executable does not match the exported evidence")
+                    verified = True
+                if not verified:
+                    raise ValueError("missing required Debian member")
+        if source.read(1):
+            raise ValueError("unexpected trailing Debian archive data")
+
+
 def verify_sidecar_checksum_files(asset_root: Path) -> list[str]:
     errors: list[str] = []
     for sidecar in asset_root.rglob("*.sha256"):
@@ -819,7 +888,7 @@ def _bind(args: argparse.Namespace) -> int:
             issues.append("native inventory sidecar has an unsupported schema version")
         if sidecar.get("source_commit") != args.source_commit:
             issues.append("native inventory sidecar commit does not match the release commit")
-        if target not in TARGETS:
+        if target not in TARGETS and target != "linux-arm64":
             issues.append("native inventory sidecar has an unknown platform target")
             continue
         if not isinstance(sidecar.get("inventory_gaps", []), list):
@@ -957,6 +1026,9 @@ def _bind(args: argparse.Namespace) -> int:
             issues.append("native_components must be a list in %s" % sidecar_path.name)
             native_entries = []
         components_by_package: dict[str, int] = {}
+        if target == "linux-arm64" and native_entries:
+            issues.append("system-libmpv ARM64 package must not claim a bundled library")
+            native_entries = []
         for entry in native_entries:
             package_file = entry.get("package_file") if isinstance(entry, dict) else None
             if not isinstance(package_file, str) or package_file not in validated_packages:
@@ -1007,7 +1079,7 @@ def _bind(args: argparse.Namespace) -> int:
             native_components.append(component)
 
         for package_file in validated_packages:
-            if components_by_package.get(package_file, 0) != 1:
+            if target != "linux-arm64" and components_by_package.get(package_file, 0) != 1:
                 issues.append("each package must have exactly one pinned libmpv entry: %s" % package_file)
 
         executable_entries = sidecar.get("executables", [])
@@ -1146,8 +1218,26 @@ def _bind(args: argparse.Namespace) -> int:
         issues.append("no final release package files were found")
 
     package_member_gaps: list[dict[str, str]] = []
+    system_libraries = []
     for package_path, package in package_assets.items():
         members = package_members_by_path.get(package_path, [])
+        if package["target"] == "linux-arm64":
+            try:
+                verify_arm64_deb(asset_root / package_path, release_version or "", package["package_executables"])
+            except (ValueError, OSError, EOFError, tarfile.TarError, zlib.error) as exc:
+                issues.append("ARM64 Debian verification failed (%s)" % type(exc).__name__)
+                continue
+            ref = "urn:kattri:system:libmpv2:" + package["sha256"]
+            package["native_component_refs"].append(ref)
+            system_libraries.append({
+                "type": "library", "name": "libmpv2", "bom-ref": ref,
+                "properties": [{"name": "kattri:source", "value": "Debian Depends field, provided by the target system"}],
+            })
+            package["member_content_verification"] = {
+                "status": "verified_declared_members", "verified_member_count": 2,
+                "scope": "Debian control metadata, system libmpv2 dependency and ARM64 executable hash.",
+            }
+            continue
         if package["format"] == "msi":
             if members:
                 try:
@@ -1261,7 +1351,7 @@ def _bind(args: argparse.Namespace) -> int:
         if not package["package_executables"]:
             issues.append("package has no executable hash record: %s" % package["file"])
 
-    native_bom_components: list[dict[str, Any]] = []
+    native_bom_components: list[dict[str, Any]] = list(system_libraries)
     dependencies: list[dict[str, Any]] = []
     for package in sorted(package_assets.values(), key=lambda item: item["path"]):
         package_ref = "urn:kattri:package:" + package["sha256"]

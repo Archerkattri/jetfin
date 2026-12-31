@@ -270,6 +270,79 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  windows-upgrade-rollback:
+    name: Upgrade and rollback MSI (${{ matrix.platform }} user)
+    if: github.event.workflow_run.name == 'Release (Windows packaging)' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            runner: windows-latest
+          - platform: arm64
+            runner: windows-11-arm
+    steps:
+      - name: Check out source from the triggering build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Download artifacts from the triggering build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: kattri-windows-${{ matrix.platform }}*
+          path: artifacts
+          merge-multiple: true
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify candidate MSI and check upgrade eligibility
+        id: candidate
+        shell: pwsh
+        env:
+          KATTRI_PLATFORM: ${{ matrix.platform }}
+          KATTRI_SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          KATTRI_ARTIFACT_ROOT: artifacts
+          KATTRI_LOG_DIR: smoke-logs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/tests/windows_upgrade_rollback.ps1 `
+            -ArtifactRoot $env:KATTRI_ARTIFACT_ROOT `
+            -Platform $env:KATTRI_PLATFORM `
+            -SourceCommit $env:KATTRI_SOURCE_COMMIT `
+            -LogDir $env:KATTRI_LOG_DIR `
+            -PreviousVersion '1.0.15' `
+            -CheckEligibility
+
+      - name: Upgrade and rollback per-user MSI
+        if: steps.candidate.outputs.eligible == 'true'
+        shell: pwsh
+        env:
+          KATTRI_PLATFORM: ${{ matrix.platform }}
+          KATTRI_SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          KATTRI_ARTIFACT_ROOT: artifacts
+          KATTRI_LOG_DIR: smoke-logs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/tests/windows_upgrade_rollback.ps1 `
+            -ArtifactRoot $env:KATTRI_ARTIFACT_ROOT `
+            -Platform $env:KATTRI_PLATFORM `
+            -SourceCommit $env:KATTRI_SOURCE_COMMIT `
+            -LogDir $env:KATTRI_LOG_DIR `
+            -PreviousVersion '1.0.15'
+
+      - name: Upload upgrade and rollback logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-upgrade-rollback-smoke-${{ matrix.platform }}
+          path: smoke-logs/
+          if-no-files-found: warn
+          retention-days: 30
+
   macos:
     name: Mount DMG and launch universal app
     if: github.event.workflow_run.name == 'Release macOS universal' && github.event.workflow_run.conclusion == 'success'

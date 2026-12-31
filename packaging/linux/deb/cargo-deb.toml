@@ -14,19 +14,19 @@
 
 [package.metadata.deb]
 name = "kattri"
-maintainer = "Jellyfin Kattri <krishiattriwork@gmail.com>"
+maintainer = "Jetfin <krishiattriwork@gmail.com>"
 priority = "optional"
 changelog = "../../packaging/linux/deb/changelog"
 section = "video"
 # No license-file: it would copy the full GPL text into the package copyright file, which lintian
 # rejects. The crate license (GPL-3.0-only) is written as a short entry that points at
 # /usr/share/common-licenses/GPL-3.
-copyright = "2026 Jellyfin Kattri contributors"
+copyright = "2026 Jetfin contributors"
 # Strip the packaged binary. Release builds carry no debug info (profile debug = 0), so there
 # is no dbgsym package; stripping still removes the remaining symbols.
 separate-debug-symbols = true
 extended-description = """
-Jellyfin Kattri is a native client for Jellyfin media servers. Playback uses the
+Jetfin is a native client for Jellyfin media servers. Playback uses the
 bundled pinned libmpv runtime and the native libraries listed as package dependencies."""
 depends = "$auto, libass9, libva2, libva-drm2, libuchardet0, libxfixes3, libx11-6, libasound2, libpulse0, libdrm2, libgbm1, libegl1, zlib1g, libstdc++6, libxkbcommon-x11-0"
 assets = [
