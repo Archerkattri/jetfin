@@ -10,10 +10,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml"><img src="https://github.com/Archerkattri/jetfin/actions/workflows/rust-client-ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/downloads/Archerkattri/jetfin/total?label=GitHub%20downloads&color=2ea043" alt="Total GitHub downloads"></a>
+  <a href="https://community.chocolatey.org/packages/jetfin"><img src="https://img.shields.io/chocolatey/dt/jetfin?label=Chocolatey%20downloads&color=80b5e3" alt="Total Chocolatey downloads"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="License: GPL-3.0-only"></a>
 </p>
 
 <p align="center">
@@ -24,7 +24,8 @@
 </p>
 
 <p align="center">
-  <a href="#install">Stable</a>
+  <a href="#features">Features</a>
+  &middot; <a href="#install">Stable</a>
   &middot; <a href="#nightly">Dev / Nightly</a>
   &middot; <a href="#channels">Stores</a>
   &middot; <a href="#tour">Screenshots</a>
@@ -39,7 +40,7 @@
 
 <p align="center">
   <strong>Latest stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.15"><code>v1.0.15</code></a> (Surprise Me, cast details, lower Linux/macOS sign-in memory) &middot;
-  <strong>Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><code>v1.0.16-dev.3</code></a> (UI polish, dialogue search, interactive stories, anime canon mode, intro/outro skip)
+  <strong>Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3"><code>v1.0.16-dev.3</code></a> (UI polish, dialogue search, interactive stories, anime canon mode, intro/outro skip, unified card grids)
 </p>
 
 ---
@@ -53,12 +54,49 @@
 
 | | |
 | --- | --- |
-| **Pure native Rust** | Built with `egui` + OpenGL. No Electron, no Chromium, no WebView. |
-| **`libmpv` playback** | Hardware decoding, track memory, subtitle styling, intro/credit skip, and a loopback relay that keeps your Jellyfin token out of `libmpv`. |
-| **Synced ambient UI** | Hero and ambient glow rotate in lockstep and follow hover or D-pad focus across browse rows. |
-| **Full Jellyfin suite** | Movies, Series, Music queue, Collections, Playlists, Live TV guide, Watch Together (SyncPlay), Devices, Requests &amp; Manage, Downloads, and Search. |
-| **Desktop &amp; 10-foot TV** | Standard, Large, and TV scale with keyboard, mouse, and gamepad/D-pad controls plus Light, Dark, Warm Dark, and custom themes. |
-| **Security first** | Zeroized secrets, redacted logs, remote plain HTTP refused unless opted in, OS credential store. |
+| **Pure native Rust** | Built with `egui` + OpenGL. Zero Electron, zero Chromium, zero Tauri, zero WebView. |
+| **Cross-platform &amp; Pi** | Windows (x64 &amp; ARM64 MSI / portable ZIP), macOS Universal (DMG / PKG), Linux x64 (AppImage, `.deb`, `.rpm`, Flatpak, `.run`), **Raspberry Pi ARM64** (`.deb`, system `libmpv2`), and **signed Android TV / Fire OS APKs**. |
+| **`libmpv` playback** | Hardware decoding, Picture-in-Picture, track memory, subtitle styling, intro/outro/credits skip, **Dialogue Search**, **Interactive Stories**, **Anime Canon Mode**, and a loopback relay that keeps your Jellyfin token out of `libmpv`. |
+| **Full Jellyfin suite** | Movies, Series, **dedicated Music library + Queue + Lyrics**, Collections, Playlists, **Live TV &amp; 24-hour guide**, **Watch Together (SyncPlay)**, Devices, **Seerr / Radarr / Sonarr Requests &amp; Manage**, Offline Downloads, and global Search. |
+| **Multi-server &amp; 115 locales** | Multiple saved servers with linked-server search/handoff, profile avatars &amp; Kids Mode, **115 interface languages** (including RTL), and automatic copy-forward migration from legacy `Jellyfin Kattri` data directories. |
+| **Desktop &amp; 10-foot TV** | Standard, Large, and TV scale with keyboard, mouse, and gamepad/D-pad controls; Light, Dark, Warm Dark, and custom theme colors with a contrast slider. |
+| **Easy installs &amp; security** | Available via **GitHub Releases, Scoop, Homebrew, Chocolatey (`1.0.15` approved), and AppImageHub**; SHA-256 verified updates, zeroized secrets, redacted logs, remote plain HTTP refused unless opted in, OS credential store. |
+
+---
+
+<a id="features"></a>
+## Feature &amp; Platform Matrix
+
+Verified against the current codebase and `v1.0.15` / `v1.0.16-dev` builds. No companion server is required.
+
+| Capability | Status | Notes |
+| --- | --- | --- |
+| **Zero WebView / pure Rust** | Supported | `egui` + OpenGL UI, runtime `libmpv` playback (no Electron, Chromium, or Tauri). |
+| **Windows (x64 &amp; ARM64)** | Supported | MSI, portable ZIP, Scoop, Chocolatey (`1.0.15`). WinGet PR open. |
+| **macOS (Universal)** | Supported | DMG, PKG, Homebrew Cask (`1.0.15`). Ad-hoc signed (not notarized). |
+| **Linux (x64)** | Supported | AppImage, `.deb`, `.rpm`, Flatpak, `.run`, AppImageHub. |
+| **Raspberry Pi (ARM64)** | Supported | `.deb` package using system `libmpv2`. |
+| **Android TV &amp; Fire TV (Fire OS)** | Preview | Signed ARM64 &amp; Universal APKs running shared Rust/`egui` + `libmpv`. Fire OS sideloading untested on physical hardware; Vega OS not supported. |
+| **Intro / outro / credits skip** | Supported | Uses Jellyfin MediaSegments and normalized chapter titles (manual button or auto-skip). |
+| **Trickplay seek previews** | Supported | Bounded 64 MiB preview cache with hover thumbnails. |
+| **Dialogue search** | Supported | Search loaded subtitle lines and jump straight to the timestamp. |
+| **Interactive stories &amp; Anime Canon Mode** | Supported | Opt-in in `1.0.16-dev` builds. |
+| **Picture-in-Picture (PiP)** | Supported | Remembers window placement and size across sessions. |
+| **Automatic refresh-rate switching** | Supported | Platform-dependent display mode matching with restore on exit (`display_switch.rs`). |
+| **External players** | Supported | MPV (with IPC progress sync), VLC (resume offset), and Custom executables routed through the credential-isolated loopback relay. |
+| **Hardware decoding &amp; codecs** | Hardware-dependent | Powered by `libmpv` (HEVC/4K, AV1, ASS subtitles). HDR10, Dolby Vision, TrueHD, and DTS-HD MA depend on OS, GPU, display, and audio receiver; not yet independently benchmarked across all hardware. |
+| **Music library, Queue &amp; Lyrics** | Supported | Dedicated Music view, queue management, and synced/plain lyrics. |
+| **Live TV &amp; 24-hour guide** | Supported | Channels, EPG grid, and stream playback. |
+| **Watch Together (SyncPlay)** | Supported | Native Jellyfin SyncPlay room controls. |
+| **Seerr / Radarr / Sonarr** | Supported | Built-in **Requests &amp; Manage** with Discover, Requests, Movies, Series, Calendar (split month view), Wanted, and Queue. |
+| **Offline downloads** | Preview | Download queue and local storage wired; full end-to-end offline QA remains open. |
+| **Custom themes &amp; ambient backdrop** | Supported | Dark, Warm Dark, Light, custom RGB accent overrides, contrast boost, and debounced artwork ambient backdrops. |
+| **Multi-server &amp; failover** | Supported | Multiple saved servers with linked-server search/handoff and profile switcher. |
+| **Cross-device preferences** | Supported | Syncs account display preferences through Jellyfin. |
+| **Server admin &amp; Metadata Manager** | Supported | Built-in user/admin views and metadata editing for administrator accounts. |
+| **Gamepad / D-pad 10-foot TV UI** | Supported | Standard, Large, and TV scale with keyboard, mouse, and controller navigation. |
+| **Localization &amp; accessibility** | Supported | 115 interface locales (including RTL), reduced motion, focus rings, and scalable UI. |
+| **iOS / Apple TV / Tizen / webOS / Roku / Xbox** | Not supported | Native Rust targets only; Roku and Tizen prototypes are archived. |
 
 ---
 
@@ -196,7 +234,7 @@ Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (Smar
 | **Linux x64** | [AppImage](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage) &middot; [.deb](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri_1.0.15-1_amd64.deb) &middot; [.rpm](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-1.x86_64.rpm) &middot; [Flatpak](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.flatpak) &middot; [.run](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/JellyfinKattri-1.0.15-linux.run) |
 | **Android TV / Fire OS** | [ARM64 APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk) ([SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-arm64-v8a.apk.sha256)) &middot; [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk) ([SHA-256](https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/Jetfin-TV-1.0.15-universal.apk.sha256)) |
 
-> **Updating from 1.0.12 or 1.0.13?** Install `1.0.15` once to restore in-app updates (**Update now** banner or **Settings → General / About → Updates**), or run:
+> **Updating from 1.0.12 or 1.0.13?** Install `1.0.15` once to restore in-app updates (**Update now** banner or **Settings → About → Updates**), or run:
 > ```powershell
 > Invoke-WebRequest -Uri "https://raw.githubusercontent.com/Archerkattri/jetfin/rust-main/scripts/update-jetfin.ps1" -OutFile "$env:TEMP\update-jetfin.ps1"
 > powershell -ExecutionPolicy Bypass -File "$env:TEMP\update-jetfin.ps1"
@@ -207,7 +245,7 @@ Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (Smar
 
 [**v1.0.16-dev.3**](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16-dev.3) adds dialog/UI polish, Escape-ownership fixes, dialogue search, opt-in interactive stories, anime canon mode, intro/outro skip buttons, and off-thread QA screenshot encoding. Pre-release installers are built by the tagged release workflow; [Stable](#install) remains `v1.0.15`.
 
-Stable is the default. Starting with `1.0.16-dev.1`, choose **Settings → General → Updates → Release channel → Dev / Nightly** to see pre-releases. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
+Stable is the default. Starting with `1.0.16-dev.1`, choose **Settings → About → Updates → Release channel → Dev / Nightly** to see pre-releases. On Windows, add `-Channel nightly` to the updater command above once an MSI and its checksum are available. [Signed Android TV and Fire OS APKs](packaging/android-tv/README.md) stay on Stable.
 
 <a id="channels"></a>
 ### Stores &amp; Availability
