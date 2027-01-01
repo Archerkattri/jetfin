@@ -5,11 +5,11 @@
 
 appimageTools.wrapType2 (finalAttrs: {
   pname = "jetfin";
-  version = "1.0.15";
+  version = "1.0.16";
 
   src = let version = finalAttrs.version; in fetchurl {
     url = "https://github.com/Archerkattri/jetfin/releases/download/v${version}/kattri-${version}-linux-x64.AppImage";
-    hash = "sha256-paUhCWl5hzWdDM8mLQX9tPpxutZB/as6h6j8o01okPs=";
+    hash = "sha256-0kjz2FSHp7rKhVuT+pojYaQLcXc9TqUKAWppxPxh7mE=";
   };
 
   extraInstallCommands = ''

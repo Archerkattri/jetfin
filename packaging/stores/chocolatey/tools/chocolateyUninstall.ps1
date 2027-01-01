@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 
 # A per-user MSI must run in its original user context. Elevate only machine installs.
 $productCodes = @(
-  '{0D5DC515-3F4C-4C19-B770-1E80F9AB3C2B}',
-  '{D42E679C-D36A-4C9C-9967-43534B187F91}'
+  '{48FF76E0-D735-40D5-8DC4-1CD9AC3677D7}',
+  '{31EF7FAA-E81A-4CB8-B795-F8DDA9736284}'
 )
 
 foreach ($productCode in $productCodes) {

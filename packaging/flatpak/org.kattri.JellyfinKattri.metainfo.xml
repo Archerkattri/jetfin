@@ -67,6 +67,11 @@
   </screenshots>
 
   <releases>
+    <release version="1.0.16" date="2026-12-31">
+      <description>
+        <p>Pick a title from Next Up with Surprise Me, browse responsive request grids and select a viewer with the keyboard.</p>
+      </description>
+    </release>
     <release version="1.0.15" date="2026-12-29">
       <description>
         <p>Pick a movie with Surprise Me, see cast details during playback and use less memory at sign-in on Linux and macOS. Keep update progress visible during installation.</p>

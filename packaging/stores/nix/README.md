@@ -1,6 +1,6 @@
 # Jetfin Nix package (Linux x86_64)
 
-Optional distribution scaffold for the published Jetfin 1.0.15 AppImage.
+Optional distribution scaffold for the published Jetfin 1.0.16 AppImage.
 `jetfin.nix` wraps the release AppImage with `appimageTools.wrapType2` and
 installs the desktop entry and icon from the extracted AppImage. `default.nix`
 is a convenience wrapper for `nix-build`.
@@ -17,12 +17,12 @@ nixpkgs maintainer review. It is a local expression only.
 
 | Field | Value |
 | --- | --- |
-| Version | `1.0.15` |
-| Asset | `kattri-1.0.15-linux-x64.AppImage` |
-| URL | `https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage` |
-| SHA-256 (hex) | `a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb` |
-| SHA-256 (SRI) | `sha256-paUhCWl5hzWdDM8mLQX9tPpxutZB/as6h6j8o01okPs=` |
-| Size | 30,779,896 bytes |
+| Version | `1.0.16` |
+| Asset | `kattri-1.0.16-linux-x64.AppImage` |
+| URL | `https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/kattri-1.0.16-linux-x64.AppImage` |
+| SHA-256 (hex) | `d248f3d85487a7baca855b93fa9a2361a40b71773d4ea50a016a69c4fc61ee61` |
+| SHA-256 (SRI) | `sha256-0kjz2FSHp7rKhVuT+pojYaQLcXc9TqUKAWppxPxh7mE=` |
+| Size | 31,930,872 bytes |
 
 ## Usage (unvalidated)
 

@@ -73,8 +73,8 @@ This table covers 1.0.16. Preview features may have platform or hardware limitat
 | Capability | Status | Notes |
 | --- | --- | --- |
 | **Zero WebView / pure Rust** | Supported | `egui` + OpenGL UI, runtime `libmpv` playback (no Electron, Chromium, or Tauri). |
-| **Windows (x64 &amp; ARM64)** | Supported | MSI, portable ZIP, Scoop, Chocolatey (`1.0.15`). WinGet PR open. |
-| **macOS (Universal)** | Supported | DMG, PKG, Homebrew Cask (`1.0.15`). Ad-hoc signed (not notarized). |
+| **Windows (x64 &amp; ARM64)** | Supported | MSI, portable ZIP, Scoop (`1.0.16`), Chocolatey. WinGet PR open. |
+| **macOS (Universal)** | Supported | DMG, PKG, Homebrew Cask (`1.0.16`). Ad-hoc signed (not notarized). |
 | **Linux (x64)** | Supported | AppImage, `.deb`, `.rpm`, Flatpak, `.run`, AppImageHub. |
 | **Raspberry Pi (ARM64)** | Supported | `.deb` package using system `libmpv2`. |
 | **Android TV &amp; Fire TV (Fire OS)** | Preview | Signed ARM64 &amp; Universal APKs running shared Rust/`egui` + `libmpv`. Download the [1.0.16 APKs](#install). Fire OS sideloading untested on physical hardware; Vega OS not supported. |
@@ -211,18 +211,20 @@ Screenshots are captured from Jetfin 1.0.16 against the fictional showcase libra
 ### Package Managers
 
 ```powershell
-# Windows — Scoop (x64 & ARM64, v1.0.15)
+# Windows — Scoop (x64 & ARM64, v1.0.16)
 scoop bucket add jetfin https://github.com/Archerkattri/scoop-jetfin
 scoop install jetfin/jetfin
 
-# Windows — Chocolatey (x64 & ARM64, v1.0.15)
+# Windows — Chocolatey (x64 & ARM64)
 choco install jetfin
 ```
 
 ```sh
-# macOS — Homebrew Cask (Universal, v1.0.15)
+# macOS — Homebrew Cask (Universal, v1.0.16)
 brew install --cask archerkattri/jetfin/jetfin
 ```
+
+For the development preview, use `scoop install jetfin/jetfin-dev` after adding the bucket or `brew install --cask archerkattri/jetfin/jetfin@dev`. Close stable before running the preview because they share desktop settings.
 
 ### Stable Downloads (`v1.0.16`)
 
@@ -272,18 +274,17 @@ Stable is the default. Choose a release channel in **Settings > About > Updates*
 <a id="channels"></a>
 ### Stores &amp; Availability
 
-*Checked Dec 30, 2026.* [GitHub Releases](https://github.com/Archerkattri/jetfin/releases/latest) is the canonical source for stable downloads and checksums.
+*Checked Jan 1, 2027.* [GitHub Releases](https://github.com/Archerkattri/jetfin/releases/latest) is the canonical source for stable downloads and checksums.
 
 | Channel | Status |
 | --- | --- |
-| [Scoop](https://github.com/Archerkattri/scoop-jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.15`) |
-| [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) (macOS Universal) | **Available** (`1.0.15`) |
-| [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Approved** ([`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15)) |
+| [Scoop](https://github.com/Archerkattri/scoop-jetfin) (Windows x64 &amp; ARM64) | **Available** (`1.0.16`) |
+| [Homebrew](https://github.com/Archerkattri/homebrew-jetfin) (macOS Universal) | **Available** (`1.0.16`) |
+| [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Approved** ([`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15)) · `1.0.16` submitted |
 | [AppImageHub](https://appimage.github.io/Jetfin/) (Linux x64) | **Listed** (links to GitHub AppImage) |
 | Flatpak (Linux x64) | **Direct download** (`flatpak install --user ./kattri-1.0.16-linux-x64.flatpak`); no Flathub listing |
 | Android TV / Fire OS | **Direct download** or **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
-| [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) (Windows) | **PR open** (`Archerkattri.Jetfin` `1.0.15`) |
-| [IzzyOnDroid](https://codeberg.org/IzzyOnDroid/repodata/issues/1254) (Android TV) | **Inclusion request open** |
+| [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) (Windows) | **PR open** (`Archerkattri.Jetfin` `1.0.16`) |
 | [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) (Fire TV) | **Paused / not pursuing** (`1.0.14` rejected for demo credentials + category; sideload APK/Obtainium works) |
 | [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) · [F-Droid](packaging/fdroid/README.md) | **Recipes only** (Snap/Nix checked in CI; F-Droid offline recipe WIP; no Play Store release) |
 

@@ -1,6 +1,6 @@
 # Jetfin Snapcraft scaffold (Linux x86_64)
 
-Optional distribution scaffold that packages the published Jetfin 1.0.15
+Optional distribution scaffold that packages the published Jetfin 1.0.16
 Linux x64 AppImage for Snapcraft. Snap installation and launch under
 strict confinement remain unvalidated.
 
@@ -21,8 +21,8 @@ metadata/screenshots.
 ## What `snapcraft.yaml` does
 
 - `base: core22`, `confinement: strict`, `architectures: [amd64]`.
-- Downloads the pinned `v1.0.15` AppImage from GitHub Releases with
-  `source-checksum: sha256/a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb`
+- Downloads the pinned `v1.0.16` AppImage from GitHub Releases with
+  `source-checksum: sha256/d248f3d85487a7baca855b93fa9a2361a40b71773d4ea50a016a69c4fc61ee61`
   (same digest as `packaging/stores/aur/PKGBUILD` and the release asset).
 - Extracts the AppImage at build time with `--appimage-extract` into
   `opt/jetfin`. It does not mount the AppImage at runtime because strict snaps
@@ -63,7 +63,7 @@ Snapcraft and its build provider configured, run from the repository root:
 ```sh
 cd packaging/snap
 snapcraft pack
-sudo snap install --dangerous ./jetfin_1.0.15_amd64.snap
+sudo snap install --dangerous ./jetfin_1.0.16_amd64.snap
 snap connections jetfin
 jetfin
 ```

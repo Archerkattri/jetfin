@@ -4,7 +4,7 @@ This directory contains draft F-Droid main-repository metadata and an unvalidate
 source-only offline recipe for the Android TV app `org.jetfin.tv`.
 
 - `org.jetfin.tv.yml` and `recipes/proposed-build-metadata.yml` are parsed-equal
-  draft metadata pinned to `v1.0.15` / `versionCode 1000015`. Both are disabled at
+  draft metadata pinned to `v1.0.16` / `versionCode 1000016`. Both are disabled at
   top level (`Disabled:`) and build level (`disable:`), and have not been validated
   with `fdroid lint` or `fdroid build`/the F-Droid buildserver.
 - `recipes/` contains the source build steps and static tests; see
@@ -46,7 +46,7 @@ source-only offline recipe for the Android TV app `org.jetfin.tv`.
      mode.
 4. **Metadata integration.** Both metadata files reference the source recipe
    commands, Cargo vendoring (`CARGO_HOME=...`), unsigned output and
-   `output: target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk`. They
+   `output: target/android-tv/Jetfin-TV-1.0.16-arm64-v8a-unsigned.apk`. They
    run from the repository root (no `subdir`). A draft `sudo:` apt package list
    is included for native build tools but is unvalidated.
 5. **Validator scope.** `recipes/validate_recipes.py` checks only the F-Droid
@@ -123,7 +123,7 @@ CARGO_HOME="$PWD/target/fdroid/cargo-home" \
    The ARMv7/universal source path is not in the draft metadata and
    `build.py`'s ARMv7 `source.txt` still names the old `media-kit` prebuilt
    release.
-5. **Revision/update tracking.** The draft pins the v1.0.15 release commit.
+5. **Revision/update tracking.** The draft pins the v1.0.16 release commit.
    `versionCode` is computed by `build.py` and passed to
    `aapt2` rather than read from `AndroidManifest.xml`; `UpdateCheckMode: Static`
    /manual build blocks remain until a validated extraction path exists.

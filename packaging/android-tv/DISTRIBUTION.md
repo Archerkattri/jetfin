@@ -230,14 +230,13 @@ repository before relying on the URL).
 
 ## Fastlane metadata
 
-Location: `fastlane/metadata/android/en-US/` (supported by F-Droid and configured by URL
-for IzzyOnDroid).
+Location: `fastlane/metadata/android/en-US/` (supported by F-Droid).
 
 | File | Value / requirement |
 | --- | --- |
 | `title.txt` | `Jetfin` |
 | `short_description.txt` | 62 characters (limit 80), plain text, no trailing period |
-| `full_description.txt` | Plain text, under 3,500 characters (limits: 4,000 for F-Droid/Play, IzzyOnDroid recommends margin for HTML conversion) |
+| `full_description.txt` | Plain text, under 3,500 characters (limit 4,000 for F-Droid/Play) |
 | `images/icon.png` | 512x512 RGBA PNG, upscaled from `packaging/icons/kattri-128.rgba` |
 | `images/featureGraphic.png` | 1024x500 24-bit RGB PNG (no alpha) |
 | `images/tvBanner.png` | 1280x720 24-bit RGB PNG (Play store TV banner size; in-APK launcher banner is separately generated at 320x180) |
@@ -245,10 +244,7 @@ for IzzyOnDroid).
 
 Six emulator 16:9 Android TV screenshots are committed under
 `images/tvScreenshots/` (`01-tv-home.png` through `06-tv-collections.png`).
-**Still missing:** physical-hardware Android TV/Fire TV screenshots (and
-`phoneScreenshots/` if IzzyOnDroid's review requires its currently selected
-screenshot folder; IzzyOnDroid says it picks `phoneScreenshots` even for TV
-listings). The existing `assets/screenshots/*.jpg` are desktop captures and must
+**Still missing:** physical-hardware Android TV/Fire TV screenshots. The existing `assets/screenshots/*.jpg` are desktop captures and must
 not be passed off as TV screenshots. Capture unaltered screenshots on real
 Android TV hardware when available before final store verification. The
 Fastlane metadata is therefore prepared with emulator screenshots but not yet
@@ -259,7 +255,6 @@ hardware-validated.
 | Channel | What is viable now | Blockers / decisions before submission |
 | --- | --- | --- |
 | GitHub Releases + Obtainium | Owner-signed, non-debuggable ARM64 and universal ARM64+ARMv7 APKs + checksums are attached to the `v1.0.16` GitHub Release; Obtainium and Downloader URLs are live. | No real-device/playback validation was done. Debug-preview users must uninstall once to move to the owner key. |
-| IzzyOnDroid | Matches the preferred model: developer-signed release APK attached to GitHub Releases, FOSS app, stable package ID, Fastlane metadata, and 6 emulator TV screenshots. The updated ARM64 APK is 29,628,943 bytes (under the 30 MB limit); the universal APK is 44,382,968 bytes and over the limit. It does not require building from source. | **Submitted:** Codeberg issue #1254 is open and awaiting review. **AI policy:** apps fully or partly created by generative AI are rejected, including code; the submission is flagged for LLM review. Physical-device validation and real hardware screenshots are still missing. |
 | F-Droid main | Fastlane metadata and FOSS license are suitable starting points. `build.py` now supports `--signing unsigned` (aligned `-unsigned.apk`, no signer key) and `--offline`/`--artifact-dir`; an unvalidated draft source-only recipe and disabled metadata live in `packaging/fdroid/` (source-built libmpv/FFmpeg/libplacebo/dav1d harness, source-built Rustls verifier AAR, Cargo vendoring, SHA-256 offline wrapper). | **Not yet buildable/proven:** the draft metadata is disabled and has not been run through `fdroid lint`/`fdroid build`, a Linux buildserver, NDK, or a real APK build. `build.py`'s default network path still downloads the prebuilt libmpv archive from a GitHub Release (`jason-yau/mpv-prebuilt`) and the Rustls verifier AAR from `raw.githubusercontent.com`; the recipe still needs Linux validation, buildserver network/cache and toolchain confirmation, Cargo source staging, a post-recipe commit SHA, and real device/playback validation. Upgrade tracking stays static/manual because `versionCode` is computed by `build.py` and passed to `aapt2` rather than stored in `AndroidManifest.xml`. F-Droid signs builds with its own key unless reproducible builds are established; switching loses Android app data. No adopted AI-specific rule was found in the published Inclusion Policy; a GitLab proposal exists (see AI section). |
 | Amazon Appstore (Fire OS) | Account registered, identity verified, app created (`amzn1.devportal.mobileapp.df832444ac464754b5251ab70c5d7442`), universal ARM64+ARMv7 APK uploaded, and 81 of 106 Fire TV entries selected (all entries Amazon enabled for the APK). Store listing, 6 1920x1080 TV screenshots, 13/13 content rating, privacy label, and free pricing saved. | Fire OS 16 requires `targetSdkVersion` 36, so API 34 is not eligible for Fire OS 16; 22 legacy Fire TV entries were disabled in the console and 3 Vega TV entries require VPKG. The last reported submission state was in review. Confirm the current state in the developer console before resubmitting. Amazon re-signs/wraps the APK; reviewer test credentials/public demo server and physical Fire TV validation remain. No separate AI-code ban was found in the Appstore Policy Center, but Appstore Content Policy still applies. |
 | Google Play TV | Target API 34 satisfies the current Play Android TV target requirement. Manifest has Leanback launcher, 320x180 banner, touchscreen and other mobile hardware marked optional, and the universal release path now bundles both ARM64 and ARMv7 native libraries. | **Hard blockers:** (1) Google Play requires an Android App Bundle for new apps and all TV app updates (TV-G1); this repository has no Gradle/AAB pipeline. (2) TV-G6 (effective 2026-08-01) requires both 32-bit and 64-bit architectures plus 16 KB page-size support; the universal APK covers both ABIs, but 16 KB readiness of the 32-bit libmpv and AAB output remain unvalidated. (3) Only emulator Android TV screenshots exist so far. Also needs a Play Console account (US$25 one-time fee), Play App Signing, new-personal-account closed testing with 12 continuous testers for 14 days and production-access review, reviewer sign-in credentials, privacy/data-safety/content-rating declarations. Play re-signing/certificate strategy must be decided before mixing GitHub and Play installs. |
@@ -284,12 +279,6 @@ hardware-validated.
   (AI allowed, contributor accountable, review and licensing responsibility, optional
   disclosure). That is a proposal, not a verified adopted inclusion rule; no AI ban was
   found in official F-Droid inclusion documentation.
-- **IzzyOnDroid:** explicit AI policy: strongly opposed to apps fully or partly created
-  with generative AI. "Vibe-coded apps will be rejected"; README/changelog/documentation
-  LLM text is allowed, and read-only research/brainstorming/debugging is acceptable if
-  output is not included in app code. This is a real eligibility risk for any
-  LLM-authored repository code, and the owner must make the provenance decision before
-  requesting inclusion.
 
 ## Fire OS, Vega OS, phone/tablet and AAB boundaries
 
@@ -399,8 +388,7 @@ Rust/NDK target. AAB output has not been attempted or validated.
   code calls `Process.killProcess` in `onDestroy` after native shutdown because Winit is
   one event loop per process in the dedicated `:tv` process.
 - **Size:** the ARM64 APK includes libmpv; `target/android-tv` downloads are cached
-  outside git. The workflow limit and IzzyOnDroid's 30 MB per-APK limit are checked
-  against the actual build below.
+  outside git. Check the workflow limit against the actual build.
 
 ## Platform changes requiring a separate decision (feasibility only)
 
@@ -428,7 +416,7 @@ These are not implemented:
    and test process death, reboot and update before store submission.
 5. **Play signing/cross-store strategy:** decide whether to upload the owner key as the
    Play app signing key (keeping one certificate where possible), or distribute the
-   Play-signed universal APK from Play Console on GitHub/Izzy, and document that
+   Play-signed universal APK from Play Console on GitHub, and document that
    Amazon-signed and F-Droid-signed builds are separate certificate identities.
 6. **Vega OS client:** separate VPKG app/architecture if desired; see above.
 7. **Phone/tablet client variant:** separate UI/manifest/API 36 track if desired.
@@ -478,8 +466,6 @@ ID/TV features, debug and release signing inputs, Fastlane limits/images/changel
   `lib/arm64-v8a/libmpv.so`, `assets/licenses/jetfin.txt`,
   `assets/licenses/rust-crates.txt`, 16 libmpv license/notice files and
   `assets/licenses/libmpv/source.txt`.
-- **IzzyOnDroid size:** 29,215,247 bytes is below its 30 MB limit, with only about
-  0.78 MB decimal headroom.
 
 **Preserved debug path:** running the default command (`--profile release`, no `--signing`
 argument) produced `target/android-tv/Jetfin-TV-1.0.12-arm64-v8a-debug.apk`,
@@ -547,11 +533,6 @@ AAB generation; 32-bit native build; Vega OS; real TV screenshots; any store rev
   https://f-droid.org/docs/Build_Metadata_Reference/
 - F-Droid proposed interim generative-AI policy (proposal, not verified as adopted):
   https://gitlab.com/fdroid/admin/-/work_items/699
-- IzzyOnDroid App Inclusion Policy (signing, releases, size, AI policy):
-  https://izzyondroid.org/docs/general/AppInclusionPolicy/
-- IzzyOnDroid Fastlane and new-inclusion review notes:
-  https://izzyondroid.org/docs/general/Fastlane/ and
-  https://izzyondroid.org/contributing/NewAppInclusions/
 - Obtainium tracking documentation:
   https://wiki.obtainium.imranr.dev/app_tracking/
 - Downloader by AFTVnews listing / sideload workflow:

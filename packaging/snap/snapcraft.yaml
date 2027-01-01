@@ -1,10 +1,10 @@
-# Snapcraft scaffold for Jetfin 1.0.15 (Linux x64 AppImage payload).
+# Snapcraft scaffold for Jetfin 1.0.16 (Linux x64 AppImage payload).
 #
 # Installation and playback under strict confinement still need runtime checks.
 # See README.md for build evidence and interface connections.
 #
-# The published AppImage is pinned by URL and SHA-256 (v1.0.15 release asset,
-# 30,779,896 bytes, same digest as packaging/stores/aur/PKGBUILD). It is
+# The published AppImage is pinned by URL and SHA-256 (v1.0.16 release asset,
+# 31,930,872 bytes, same digest as packaging/stores/aur/PKGBUILD). It is
 # extracted at build time because FUSE mounts are unavailable inside strict
 # snap confinement; the launcher runs the extracted usr/bin/kattri with the
 # bundled usr/lib on LD_LIBRARY_PATH, matching packaging/linux/appimage/AppRun.
@@ -12,7 +12,7 @@
 name: jetfin
 title: Jetfin
 base: core22
-version: '1.0.15'
+version: '1.0.16'
 summary: Browse and play media from your Jellyfin server
 description: |
   Jetfin is a native desktop client for Jellyfin built with egui and libmpv.
@@ -54,9 +54,9 @@ apps:
 parts:
   jetfin-appimage:
     plugin: nil
-    source: https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage
+    source: https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/kattri-1.0.16-linux-x64.AppImage
     source-type: file
-    source-checksum: sha256/a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb
+    source-checksum: sha256/d248f3d85487a7baca855b93fa9a2361a40b71773d4ea50a016a69c4fc61ee61
     override-build: |
       set -eu
       set -- "$CRAFT_PART_SRC"/kattri-*-linux-x64.AppImage

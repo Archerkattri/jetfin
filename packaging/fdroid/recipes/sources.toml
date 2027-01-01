@@ -9,13 +9,13 @@
 schema_version = 1
 
 [release]
-version = "1.0.15"
-appimage_name = "kattri-1.0.15-linux-x64.AppImage"
-appimage_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.15/kattri-1.0.15-linux-x64.AppImage"
-appimage_sha256 = "a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb"
-appimage_size = 30779896
+version = "1.0.16"
+appimage_name = "kattri-1.0.16-linux-x64.AppImage"
+appimage_url = "https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/kattri-1.0.16-linux-x64.AppImage"
+appimage_sha256 = "d248f3d85487a7baca855b93fa9a2361a40b71773d4ea50a016a69c4fc61ee61"
+appimage_size = 31930872
 # Release tag and Android source revision.
-tag_commit = "d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08"
+tag_commit = "2b0811d0f8027184960431fd8c696679347b744e"
 
 [android_build]
 package_id = "org.jetfin.tv"

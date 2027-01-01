@@ -280,7 +280,7 @@ been run through an actual APK build here.
 `packaging/fdroid/org.jetfin.tv.yml` and `proposed-build-metadata.yml` are
 parsed-equal disabled drafts for fdroiddata `metadata/org.jetfin.tv.yml`, with
 the source prebuild/build commands above and `--signing unsigned` output
-`target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk`. They are
+`target/android-tv/Jetfin-TV-1.0.16-arm64-v8a-unsigned.apk`. They are
 **not linted or built** with fdroidserver. Remaining items before enabling or
 submitting:
 
@@ -311,7 +311,6 @@ submitting:
   still missing (see `packaging/android-tv/DISTRIBUTION.md`).
 - F-Droid's published Inclusion Policy was checked earlier and had no
   AI-tooling clause; a GitLab proposal exists. Recheck before submitting.
-  IzzyOnDroid has a separate AI-code eligibility policy.
 
 ## Files
 

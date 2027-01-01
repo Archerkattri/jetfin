@@ -62,11 +62,11 @@ class SourcesTests(unittest.TestCase):
         release = sources["release"]
         self.assertEqual(
             release["appimage_sha256"],
-            "a5a52109697987359d0ccf262d05fdb4fa71bad641fdab3a87a8fca34d6890fb",
+            "d248f3d85487a7baca855b93fa9a2361a40b71773d4ea50a016a69c4fc61ee61",
         )
         self.assertEqual(
             validate.sri_from_hex(release["appimage_sha256"]),
-            "sha256-paUhCWl5hzWdDM8mLQX9tPpxutZB/as6h6j8o01okPs=",
+            "sha256-0kjz2FSHp7rKhVuT+pojYaQLcXc9TqUKAWppxPxh7mE=",
         )
 
     def test_verifier_source_pin_matches_observed_aar_resource(self):
@@ -299,10 +299,10 @@ class MetadataAndValidatorTests(unittest.TestCase):
         self.assertEqual(org, proposed)
         self.assertIn("disabled", org["Disabled"].lower())
         build = org["Builds"][0]
-        self.assertEqual(build["commit"], "d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08")
+        self.assertEqual(build["commit"], "2b0811d0f8027184960431fd8c696679347b744e")
         self.assertIn("disable", build)
         self.assertEqual(
-            build["output"], "target/android-tv/Jetfin-TV-1.0.15-arm64-v8a-unsigned.apk"
+            build["output"], "target/android-tv/Jetfin-TV-1.0.16-arm64-v8a-unsigned.apk"
         )
         commands = "\n".join([*build["prebuild"], *build["build"]])
         self.assertIn('--ndk "$$NDK$$"', build["build"][-1])

@@ -28,8 +28,8 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 URL = re.compile(r"^https://.+")
 SCRIPT_REF = re.compile(r"packaging/fdroid/recipes/[\w./-]+\.(?:sh|py)")
 # Keep the reviewed source identity available without Git history in shallow CI.
-DRAFT_VERSION = "1.0.15"
-DRAFT_COMMIT = "d235dd6eaf4d1f8976c5e8a221ed8dcfbc528c08"
+DRAFT_VERSION = "1.0.16"
+DRAFT_COMMIT = "2b0811d0f8027184960431fd8c696679347b744e"
 
 
 def sha256_bytes(data: bytes) -> str:

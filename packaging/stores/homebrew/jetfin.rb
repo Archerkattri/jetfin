@@ -1,6 +1,6 @@
 cask "jetfin" do
-  version "1.0.15"
-  sha256 "dd3f41de304e63561da8f88bb4f9ed01bbadd22ae435eaddb3c65889a340f9b5"
+  version "1.0.16"
+  sha256 "480a09307434ab99a1c353f7e45d1c88a3769aa3a8910f169db526763db26763"
 
   url "https://github.com/Archerkattri/jetfin/releases/download/v#{version}/kattri-#{version}-macos-universal.dmg"
   name "Jetfin"
