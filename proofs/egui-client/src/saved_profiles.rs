@@ -33,6 +33,8 @@ pub(crate) struct SavedUserProfile {
     pub(crate) username: String,
     #[serde(default)]
     pub(crate) avatar: ProfileAvatar,
+    #[serde(default)]
+    pub(crate) last_used: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,11 +169,18 @@ impl SavedProfiles {
             return;
         }
         let target_url = normalize_server_url(&url);
+        // Sign-out clears automatic authentication, but keeps the picker preference.
+        for profile in &mut self.profiles {
+            if normalize_server_url(&profile.server_url) == target_url {
+                profile.last_used = false;
+            }
+        }
         if let Some(existing) = self.profiles.iter_mut().find(|entry| {
             normalize_server_url(&entry.server_url) == target_url
                 && entry.username.eq_ignore_ascii_case(&user)
         }) {
             existing.username = user.clone();
+            existing.last_used = true;
         } else {
             if self.profiles.len() >= MAX_SAVED_PROFILES {
                 self.profiles.remove(0);
@@ -180,6 +189,7 @@ impl SavedProfiles {
             self.profiles.push(SavedUserProfile {
                 server_url: url.clone(),
                 username: user.clone(),
+                last_used: true,
                 avatar,
             });
         }
@@ -207,6 +217,7 @@ impl SavedProfiles {
             self.profiles.push(SavedUserProfile {
                 server_url: url,
                 username: user,
+                last_used: false,
                 avatar,
             });
         }
@@ -334,6 +345,22 @@ fn default_preset_for_name(username: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_used_survives_sign_out_and_is_scoped_to_server() {
+        let mut store = SavedProfiles::open(None);
+        let url = "https://media.example";
+        store.remember(url, "a");
+        store.remember(url, "b");
+        store.remember("https://other.example", "c");
+        store.clear_auto_resume();
+        assert_eq!(store.auto_resume_for(url), None);
+        assert!(store.for_server(url)[1].last_used);
+        store.remember(url, "a");
+        assert!(store.for_server(url)[0].last_used);
+        assert!(!store.for_server(url)[1].last_used);
+        assert!(store.for_server("https://other.example")[0].last_used);
+    }
 
     #[test]
     fn remembers_and_updates_avatars_per_server_without_secrets() {

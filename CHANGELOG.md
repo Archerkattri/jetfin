@@ -4,6 +4,14 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.17-dev.2 - Unreleased
+
+- Retry saved sign-in after transient startup failures at intervals of 2, 4 and 8 seconds. Manual input cancels the retry.
+- Focus the last viewer on each server in the TV profile picker, including after sign-out.
+- Use remote Play or Play/Pause on a focused media card to request playback from its saved position.
+- Pause loaded on-demand playback when the Android TV surface closes. Resume active playback once the window regains focus. Live streams and pending loads stop on suspend.
+- Keep the Android display awake during active playback and release it when paused.
+
 ## 1.0.17-dev.1 - 2027-01-01 UTC (development preview)
 
 ### Home and media details

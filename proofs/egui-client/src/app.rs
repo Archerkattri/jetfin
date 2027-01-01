@@ -4355,6 +4355,9 @@ pub struct KattriApp {
     quick_connect_enabled_for: Option<(String, bool, bool)>,
     next_request_id: u64,
     connection_request_id: u64,
+    startup_retries: Option<usize>,
+    startup_retry_at: Option<Duration>,
+    pub(crate) browse_play_requested: bool,
     /// Session identity and socket lifecycle as an explicit machine (epoch seam). It owns the
     /// session epoch and makes capability re-advertisement on reconnect a structural consequence;
     /// `connection` below remains the UI/catalog display state.
@@ -6206,6 +6209,9 @@ impl KattriApp {
             quick_connect_enabled_for: None,
             next_request_id: 0,
             connection_request_id: 0,
+            startup_retries: None,
+            startup_retry_at: None,
+            browse_play_requested: false,
             session_machine: SessionMachine::new(),
             session_id_counter: 0,
             session_epoch: Epoch::NONE,
@@ -9154,8 +9160,42 @@ impl KattriApp {
             self.check_current_server();
             return;
         };
-        self.username = username.clone();
-        let saved = self.saved_sign_in_request_for_user(&username, true);
+        self.username = username;
+        self.submit_startup_resume(server_url, 0);
+    }
+
+    pub fn request_browse_play(&mut self) {
+        self.browse_play_requested = true;
+    }
+
+    pub fn wake_saved_sign_in(&mut self) {
+        if self.startup_retry_at.is_some() {
+            self.startup_retry_at = Some(Duration::ZERO);
+        }
+    }
+
+    fn tick_startup_resume(&mut self, now: Duration, ctx: &egui::Context) {
+        let (Some(at), Some(attempt)) = (self.startup_retry_at, self.startup_retries) else {
+            return;
+        };
+        if now < at {
+            ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.startup_retry_at = None;
+        if matches!(self.connection, ConnectionStatus::Disconnected { .. })
+            && self.saved_profiles.auto_resume_for(&self.server_url) == Some(self.username.as_str())
+            && self
+                .saved_servers
+                .resume_candidate()
+                .is_some_and(|s| s.base_url() == self.server_url)
+        {
+            self.submit_startup_resume(self.server_url.clone(), attempt);
+        }
+    }
+
+    fn submit_startup_resume(&mut self, server_url: String, attempt: usize) {
+        let saved = self.saved_sign_in_request_for_user(&self.username, true);
         let request_id = self.begin_connection(ui_text(ids::CONNECT_CHECKING_SERVER));
         self.apply_connection_status(ConnectionStatus::Connecting {
             message: ui_text(ids::CONNECT_CHECKING_SERVER).into(),
@@ -9174,6 +9214,8 @@ impl KattriApp {
         if submitted.is_err() {
             self.browse.catalog_loading = false;
             self.apply_connection_status(ConnectionStatus::Disconnected { error: None });
+        } else {
+            self.startup_retries = Some(attempt);
         }
     }
 
@@ -9395,6 +9437,8 @@ impl KattriApp {
     }
 
     pub(crate) fn server_address_changed(&mut self, now: Duration) {
+        self.startup_retries = None;
+        self.startup_retry_at = None;
         self.cancel_mismatched_launch_intent();
         self.linked_handoff.cancel();
         self.server_preview = None;
@@ -9745,6 +9789,8 @@ impl KattriApp {
     }
 
     fn begin_connection(&mut self, message: &str) -> u64 {
+        self.startup_retries = None;
+        self.startup_retry_at = None;
         self.recent_stops = resume::RecentStops::default();
         self.browse_page_cache.set_scope(None);
         self.discovery_insights.set_scope(None);
@@ -9965,6 +10011,8 @@ impl KattriApp {
     }
 
     pub(crate) fn cancel_network_retry_for_user_action(&mut self) {
+        self.startup_retries = None;
+        self.startup_retry_at = None;
         if self.network_retry_deadline.is_some() {
             self.network_retry_deadline = None;
             self.network_retry_context = None;
@@ -19260,6 +19308,8 @@ impl KattriApp {
     }
 
     fn clear_connection(&mut self) {
+        self.startup_retries = None;
+        self.startup_retry_at = None;
         self.recent_stops = resume::RecentStops::default();
         self.clear_xray();
         self.reset_ambient_artwork();
@@ -19381,6 +19431,33 @@ impl KattriApp {
         self.reset_requests_session();
         self.remote_play_item = None;
         self.apply_connection_status(ConnectionStatus::Disconnected { error: None });
+    }
+
+    fn handle_connection_failure(&mut self, request_id: Option<u64>, message: String) {
+        if self
+            .quick_connect
+            .as_ref()
+            .is_some_and(|flow| Some(flow.request_id()) == request_id)
+        {
+            self.quick_connect = None;
+        }
+        self.record_error_for_crash_report(&format!("sign-in failed: {message}"));
+        let retry_launch_intent = self
+            .pending_launch_intent
+            .take()
+            .filter(|intent| intent.server_url == self.server_url.trim())
+            .map(|mut intent| {
+                intent.connection_generation = None;
+                // A failed automatic handoff falls back to details;
+                // only a verified saved sign-in may autoplay.
+                intent.handoff = HandoffKind::OpenDetails;
+                intent
+            });
+        self.clear_connection();
+        self.pending_launch_intent = retry_launch_intent;
+        self.apply_connection_status(ConnectionStatus::Disconnected {
+            error: Some(message),
+        });
     }
 
     fn receive_worker_events(&mut self, ctx: &egui::Context) {
@@ -19611,6 +19688,7 @@ impl KattriApp {
                 } if catalog_response_is_current(request_id, self.browse.catalog_request_id) => {
                     let signed_in = request_id == self.connection_request_id;
                     if signed_in {
+                        self.startup_retries = None;
                         // The session record is now live. Record its identity in the machine and
                         // execute the effects it declares; the initial capability advertisement is
                         // one of them, so the machine owns that side effect (C2).
@@ -21977,6 +22055,28 @@ impl KattriApp {
                         false,
                     );
                 }
+                WorkerEvent::ResumeFailed {
+                    request_id,
+                    retryable: true,
+                    message,
+                } if request_id == self.connection_request_id
+                    && self.startup_retries.is_some_and(|n| n < 3) =>
+                {
+                    let attempt = self.startup_retries.unwrap_or_default();
+                    self.clear_connection();
+                    self.startup_retries = Some(attempt + 1);
+                    self.startup_retry_at = Some(self.ui_time + Duration::from_secs(2 << attempt));
+                    self.apply_connection_status(ConnectionStatus::Disconnected {
+                        error: Some(message),
+                    });
+                }
+                WorkerEvent::ResumeFailed {
+                    request_id,
+                    message,
+                    ..
+                } if request_id == self.connection_request_id => {
+                    self.handle_connection_failure(Some(request_id), message);
+                }
                 WorkerEvent::ConnectionFailed {
                     request_id,
                     message,
@@ -21984,30 +22084,7 @@ impl KattriApp {
                     id == self.connection_request_id || id == self.browse.catalog_request_id
                 }) =>
                 {
-                    if self
-                        .quick_connect
-                        .as_ref()
-                        .is_some_and(|flow| Some(flow.request_id()) == request_id)
-                    {
-                        self.quick_connect = None;
-                    }
-                    self.record_error_for_crash_report(&format!("sign-in failed: {message}"));
-                    let retry_launch_intent = self
-                        .pending_launch_intent
-                        .take()
-                        .filter(|intent| intent.server_url == self.server_url.trim())
-                        .map(|mut intent| {
-                            intent.connection_generation = None;
-                            // A failed automatic handoff falls back to details;
-                            // only a verified saved sign-in may autoplay.
-                            intent.handoff = HandoffKind::OpenDetails;
-                            intent
-                        });
-                    self.clear_connection();
-                    self.pending_launch_intent = retry_launch_intent;
-                    self.apply_connection_status(ConnectionStatus::Disconnected {
-                        error: Some(message),
-                    });
+                    self.handle_connection_failure(request_id, message);
                 }
                 // The worker clears its session when any request sees an expired token, so this
                 // is connection-wide: playlists, Live TV, photos, subtitles and the rest must
@@ -22985,6 +23062,7 @@ impl KattriApp {
         {
             ctx.request_repaint_after(self.music_queue_persistence.next_checkpoint_in(now));
         }
+        self.tick_startup_resume(now, ctx);
         self.tick_network_retry(now, ctx);
         self.tick_downloads(ctx);
         self.tick_quick_connect_probe(now);
@@ -23580,6 +23658,7 @@ impl KattriApp {
 mod background_update_tests {
     use super::{ConnectionStatus, KattriApp};
     use crate::worker::{ApiWorker, WorkerEvent};
+    use std::time::Duration;
 
     #[test]
     fn native_pause_uses_the_profile_keymap_and_consumes_the_press_once() {
@@ -23643,6 +23722,47 @@ mod background_update_tests {
                 .all(|shape| matches!(shape.shape, egui::Shape::Noop))
         );
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn startup_retry_is_bounded_and_manual_input_cancels_it() {
+        let ctx = egui::Context::default();
+        let mut app = KattriApp::new_for_test(ctx.clone());
+        let (worker, events) = ApiWorker::with_event_sender_for_test();
+        app.worker = Some(worker);
+        let url = "https://media.example/";
+        let dir = std::env::temp_dir().join(format!("jetfin-retry-{}", uuid::Uuid::new_v4()));
+        app.saved_servers = super::SavedServers::open(Some(dir.join("servers.json")));
+        app.saved_servers.remember("Test", url, false).unwrap();
+        app.saved_profiles.remember(url, "Ada");
+        app.resume_saved_sign_in();
+        for delay in [Some(2), Some(4), Some(8), None] {
+            let commands = app.worker.as_ref().unwrap().take_commands_for_test();
+            assert_eq!(commands.iter().filter(|cmd| matches!(cmd, crate::worker::WorkerCommand::ResumeSignIn {request_id, ..} if *request_id==app.connection_request_id)).count(),1);
+            events
+                .try_send(WorkerEvent::ResumeFailed {
+                    request_id: app.connection_request_id,
+                    retryable: true,
+                    message: "offline".into(),
+                })
+                .unwrap();
+            app.receive_worker_events(&ctx);
+            assert_eq!(app.startup_retry_at, delay.map(Duration::from_secs));
+            if let Some(deadline) = app.startup_retry_at {
+                app.tick_startup_resume(deadline - Duration::from_millis(1), &ctx);
+                assert_eq!(app.startup_retry_at, Some(deadline));
+                app.tick_startup_resume(deadline, &ctx);
+            }
+        }
+        app.startup_retries = Some(1);
+        app.startup_retry_at = Some(Duration::from_secs(2));
+        app.wake_saved_sign_in();
+        assert_eq!(app.startup_retry_at, Some(Duration::ZERO));
+        app.cancel_network_retry_for_user_action();
+        assert_eq!(app.startup_retry_at, None);
+        assert_eq!(app.startup_retries, None);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

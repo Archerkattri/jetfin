@@ -260,6 +260,9 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     } else {
         Vec::new()
     };
+    if std::mem::take(&mut app.browse_play_requested) {
+        gamepad_actions.push(NavAction::PlayPause);
+    }
     if !gamepad_actions.is_empty() {
         app.cancel_network_retry_for_user_action();
         let woke_screensaver = app.note_gamepad_activity();
@@ -658,7 +661,20 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     }
     let allow_key_repeat = app.settings.settings().input.key_repeat;
     let top_bar_index = active_topbar_index(app, &nav_focus);
-    if let Some(target_id) = move_media_focus(
+    let browse_play = take_gamepad_action(&mut gamepad_actions, &[NavAction::PlayPause]).is_some();
+    if browse_play
+        && connected
+        && !app.player_owns_input()
+        && !app.playback_busy()
+        && !app.catalog_selection.is_active()
+        && app.open_dialog() == crate::app::OpenDialog::None
+        && !ctx.text_edit_focused()
+        && !ctx.any_popup_open()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && let Some(id) = focused_play_target(&card_focus)
+    {
+        app.apply_home_action(HomeAction::Play(id));
+    } else if let Some(target_id) = move_media_focus(
         &ctx,
         &card_focus,
         &mut app.focus_graph,
@@ -2390,7 +2406,8 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                 if !saved_profiles.is_empty() && !app.sign_in_show_form {
                     let mut chosen_user: Option<String> = None;
                     let mut add_account = false;
-                    let mut first_tile = None;
+                    let mut preferred_tile = None;
+                    let previous = app.saved_profiles.auto_resume_for(app.server_url.trim());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(20.0, 16.0);
                         for profile in &saved_profiles {
@@ -2408,8 +2425,11 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                                 custom_tex.as_ref(),
                                 92.0,
                             );
-                            if first_tile.is_none() {
-                                first_tile = Some(resp.clone());
+                            if preferred_tile.is_none()
+                                || profile.last_used
+                                || previous == Some(profile.username.as_str())
+                            {
+                                preferred_tile = Some(resp.clone());
                             }
                             if resp.clicked() {
                                 chosen_user = Some(profile.username.clone());
@@ -2461,7 +2481,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             add_account = true;
                         }
                     });
-                    if let Some(tile) = first_tile.as_ref() {
+                    if let Some(tile) = preferred_tile.as_ref() {
                         connect::focus_form_entry(tile, app.tv_mode);
                     }
                     if let Some(user) = chosen_user {
@@ -7897,6 +7917,20 @@ fn move_navigation_focus(
     false
 }
 
+fn focused_play_target(entries: &[CardFocus]) -> Option<String> {
+    let entry = entries
+        .iter()
+        .find(|e| e.focused && e.response.has_focus() && e.response.enabled())?;
+    match &entry.selection {
+        HomeAction::Select(id) | HomeAction::Play(id)
+            if !id.is_empty() && !id.starts_with("linked:") =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    }
+}
+
 fn move_media_focus(
     ctx: &egui::Context,
     entries: &[CardFocus],
@@ -8045,6 +8079,27 @@ mod search_focus_tests {
             output.textures_delta.clear();
         }
         assert_eq!(ctx.memory(|m| m.focused()), more);
+    }
+
+    #[test]
+    fn browse_play_uses_actual_focus_and_ignores_synthetic_targets() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            let mut entries = Vec::new();
+            for id in ["movie", "", "linked:0"] {
+                let response = ui.button("Item");
+                response.request_focus();
+                entries.clear();
+                super::push_search_focus(&mut entries, 0, id, response);
+                assert_eq!(
+                    super::focused_play_target(&entries).as_deref(),
+                    (id == "movie").then_some(id)
+                );
+                ui.button("Other").request_focus();
+                assert_eq!(super::focused_play_target(&entries), None);
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

@@ -70,6 +70,22 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn Error>> {
     super::run_host(event_loop)
 }
 
+pub(super) fn set_screen_awake(
+    event_loop: &winit::event_loop::ActiveEventLoop,
+    current: &mut bool,
+    awake: bool,
+) {
+    use winit::platform::android::{ActiveEventLoopExtAndroid, activity::WindowManagerFlags};
+    if *current == awake {
+        return;
+    }
+    let flag = WindowManagerFlags::KEEP_SCREEN_ON;
+    let empty = WindowManagerFlags::empty();
+    let (add, remove) = if awake { (flag, empty) } else { (empty, flag) };
+    event_loop.android_app().set_window_flags(add, remove);
+    *current = awake;
+}
+
 pub fn map_remote_back(mut event: WindowEvent) -> WindowEvent {
     if let WindowEvent::KeyboardInput { event, .. } = &mut event
         && matches!(

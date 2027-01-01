@@ -4313,9 +4313,27 @@ fn handle_winit_media_key(
     use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 
     match (&key_event.logical_key, key_event.physical_key) {
+        (Key::Named(NamedKey::MediaPlay), _) => {
+            if !host.mpv.live_stream_active() {
+                host.mpv.set_paused(false);
+            }
+            true
+        }
+        (Key::Named(NamedKey::MediaPause), _) => {
+            if host.mpv.live_stream_active() {
+                host.mpv.stop_playback();
+            } else {
+                host.mpv.set_paused(true);
+            }
+            true
+        }
         (Key::Named(NamedKey::MediaPlayPause), _)
         | (_, PhysicalKey::Code(KeyCode::MediaPlayPause)) => {
-            host.mpv.toggle_paused();
+            if host.mpv.live_stream_active() {
+                host.mpv.stop_playback();
+            } else {
+                host.mpv.toggle_paused();
+            }
             true
         }
         (Key::Named(NamedKey::MediaStop), _) | (_, PhysicalKey::Code(KeyCode::MediaStop)) => {
@@ -5068,6 +5086,10 @@ struct HostApp<'session> {
     host: Option<GlHost<'session>>,
     #[cfg(target_os = "android")]
     suspended_host: Option<GlHost<'session>>,
+    #[cfg(target_os = "android")]
+    resume_on_focus: bool,
+    #[cfg(target_os = "android")]
+    screen_awake: bool,
     runtime: &'session RuntimeCell,
     local_media: Result<Option<String>, String>,
     profile: Option<String>,
@@ -5104,6 +5126,10 @@ impl<'session> HostApp<'session> {
             host: None,
             #[cfg(target_os = "android")]
             suspended_host: None,
+            #[cfg(target_os = "android")]
+            resume_on_focus: false,
+            #[cfg(target_os = "android")]
+            screen_awake: false,
             runtime,
             local_media,
             profile,
@@ -5124,11 +5150,21 @@ impl<'session> HostApp<'session> {
 
 impl ApplicationHandler<HostEvent> for HostApp<'_> {
     #[cfg(target_os = "android")]
-    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        android::set_screen_awake(event_loop, &mut self.screen_awake, false);
         // Winit invalidates Android's surface when this callback returns.
         if let Some(mut host) = self.host.take() {
-            host.mpv.stop_playback();
-            host.mpv.finish_playback_reporting();
+            if host.mpv.live_stream_active() || (!host.mpv.is_playing() && host.mpv.is_loading()) {
+                self.resume_on_focus = false;
+                host.mpv.stop_playback();
+                host.mpv.finish_playback_reporting();
+            } else if host.mpv.is_playing() {
+                self.resume_on_focus |= android_playback_awake(
+                    host.mpv.is_playing(),
+                    host.mpv.controls_snapshot().paused,
+                );
+                host.mpv.set_paused(true);
+            }
             host.flush_playback_reports();
             match host.parts.make_surfaceless() {
                 Ok(()) => {
@@ -5139,6 +5175,7 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                     report_warning(format!(
                         "Could not retain EGL context during suspend: {error}"
                     ));
+                    self.resume_on_focus = false;
                     host.destroy();
                 }
             }
@@ -5155,12 +5192,14 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
             match android::restore_surface(&mut host) {
                 Ok(()) => {
                     host.present.note_window_invalidated();
+                    host.kattri_app.wake_saved_sign_in();
                     host.window.request_redraw();
                     self.host = Some(host);
                     return;
                 }
                 Err(error) => {
                     report_warning(format!("Could not restore Android surface: {error}"));
+                    self.resume_on_focus = false;
                     host.destroy();
                 }
             }
@@ -5256,6 +5295,23 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
                     if handled || event_response.repaint {
                         host.window.request_redraw();
                     }
+                } else if key_event.state == winit::event::ElementState::Pressed
+                    && !key_event.repeat
+                    && !host.mpv.is_playing()
+                    && !host.mpv.is_loading()
+                    && (matches!(
+                        key_event.logical_key,
+                        winit::keyboard::Key::Named(
+                            winit::keyboard::NamedKey::MediaPlay
+                                | winit::keyboard::NamedKey::MediaPlayPause
+                        )
+                    ) || key_event.physical_key
+                        == winit::keyboard::PhysicalKey::Code(
+                            winit::keyboard::KeyCode::MediaPlayPause,
+                        ))
+                {
+                    host.kattri_app.request_browse_play();
+                    host.window.request_redraw();
                 } else if event_response.repaint {
                     host.window.request_redraw();
                 }
@@ -5444,6 +5500,23 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
             });
         }
         if let Some(host) = self.host.as_mut() {
+            #[cfg(target_os = "android")]
+            {
+                if self.resume_on_focus && host.window.has_focus() {
+                    self.resume_on_focus = false;
+                    if host.mpv.is_playing() {
+                        host.mpv.set_paused(false);
+                    }
+                }
+                android::set_screen_awake(
+                    event_loop,
+                    &mut self.screen_awake,
+                    android_playback_awake(
+                        host.mpv.is_playing(),
+                        host.mpv.controls_snapshot().paused,
+                    ),
+                );
+            }
             host.update_sleep_inhibit();
             host.poll_screenshot_result();
             if host.advance_close() {
@@ -5543,6 +5616,10 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if let Some(mut host) = self.suspended_host.take() {
+            host.destroy();
+        }
         if let Some(host) = self.host.as_mut()
             && !host.destroy()
         {
@@ -5807,6 +5884,21 @@ fn run_window_smoke() -> Result<(), Box<dyn Error>> {
     };
     event_loop.run_app(&mut smoke)?;
     Ok(())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_playback_awake(loaded: bool, paused: Option<bool>) -> bool {
+    // mpv reports a cache stall separately from the viewer's pause selection.
+    loaded && paused == Some(false)
+}
+
+#[cfg(test)]
+#[test]
+fn android_only_resumes_known_active_playback() {
+    assert!(android_playback_awake(true, Some(false)));
+    assert!(!android_playback_awake(true, Some(true)));
+    assert!(!android_playback_awake(true, None));
+    assert!(!android_playback_awake(false, Some(false)));
 }
 
 #[cfg(target_os = "android")]

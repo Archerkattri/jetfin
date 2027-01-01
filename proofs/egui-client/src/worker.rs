@@ -1331,6 +1331,11 @@ pub enum WorkerEvent {
         request_id: u64,
         message: String,
     },
+    ResumeFailed {
+        request_id: u64,
+        retryable: bool,
+        message: String,
+    },
     ConnectionFailed {
         request_id: Option<u64>,
         message: String,
@@ -4869,8 +4874,9 @@ async fn execute_command(
                         send_event(
                             events,
                             ctx,
-                            WorkerEvent::ConnectionFailed {
-                                request_id: Some(request_id),
+                            WorkerEvent::ResumeFailed {
+                                request_id,
+                                retryable: error.classify().is_retryable(),
                                 message: sign_in_error_message(&error, false),
                             },
                         )
@@ -4930,8 +4936,9 @@ async fn execute_command(
                         send_event(
                             events,
                             ctx,
-                            WorkerEvent::ConnectionFailed {
-                                request_id: Some(request_id),
+                            WorkerEvent::ResumeFailed {
+                                request_id,
+                                retryable: error.classify().is_retryable(),
                                 message: sign_in_error_message(&error, false),
                             },
                         )

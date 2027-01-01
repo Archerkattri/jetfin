@@ -62,6 +62,7 @@ pub(super) fn focus_form_entry(response: &Response, tv_mode: bool) {
     });
     if changed {
         response.request_focus();
+        response.scroll_to_me(None);
     }
 }
 
