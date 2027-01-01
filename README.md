@@ -13,7 +13,7 @@
   <a href="https://github.com/Archerkattri/jetfin/releases"><img src="https://img.shields.io/github/downloads/Archerkattri/jetfin/total?label=GitHub%20downloads&color=2ea043" alt="Total GitHub downloads"></a>
   <a href="https://community.chocolatey.org/packages/jetfin"><img src="https://img.shields.io/chocolatey/dt/jetfin?label=Chocolatey%20downloads&color=80b5e3" alt="Total Chocolatey downloads"></a>
   <a href="https://github.com/Archerkattri/jetfin/releases/latest"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?label=stable&color=2ea043" alt="Stable release"></a>
-  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.2"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
+  <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.3"><img src="https://img.shields.io/github/v/release/Archerkattri/jetfin?include_prereleases&label=dev%2Fnightly&color=d97706" alt="Dev / Nightly pre-release"></a>
 </p>
 
 <p align="center">
@@ -40,7 +40,7 @@
 
 <p align="center">
   <strong>Latest published stable:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.16"><code>v1.0.16</code></a> (dialogue search, paper dice, Requests and playback improvements) &middot;
-  <strong>Latest published Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.2"><code>v1.0.17-dev.2</code></a> (desktop preview with saved sign-in retries and Play from a focused card)<br>
+  <strong>Latest published Dev / Nightly:</strong> <a href="https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.3"><code>v1.0.17-dev.3</code></a> (TV and desktop preview with persistent video details, subtitle styles, and playback fixes)<br>
   <a href="#candidate">What changed in 1.0.16</a> &middot; <a href="#install">Download Jetfin</a>
 </p>
 
@@ -266,7 +266,7 @@ Keep a copy of the previous installer and your profile backup until you have ver
 <a id="nightly"></a>
 ### Dev / Nightly Downloads
 
-**1.0.17-dev.2** retries saved sign-in after transient network failures and lets you press Play on a focused media card. [Desktop downloads](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.2) include portable Windows builds. The [TV preview](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.1) remains on dev.1 because dev.2 stalled during playback testing. [Stable 1.0.16](#install) remains the recommended release.
+**1.0.17-dev.3** adds compact video quality on Home cards, full video and audio formats on Details, per-title subtitle styles, library paging, and the Android TV playback fixes. [Downloads](https://github.com/Archerkattri/jetfin/releases/tag/v1.0.17-dev.3) include the signed TV preview APKs, desktop packages, portable Windows builds, and SHA-256 checksums. The [signed TV preview](packaging/android-tv/README.md#signed-tv-previews) installs alongside stable as **Jetfin Preview** with separate app data. [Stable 1.0.16](#install) remains the recommended release.
 
 Enter a server name or IP address to try the standard HTTPS and HTTP ports. Use `https://` for an encrypted connection with no HTTP fallback. Plain HTTP sends credentials and traffic without encryption.
 

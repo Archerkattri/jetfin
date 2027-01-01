@@ -4,7 +4,7 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.17-dev.3 - Unreleased
+## 1.0.17-dev.3 - Desktop and TV preview
 
 - Show resolution and dynamic range on Home cards, with remaining minutes under in-progress titles. Keep full video and audio details under the runtime, including before playback negotiation. Omit placeholder audio formats.
 - Edit subtitle size, weight and outline in an expandable section on Details. Save a separate style for a movie or series without changing global defaults.
