@@ -96,7 +96,7 @@ jobs:
           "$SDKMANAGER" "platforms;android-34" "build-tools;36.1.0" "ndk;27.0.12077973"
 
       - name: Install pinned Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410
 
       - name: Add Android ARM64 and ARMv7 Rust targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi
