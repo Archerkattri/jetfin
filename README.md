@@ -208,6 +208,8 @@ Screenshots are captured from Jetfin 1.0.16 against the fictional showcase libra
 <a id="install"></a>
 ## Install
 
+[Download the latest stable release on GitHub](https://github.com/Archerkattri/jetfin/releases/latest) or choose your [installer by platform](#stable-downloads). If your package manager shows an older version, use the matching GitHub installer.
+
 ### Package Managers
 
 ```powershell
@@ -226,6 +228,7 @@ brew install --cask archerkattri/jetfin/jetfin
 
 For the development preview, use `scoop install jetfin/jetfin-dev` after adding the bucket or `brew install --cask archerkattri/jetfin/jetfin@dev`. Close stable before running the preview because they share desktop settings.
 
+<a id="stable-downloads"></a>
 ### Stable Downloads (`v1.0.16`)
 
 Every download includes a `.sha256` sidecar. Windows MSIs are **unsigned** (SmartScreen warning expected); macOS DMGs are **ad-hoc signed** (not notarized).
@@ -283,9 +286,8 @@ Stable is the default. Choose a release channel in **Settings > About > Updates*
 | [Chocolatey](https://community.chocolatey.org/packages/jetfin) (Windows x64 &amp; ARM64) | **Approved** ([`1.0.15`](https://community.chocolatey.org/packages/jetfin/1.0.15)) · `1.0.16` submitted |
 | [AppImageHub](https://appimage.github.io/Jetfin/) (Linux x64) | **Listed** (links to GitHub AppImage) |
 | Flatpak (Linux x64) | **Direct download** (`flatpak install --user ./kattri-1.0.16-linux-x64.flatpak`); no Flathub listing |
-| Android TV / Fire OS | **Direct download** or **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
+| Android TV / Fire OS | [ARM64 APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/Jetfin-TV-1.0.16-arm64-v8a.apk) · [Universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/Jetfin-TV-1.0.16-universal.apk) · **Obtainium** (`^Jetfin-TV-[0-9.]+-arm64-v8a\.apk$` / `universal`) |
 | [WinGet](https://github.com/microsoft/winget-pkgs/pull/520367) (Windows) | **PR open** (`Archerkattri.Jetfin` `1.0.16`) |
-| [Amazon Appstore](packaging/android-tv/DISTRIBUTION.md) (Fire TV) | **Paused / not pursuing** (`1.0.14` rejected for demo credentials + category; sideload APK/Obtainium works) |
 | [AUR](packaging/stores/aur/PKGBUILD) · [Snap](packaging/snap/README.md) · [Nix](packaging/stores/nix/README.md) · [F-Droid](packaging/fdroid/README.md) | **Recipes only** (Snap/Nix checked in CI; F-Droid offline recipe WIP; no Play Store release) |
 
 The direct downloads above come from GitHub Releases. Store versions are listed separately.
@@ -293,7 +295,7 @@ The direct downloads above come from GitHub Releases. Store versions are listed 
 <details>
 <summary>Android TV / Fire TV details &amp; checksums</summary>
 
-Runs the shared Rust/`egui` client + `libmpv` with 10-foot zoom, on-screen TV keyboard, and D-pad navigation (API 28+, target API 34). Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
+Runs the shared Rust/`egui` client + `libmpv` with 10-foot zoom, on-screen TV keyboard, and D-pad navigation (API 28+, target API 34). Choose the [universal APK](https://github.com/Archerkattri/jetfin/releases/download/v1.0.16/Jetfin-TV-1.0.16-universal.apk) for a 32-bit Fire TV or if you are unsure of the device architecture. Sideloading on Fire OS is untested on physical hardware and does not apply to Vega OS. See [packaging/android-tv/README.md](packaging/android-tv/README.md) and [DISTRIBUTION.md](packaging/android-tv/DISTRIBUTION.md).
 
 - **ARM64 (`arm64-v8a`):** SHA-256 `1ae276052da97a48d86f36f1c30bdf2ee247af2b88e180f10091d37fcd2963cc`
 - **Universal (`arm64-v8a` + `armeabi-v7a`):** SHA-256 `491440b46cc1e6208cb5f1649271fef589e0cad527d5568f0fcc87c5f4146e9e`

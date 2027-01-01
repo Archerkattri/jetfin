@@ -75,26 +75,46 @@ pub(super) fn set_screen_awake(
     current: &mut bool,
     awake: bool,
 ) {
-    use winit::platform::android::{ActiveEventLoopExtAndroid, activity::WindowManagerFlags};
+    use jni::{JValue, jni_sig, jni_str};
+    use winit::platform::android::ActiveEventLoopExtAndroid;
     if *current == awake {
         return;
     }
-    let flag = WindowManagerFlags::KEEP_SCREEN_ON;
-    let empty = WindowManagerFlags::empty();
-    let (add, remove) = if awake { (flag, empty) } else { (empty, flag) };
-    event_loop.android_app().set_window_flags(add, remove);
+    // poll_events holds AndroidApp's read lock across callbacks. Calling
+    // set_window_flags here would wait forever for the corresponding write lock.
+    let app = event_loop.android_app();
+    // SAFETY: the JVM and global activity reference live through this event callback.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let result = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let raw = app.activity_as_ptr().cast();
+        // SAFETY: borrow NativeActivity's global reference only for this call.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw) }?;
+        env.call_method(
+            &*activity,
+            jni_str!("setPlaybackAwake"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(awake)],
+        )?;
+        Ok(())
+    });
+    if result.is_err() {
+        super::report_warning("Could not update the Android display timeout".to_owned());
+    }
     *current = awake;
 }
 
-pub fn map_remote_back(mut event: WindowEvent) -> WindowEvent {
-    if let WindowEvent::KeyboardInput { event, .. } = &mut event
-        && matches!(
-            event.logical_key,
-            Key::Named(NamedKey::BrowserBack | NamedKey::GoBack)
-        )
-    {
-        event.logical_key = Key::Named(NamedKey::Escape);
-        event.physical_key = PhysicalKey::Code(KeyCode::Escape);
+pub fn map_remote_keys(mut event: WindowEvent, browsing: bool) -> WindowEvent {
+    if let WindowEvent::KeyboardInput { event, .. } = &mut event {
+        let mapped = match event.logical_key {
+            Key::Named(NamedKey::BrowserBack | NamedKey::GoBack) => Some((NamedKey::Escape, KeyCode::Escape)),
+            Key::Named(NamedKey::MediaRewind) if browsing => Some((NamedKey::PageUp, KeyCode::PageUp)),
+            Key::Named(NamedKey::MediaFastForward) if browsing => Some((NamedKey::PageDown, KeyCode::PageDown)),
+            _ => None,
+        };
+        if let Some((logical, physical)) = mapped {
+            event.logical_key = Key::Named(logical);
+            event.physical_key = PhysicalKey::Code(physical);
+        }
     }
     event
 }

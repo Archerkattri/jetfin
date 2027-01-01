@@ -39,6 +39,13 @@ pub(super) trait RowItem {
     fn poster(&self) -> PosterView<'_>;
     fn accessible_name(&self) -> String;
 
+    fn quality(&self) -> Option<&str> {
+        None
+    }
+    fn remaining_minutes(&self) -> Option<u64> {
+        None
+    }
+
     /// Compact video/audio facts shown only while this card is focused or hovered.
     fn spec_line(&self) -> Option<&str> {
         None
@@ -268,11 +275,17 @@ impl PosterRow {
             );
             paint_poster(&painter, poster, &card, t, palette, rtl);
             let hovered = pointer_hover.is_some_and(|pos| poster.expand(4.0).contains(pos));
-            if (focused || hovered)
-                && let Some(specs) = cards[index]
-                    .spec_line()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
+            if let Some(specs) = cards[index]
+                .quality()
+                .or_else(|| {
+                    if focused || hovered {
+                        cards[index].spec_line()
+                    } else {
+                        None
+                    }
+                })
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
             {
                 paint_spec_badge(&painter, poster, specs, rtl);
             }
@@ -292,7 +305,13 @@ impl PosterRow {
             );
             let subtitle_y = title_galley.size().y + 3.0;
             painter.galley(text_left, title_galley, palette.text);
-            if let Some(subtitle) = card.subtitle {
+            let remaining = cards[index]
+                .remaining_minutes()
+                .map(|minutes| match card.subtitle {
+                    Some(label) => format!("{minutes} min left · {label}"),
+                    None => format!("{minutes} min left"),
+                });
+            if let Some(subtitle) = remaining.as_deref().or(card.subtitle) {
                 let galley = layout_text_aligned(
                     &painter,
                     subtitle,

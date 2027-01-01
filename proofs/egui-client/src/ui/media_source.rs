@@ -200,8 +200,19 @@ impl SourceSpecs {
             && self.audio.is_none()
     }
 
+    pub(crate) fn quality(&self) -> Option<String> {
+        let resolution = self.resolution.as_deref()?;
+        Some(match self.dynamic_range.as_deref() {
+            Some(range) => format!("{resolution} · {range}"),
+            None => resolution.to_owned(),
+        })
+    }
+
     /// One readable line, for example `4K · HEVC · HDR10 · E-AC-3 5.1`.
     pub(crate) fn compact(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
         let parts: Vec<_> = [
             &self.resolution,
             &self.video_codec,
@@ -211,13 +222,17 @@ impl SourceSpecs {
         .into_iter()
         .filter_map(Option::as_deref)
         .collect();
-        (!parts.is_empty()).then(|| parts.join(" · "))
+        Some(parts.join(" · "))
     }
 }
 
 fn clean_field(value: &str) -> Option<&str> {
     let trimmed = value.trim();
-    (!trimmed.is_empty()).then_some(trimmed)
+    (!trimmed.is_empty()
+        && !["none", "unknown", "null", "n/a"]
+            .iter()
+            .any(|s| trimmed.eq_ignore_ascii_case(s)))
+    .then_some(trimmed)
 }
 
 fn stream_is_kind(stream: &MediaStreamInfo, kind: &str) -> bool {
@@ -823,6 +838,22 @@ mod tests {
             Some("4K · HEVC · HDR10 · E-AC-3 5.1")
         );
         assert!(!specs.is_empty());
+    }
+
+    #[test]
+    fn spatial_placeholders_never_appear_as_formats() {
+        for absent in ["None", " unknown ", "NULL", "N/A"] {
+            let src = source(serde_json::json!({"MediaStreams":[
+                {"Type":"Video","Width":1920,"Height":1080,"Codec":"hevc"},
+                {"Type":"Audio","Codec":"eac3","ChannelLayout":"5.1","AudioSpatialFormat":absent}
+            ]}));
+            let specs = super::SourceSpecs::from_source(&src);
+            assert_eq!(
+                specs.compact().as_deref(),
+                Some("1080p · HEVC · E-AC-3 5.1")
+            );
+            assert_eq!(specs.quality().as_deref(), Some("1080p"));
+        }
     }
 
     #[test]

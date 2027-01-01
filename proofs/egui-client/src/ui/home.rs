@@ -65,6 +65,7 @@ pub struct HomeCard {
     pub subtitle: Option<String>,
     /// Compact resolution, codec, HDR and audio text when an available media source is known.
     pub specs: Option<String>,
+    quality: Option<String>,
     pub progress: Option<f32>,
     /// The server's `OfficialRating`, used by the profile rating ceiling.
     pub official_rating: Option<String>,
@@ -584,6 +585,15 @@ impl HomeState {
         }
     }
 
+    pub(super) fn cached_specs(&self, id: &str) -> Option<&str> {
+        self.rows
+            .iter()
+            .flat_map(|row| &row.cards)
+            .chain(&self.collections)
+            .filter(|card| card.media.id == id)
+            .find_map(|card| card.specs.as_deref())
+    }
+
     /// Every media entry on the home screen, for lazy artwork bookkeeping.
     pub fn media(&self) -> impl Iterator<Item = &MediaItem> {
         self.rows
@@ -834,14 +844,17 @@ pub fn card_from_item(item: BaseItemDto) -> HomeCard {
         item.index_number,
         item.production_year,
     );
-    let specs = item.media_streams.as_ref().and_then(|streams| {
-        super::media_source::SourceSpecs::from_streams(streams.streams()).compact()
-    });
+    let specs = item
+        .media_streams
+        .as_ref()
+        .map(|streams| super::media_source::SourceSpecs::from_streams(streams.streams()))
+        .unwrap_or_default();
     let official_rating = item.official_rating.clone();
     HomeCard {
         media: MediaItem::from_api(item),
         subtitle,
-        specs,
+        specs: specs.compact(),
+        quality: specs.quality(),
         progress,
         official_rating,
     }
@@ -1008,6 +1021,24 @@ impl RowItem for &HomeCard {
         }
     }
 
+    fn quality(&self) -> Option<&str> {
+        self.quality.as_deref()
+    }
+
+    fn remaining_minutes(&self) -> Option<u64> {
+        let ticks = self.media.run_time_ticks.filter(|n| *n > 0)?;
+        let progress = self.progress.filter(|p| *p > 0.0 && *p < 1.0)?;
+        let left = self
+            .media
+            .playback_position_ticks
+            .filter(|p| *p > 0)
+            .map_or_else(
+                || (ticks as f64 * (1.0 - f64::from(progress))).round() as i64,
+                |p| ticks - p,
+            );
+        (left > 0).then(|| (left as u64).div_ceil(600_000_000))
+    }
+
     fn spec_line(&self) -> Option<&str> {
         self.specs
             .as_deref()
@@ -1153,6 +1184,20 @@ enum NextUpRowEntry<'a> {
 }
 
 impl RowItem for NextUpRowEntry<'_> {
+    fn quality(&self) -> Option<&str> {
+        match self {
+            Self::Card(card) => card.quality.as_deref(),
+            Self::Surprise { .. } => None,
+        }
+    }
+
+    fn remaining_minutes(&self) -> Option<u64> {
+        match self {
+            Self::Card(card) => card.remaining_minutes(),
+            Self::Surprise { .. } => None,
+        }
+    }
+
     fn image_aspect(&self, row_aspect: f32) -> f32 {
         match self {
             Self::Surprise { .. } => 9.0 / 16.0,
@@ -2644,6 +2689,22 @@ mod tests {
         );
         assert_eq!((&card).spec_line(), Some("4K · HEVC · HDR10 · E-AC-3 5.1"));
         assert!(accessible_card_name(&card).contains("HDR10"));
+        assert_eq!((&card).quality(), Some("4K · HDR10"));
+    }
+
+    #[test]
+    fn remaining_minutes_use_resume_ticks_and_ignore_complete_items() {
+        let mut card = episode_card("movie", Some(0.5));
+        card.media.run_time_ticks = Some(3_000_000_000);
+        card.media.playback_position_ticks = Some(1_700_000_000);
+        assert_eq!((&card).remaining_minutes(), Some(3));
+        card.media.playback_position_ticks = Some(2_999_999_999);
+        assert_eq!((&card).remaining_minutes(), Some(1));
+        card.media.playback_position_ticks = Some(3_000_000_000);
+        assert_eq!((&card).remaining_minutes(), None);
+        card.media.playback_position_ticks = None;
+        card.progress = None;
+        assert_eq!((&card).remaining_minutes(), None);
     }
 
     fn text_shape<'a>(

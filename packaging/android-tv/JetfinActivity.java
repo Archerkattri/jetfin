@@ -10,6 +10,15 @@ public final class JetfinActivity extends NativeActivity {
 
     private static native void requestNativeShutdown();
 
+    // Called from Rust's event thread. Apply changes in order on the UI thread.
+    private void setPlaybackAwake(boolean awake) {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && !isFinishing()) {
+                getWindow().getDecorView().setKeepScreenOn(awake);
+            }
+        });
+    }
+
     @Override
     protected void onDestroy() {
         // NativeActivity joins its Rust thread inside super.onDestroy().

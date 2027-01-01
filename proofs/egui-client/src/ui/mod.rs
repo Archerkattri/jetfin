@@ -5333,7 +5333,7 @@ fn details_panel(
     let mut person_to_open = None;
     let mut similar_item_to_open = None;
     let mut download_target: Option<(String, String)> = None;
-    let mut save_subtitle_style_target: Option<(String, Option<String>)> = None;
+    let mut save_subtitle_style_target = None;
     let mut requested_chapter_ticks: Option<u64> = None;
     let panel = egui::Frame::new()
         .fill(colors.surface())
@@ -5342,6 +5342,15 @@ fn details_panel(
         .inner_margin(egui::Margin::same(theme::SPACE_LG as i8))
         .show(ui, |ui| {
             if app.browse.details.details_loading {
+                if app.browse.details.selected_details.is_none()
+                    && let Some(id) = app.browse.details.selected_item_id.as_deref()
+                    && let Some(card) = app.home.media().find(|item| item.id == id)
+                {
+                    ui.heading(&card.title);
+                    if let Some(specs) = app.home.cached_specs(id) {
+                        ui.label(RichText::new(specs).strong().size(15.0));
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
@@ -5351,7 +5360,8 @@ fn details_panel(
             }
 
             if let Some(item) = app.browse.details.selected_details.as_ref() {
-                let detail_panel_id = egui::Id::unique(("item_detail_panel", &item.id));
+                let detail_panel_id =
+                    egui::Id::unique(("item_detail_panel", app.connection_generation(), &item.id));
                 DETAIL_PANEL_STATE.with_borrow_mut(|state| {
                     if state.as_ref().is_none_or(|(id, _)| *id != detail_panel_id) {
                         *state = Some((detail_panel_id, detail::DetailPanel::default()));
@@ -5363,6 +5373,13 @@ fn details_panel(
                                 .map_or(0, |selection| selection.source_index);
                             info.media_sources.get(index)
                         }));
+                        if app
+                            .playback_info
+                            .as_ref()
+                            .is_none_or(|info| info.media_sources.len() <= 1)
+                        {
+                            panel.use_cached_specs(item, app.home.cached_specs(&item.id));
+                        }
                         panel.set_logo(app.item_logos.get(&item.id).map(|texture| {
                             egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
                         }));
@@ -5395,7 +5412,6 @@ fn details_panel(
                                     colors,
                                     &mut play_requests,
                                     &mut download_target,
-                                    &mut save_subtitle_style_target,
                                 );
                             },
                         );
@@ -5404,6 +5420,48 @@ fn details_panel(
                             person_to_open.get_or_insert(person_id);
                         }
                         requested_chapter_ticks = panel.take_requested_chapter_ticks();
+                        if matches!(
+                            item.item_type.as_deref(),
+                            Some("Movie" | "Episode" | "Video")
+                        ) {
+                            let series = item.series_id.as_deref().filter(|id| !id.is_empty());
+                            let key = series.unwrap_or(&item.id);
+                            let label = if series.is_some() {
+                                "Subtitle style for this series"
+                            } else {
+                                "Subtitle style for this title"
+                            };
+                            egui::CollapsingHeader::new(label)
+                                .id_salt((detail_panel_id, "subtitle_style"))
+                                .show(ui, |ui| {
+                                    let draft = panel
+                                        .subtitle_draft
+                                        .get_or_insert_with(|| app.title_subtitle_draft(key));
+                                    ui.checkbox(
+                                        &mut draft.bold,
+                                        ui_text(ids::SETTINGS_MEDIA_SUBTITLE_BOLD),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut draft.size, -1..=100)
+                                            .text(ui_text(ids::SETTINGS_MEDIA_SUBTITLE_SIZE)),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut draft.border_size, -1..=10).text(
+                                            ui_text(ids::SETTINGS_MEDIA_SUBTITLE_OUTLINE_SIZE),
+                                        ),
+                                    );
+                                    if ui
+                                        .button(ui_text(ids::DETAIL_BUTTON_SAVE_SUBTITLE_STYLE))
+                                        .clicked()
+                                    {
+                                        save_subtitle_style_target =
+                                            Some((key.to_owned(), draft.clone()));
+                                    }
+                                    if ui.button("Reset edits").clicked() {
+                                        *draft = app.title_subtitle_draft(key);
+                                    }
+                                });
+                        }
                     }
                 });
                 if let Some(user_data) = item.user_data.as_ref() {
@@ -6102,8 +6160,8 @@ fn details_panel(
     if let Some((item_id, title)) = download_target {
         app.start_download(&item_id, &title);
     }
-    if let Some((item_id, series_id)) = save_subtitle_style_target {
-        app.save_title_subtitle_style(&item_id, series_id.as_deref());
+    if let Some((key, draft)) = save_subtitle_style_target {
+        app.save_title_subtitle_style(&key, draft);
     }
     if let Some(trailer_id) = play_requests.trailer_id {
         app.play_child_item(trailer_id);
@@ -6204,7 +6262,7 @@ mod catalog_layout_tests {
         for list_layout in [false, true] {
             for artwork_scale in [0.78, 1.0, 1.28] {
                 let ctx = egui::Context::default();
-                let draw = |clip: f32, focused: &str| {
+                let draw = |clip: f32, focused: &str, events: Vec<egui::Event>| {
                     let mut entries = vec![];
                     let mut bottom = 0.0;
                     let mut output = ctx.run_ui(
@@ -6213,6 +6271,7 @@ mod catalog_layout_tests {
                                 egui::Pos2::ZERO,
                                 egui::vec2(820.0, 80000.0),
                             )),
+                            events,
                             ..Default::default()
                         },
                         |ui| {
@@ -6241,10 +6300,10 @@ mod catalog_layout_tests {
                     output.textures_delta.clear();
                     (entries, bottom)
                 };
-                let (full, extent) = draw(80000.0, "id-0");
+                let (full, extent) = draw(80000.0, "id-0", vec![]);
                 assert_eq!(full.len(), media.len());
                 for index in [0, 74, 150] {
-                    let (rendered, height) = draw(600.0, &media[index].id);
+                    let (rendered, height) = draw(600.0, &media[index].id, vec![]);
                     assert!(rendered.len() < media.len() / 2);
                     assert!(
                         (height - extent).abs() <= 1.0,
@@ -6258,8 +6317,43 @@ mod catalog_layout_tests {
                         );
                     }
                 }
+                full[0].response.request_focus();
+                draw(600.0, "id-0", vec![]);
+                let page = |key| {
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                };
+                let (next, _) = draw(600.0, "id-0", page(egui::Key::PageDown));
+                let target = next
+                    .iter()
+                    .find(|e| e.response.has_focus())
+                    .expect("page has focus");
+                assert!(target.row > 0);
+                let id = target.id.as_str().strip_prefix("catalog:").unwrap();
+                let (previous, _) = draw(600.0, id, page(egui::Key::PageUp));
+                assert!(
+                    previous
+                        .iter()
+                        .any(|e| e.row == 0 && e.response.has_focus())
+                );
             }
         }
+    }
+
+    #[test]
+    fn catalog_paging_preserves_columns_and_clamps_partial_rows() {
+        use super::catalog_page_target as page;
+        assert_eq!(page(2, 22, 5, 3, true), 17);
+        assert_eq!(page(17, 22, 5, 3, true), 21);
+        assert_eq!(page(17, 22, 5, 8, false), 2);
+        assert_eq!(page(1, 22, 5, 3, false), 1);
+        assert_eq!(page(10, 22, 1, 7, true), 17);
+        assert_eq!(page(0, 1, 1, 3, true), 0);
     }
 
     #[test]
@@ -6364,16 +6458,11 @@ fn detail_play_buttons(
     colors: Palette,
     play_requests: &mut PlayButtonRequest,
     download_target: &mut Option<(String, String)>,
-    save_subtitle_style_target: &mut Option<(String, Option<String>)>,
 ) {
     let has_artwork = app.selected_artwork_texture.is_some();
     let playable = is_playable_item_type(item.item_type.as_deref());
     let downloadable = is_downloadable_item_type(item.item_type.as_deref());
     let themed = app.theme_media_item().is_some();
-    let subtitle_style_savable = matches!(
-        item.item_type.as_deref(),
-        Some("Movie" | "Episode" | "Video")
-    );
     let resume_ticks = item_resume_ticks(item);
     let busy = app.playback_busy();
     let watched = app.watched_view();
@@ -6453,16 +6542,6 @@ fn detail_play_buttons(
                     .clicked()
             {
                 *download_target = Some((item.id.clone(), item.name.clone()));
-            }
-            if subtitle_style_savable
-                && ui
-                    .add(hero_secondary_button(
-                        ui_text(ids::DETAIL_BUTTON_SAVE_SUBTITLE_STYLE),
-                        160.0,
-                    ))
-                    .clicked()
-            {
-                *save_subtitle_style_target = Some((item.id.clone(), item.series_id.clone()));
             }
             let favorite_label = if favorite.favorite {
                 ui_text(ids::DETAIL_BUTTON_REMOVE_FAVORITE)
@@ -6715,7 +6794,6 @@ mod detail_error_panel_tests {
                         crate::theme::palette(),
                         &mut request,
                         &mut None,
-                        &mut None,
                     );
                 },
             );
@@ -6724,6 +6802,7 @@ mod detail_error_panel_tests {
         };
         let (initial, _) = draw(&app, vec![]);
         assert!(text_shape(&initial, "Play").is_some());
+        assert!(text_shape(&initial, "Save subtitle style").is_none());
         assert!(text_shape(&initial, "Start over").is_none());
         app.start_server_playback(0, jellyfin_api::PlayMethod::DirectPlay, None);
         let generation = app.playback_start_generation();
@@ -6794,7 +6873,6 @@ mod detail_error_panel_tests {
                         crate::theme::palette(),
                         &mut request,
                         &mut None,
-                        &mut None,
                     );
                 },
             );
@@ -6857,6 +6935,8 @@ mod detail_error_panel_tests {
         );
         output.textures_delta.clear();
 
+        assert!(text_shape(&output, "Subtitle style for this title").is_some());
+        assert!(text_shape(&output, ui_text(ids::DETAIL_BUTTON_SAVE_SUBTITLE_STYLE)).is_none());
         let fav_btn = text_shape(&output, ui_text(ids::DETAIL_BUTTON_REMOVE_FAVORITE))
             .expect("favorite button in hero");
         let watched_btn = text_shape(&output, ui_text(ids::DETAIL_BUTTON_MARK_UNPLAYED))
@@ -7420,6 +7500,23 @@ fn catalog_list_height(scale: f32) -> f32 {
     (80.0 * scale + 20.0).max(84.0)
 }
 
+fn catalog_page_target(
+    index: usize,
+    count: usize,
+    columns: usize,
+    rows: usize,
+    down: bool,
+) -> usize {
+    let last = count.saturating_sub(1);
+    let row = index / columns;
+    let target_row = if down {
+        row.saturating_add(rows).min(last / columns)
+    } else {
+        row.saturating_sub(rows)
+    };
+    (target_row * columns + index % columns).min(last)
+}
+
 fn poster_grid(
     ui: &mut egui::Ui,
     title: &str,
@@ -7470,6 +7567,45 @@ fn poster_grid(
         .and_then(|id| items.iter().position(|item| item.id == id))
         .unwrap_or(0);
     let scale = view.artwork_scale.clamp(0.65, 1.55);
+    let (columns, row_height) = if view.list_layout {
+        (1, catalog_list_height(scale) + LIST_ROW_GAP)
+    } else {
+        (
+            grid_columns(ui.available_width(), artwork::CARD_WIDTH * scale),
+            artwork::CARD_HEIGHT * scale + ui.spacing().item_spacing.y + 14.0,
+        )
+    };
+    // Check actual focus before consuming page keys. The graph retains its last
+    // item when a filter or a modal takes keyboard focus.
+    let focus_key = ui.id().with("catalog-page-focus");
+    let prior = ui.data_mut(|d| d.get_temp::<(egui::Id, String)>(focus_key));
+    let page_target = prior.and_then(|(id, item_id)| {
+        if !ui.memory(|m| m.has_focus(id))
+            || ui.ctx().text_edit_focused()
+            || egui::Popup::is_any_open(ui.ctx())
+            || items.get(focus_index)?.id != item_id
+        {
+            return None;
+        }
+        let down = ui.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                Some(true)
+            } else {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
+                    .then_some(false)
+            }
+        })?;
+        let rows = (ui.clip_rect().height() / row_height).floor().max(1.0) as usize;
+        Some(catalog_page_target(
+            focus_index,
+            items.len(),
+            columns,
+            rows,
+            down,
+        ))
+    });
+    let focus_index = page_target.unwrap_or(focus_index);
+    let first_entry = view.entries.len();
     if view.list_layout {
         let previous_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = LIST_ROW_GAP;
@@ -7493,7 +7629,6 @@ fn poster_grid(
         }
         ui.spacing_mut().item_spacing.y = previous_spacing;
     } else {
-        let columns = grid_columns(ui.available_width(), artwork::CARD_WIDTH * scale);
         for (line, chunk) in items.chunks(columns).enumerate() {
             if skip_catalog_row(
                 ui,
@@ -7527,6 +7662,31 @@ fn poster_grid(
             });
             ui.add_space(14.0);
         }
+    }
+    let entries = &mut view.entries[first_entry..];
+    if let Some(index) = page_target {
+        for entry in entries.iter_mut() {
+            entry.focused =
+                entry.id.as_str().strip_prefix("catalog:") == Some(items[index].id.as_str());
+            if entry.focused {
+                focus_destination(&entry.response);
+                entry.response.scroll_to_me(Some(Align::Center));
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::unique("tv-outer-scroll-target"),
+                        Some(entry.response.rect),
+                    )
+                });
+            }
+        }
+        focused_card = Some((index, items[index].id.clone()));
+    }
+    if let Some(entry) = entries.iter().find(|e| e.focused)
+        && let Some(id) = entry.id.as_str().strip_prefix("catalog:")
+    {
+        ui.data_mut(|d| d.insert_temp(focus_key, (entry.response.id, id.to_owned())));
+    } else {
+        ui.data_mut(|d| d.remove::<(egui::Id, String)>(focus_key));
     }
     // Space mirrors Ctrl+click on the focused card. Consuming it here keeps Enter as the
     // activation key and stops the navigation adapter from turning Space into Select.

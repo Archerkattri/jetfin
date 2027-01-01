@@ -7357,33 +7357,30 @@ impl KattriApp {
         false
     }
 
-    /// Save the current subtitle style as an override for `item_id` (or its series, when it has
-    /// one, so every episode of a show shares it). Replaces an existing record for that id.
+    pub(crate) fn title_subtitle_draft(&self, key: &str) -> kattri_settings::SubtitleSettings {
+        let target = ActiveSubtitleTitle {
+            item_id: key.to_owned(),
+            series_id: None,
+        };
+        let mut draft =
+            effective_subtitle_settings(&self.settings.settings().subtitles, Some(&target));
+        draft.title_styles = Vec::new();
+        draft
+    }
+
+    /// Pin the edited style without modifying the viewer's global defaults.
     pub(crate) fn save_title_subtitle_style(
         &mut self,
-        item_id: &str,
-        series_id: Option<&str>,
+        key: &str,
+        effective: kattri_settings::SubtitleSettings,
     ) -> bool {
-        let target = ActiveSubtitleTitle {
-            item_id: item_id.to_owned(),
-            series_id: series_id
-                .filter(|series| !series.is_empty())
-                .map(str::to_owned),
-        };
-        let key = target
-            .series_id
-            .clone()
-            .unwrap_or_else(|| target.item_id.clone());
         if key.is_empty() || key.chars().count() > kattri_settings::MAX_TITLE_STYLE_ITEM_ID_CHARS {
             self.show_toast(ui_text(ids::SUBTITLE_STYLE_SAVE_FAILED).to_owned());
             return false;
         }
 
-        // The settings page edits the global style, so that is what "save current style" pins to
-        // the title. Replacing an older override with it is how a title's style is changed.
-        let effective = self.settings.settings().subtitles.clone();
         let record = kattri_settings::TitleSubtitleStyleSetting {
-            item_id: key.clone(),
+            item_id: key.to_owned(),
             font: Some(effective.font),
             bold: Some(effective.bold),
             size: Some(effective.size),
@@ -30559,11 +30556,15 @@ mod subtitle_style_tests {
     fn saving_replaces_the_existing_record_and_removing_deletes_it() {
         let (dir, mut app) = app_with_temp_store("save-remove");
         app.settings.settings_mut().subtitles.font = "chosen-font".into();
-        assert!(app.save_title_subtitle_style("movie-1", None));
+        assert!(app.save_title_subtitle_style("movie-1", app.title_subtitle_draft("movie-1")));
         assert_eq!(app.settings.settings().subtitles.title_styles.len(), 1);
 
-        app.settings.settings_mut().subtitles.font = "second-font".into();
-        assert!(app.save_title_subtitle_style("movie-1", None));
+        let mut draft = app.title_subtitle_draft("movie-1");
+        draft.font = "second-font".into();
+        draft.size = 45;
+        assert!(app.save_title_subtitle_style("movie-1", draft));
+        assert_eq!(app.settings.settings().subtitles.font, "chosen-font");
+        assert_eq!(app.title_subtitle_draft("movie-1").size, 45);
         let styles = &app.settings.settings().subtitles.title_styles;
         assert_eq!(styles.len(), 1, "the same item id replaces its record");
         assert_eq!(styles[0].font.as_deref(), Some("second-font"));
@@ -30616,7 +30617,7 @@ mod subtitle_style_tests {
     fn saving_a_show_uses_the_series_id_so_every_episode_matches() {
         let (dir, mut app) = app_with_temp_store("series");
         app.settings.settings_mut().subtitles.font = "chosen-font".into();
-        assert!(app.save_title_subtitle_style("episode-1", Some("show-1")));
+        assert!(app.save_title_subtitle_style("show-1", app.title_subtitle_draft("show-1")));
         let styles = &app.settings.settings().subtitles.title_styles;
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].item_id, "show-1");

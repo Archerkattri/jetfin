@@ -4,7 +4,14 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
-## 1.0.17-dev.2 - Unreleased
+## 1.0.17-dev.3 - Unreleased
+
+- Show resolution and dynamic range on Home cards, with remaining minutes under in-progress titles. Keep full video and audio details under the runtime, including before playback negotiation. Omit placeholder audio formats.
+- Edit subtitle size, weight and outline in an expandable section on Details. Save a separate style for a movie or series without changing global defaults.
+- Page through library grids and lists with Page Up and Page Down or the Android TV rewind and fast-forward buttons while browsing.
+- Post Android playback display changes to the activity UI thread to avoid a lock conflict during playback.
+
+## 1.0.17-dev.2 - Desktop preview
 
 - Retry saved sign-in after transient startup failures at intervals of 2, 4 and 8 seconds. Manual input cancels the retry.
 - Focus the last viewer on each server in the TV profile picker, including after sign-out.

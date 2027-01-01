@@ -1,6 +1,6 @@
 # Jetfin Services
 
-Optional server plugin for Jetfin 1.0.17-dev.2. Built against Jellyfin Server 12.2.0 and .NET 10. The plugin uses Jellyfin's elevated-access policy. It exposes only the Sonarr and Radarr operations used by Requests & Manage. Seerr and the stream addon remain local.
+Optional server plugin for Jetfin 1.0.17-dev.3. Built against Jellyfin Server 12.2.0 and .NET 10. The plugin uses Jellyfin's elevated-access policy. It exposes only the Sonarr and Radarr operations used by Requests & Manage. Seerr and the stream addon remain local.
 
 ## Server setup
 

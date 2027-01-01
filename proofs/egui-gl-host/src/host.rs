@@ -5254,7 +5254,7 @@ impl ApplicationHandler<HostEvent> for HostApp<'_> {
             return;
         }
         #[cfg(target_os = "android")]
-        let event = android::map_remote_back(event);
+        let event = android::map_remote_keys(event, !host.mpv.is_playing() && !host.mpv.is_loading());
         let event_response = host.egui_winit.on_window_event(&host.window, &event);
 
         match event {

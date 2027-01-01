@@ -99,7 +99,8 @@ pub struct DetailPanel {
     /// Item ID whose hidden episode summary the viewer explicitly revealed in this view.
     revealed_spoiler_item_id: Option<String>,
     /// Compact specifications from the selected available media source, shown in the header.
-    media_specs: Option<super::media_source::SourceSpecs>,
+    media_specs: Option<String>,
+    pub(super) subtitle_draft: Option<kattri_settings::SubtitleSettings>,
 }
 
 #[derive(Debug)]
@@ -132,7 +133,19 @@ impl DetailPanel {
     pub fn set_media_source(&mut self, source: Option<&jellyfin_api::MediaSourceInfo>) {
         self.media_specs = source
             .map(super::media_source::SourceSpecs::from_source)
-            .filter(|specs| !specs.is_empty());
+            .and_then(|specs| specs.compact());
+    }
+
+    pub(super) fn use_cached_specs(&mut self, item: &BaseItemDto, cached: Option<&str>) {
+        if self.media_specs.is_none() {
+            self.media_specs = item
+                .media_streams
+                .as_ref()
+                .and_then(|streams| {
+                    super::media_source::SourceSpecs::from_streams(streams.streams()).compact()
+                })
+                .or_else(|| cached.map(str::to_owned));
+        }
     }
 
     /// Returns and clears any chapter seek requested by clicking a chapter card.
@@ -159,10 +172,7 @@ impl DetailPanel {
             .min(700.0)
             .min((width - 2.0 * inset).max(1.0));
         let metadata = metadata_labels(item);
-        let specs = self
-            .media_specs
-            .as_ref()
-            .and_then(super::media_source::SourceSpecs::compact);
+        let specs = self.media_specs.as_ref();
         let genres = visible_genres(item);
         let title_height = ui
             .fonts_mut(|fonts| {
@@ -176,12 +186,17 @@ impl DetailPanel {
             .size()
             .y;
         let metadata_height = if metadata.is_empty() { 0.0 } else { 8.0 + 22.0 };
-        let specs_height = specs.as_ref().map_or(0.0, |text| {
+        let reserve_specs = matches!(
+            item.item_type.as_deref(),
+            Some("Movie" | "Video" | "Episode")
+        );
+        let empty_height = if reserve_specs { 26.0 } else { 0.0 };
+        let specs_height = specs.map_or(empty_height, |text| {
             let h = ui
                 .fonts_mut(|fonts| {
                     fonts.layout(
                         text.clone(),
-                        FontId::proportional(13.5),
+                        FontId::proportional(15.0),
                         Color32::WHITE,
                         text_width,
                     )
@@ -314,10 +329,15 @@ impl DetailPanel {
                         ui.add_space(8.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(specs).strong().size(13.5).color(header_text),
+                                RichText::new(specs.as_str())
+                                    .strong()
+                                    .size(15.0)
+                                    .color(header_text),
                             )
                             .wrap(),
                         );
+                    } else if reserve_specs {
+                        ui.add_space(empty_height);
                     }
                     if let Some(genres) = genres {
                         ui.add_space(8.0);
@@ -1756,7 +1776,10 @@ mod tests {
         for width in [900.0, 320.0] {
             let context = egui::Context::default();
             let mut panel = DetailPanel::default();
+            panel.use_cached_specs(&item, Some("720p"));
+            assert_eq!(panel.media_specs.as_deref(), Some("720p"));
             panel.set_media_source(Some(&source));
+            panel.use_cached_specs(&item, Some("720p"));
             let mut output = context.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),

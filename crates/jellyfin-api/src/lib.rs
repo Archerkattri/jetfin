@@ -751,10 +751,10 @@ impl JellyfinClient {
         // characters in an ID cannot change the route structure.
         home::validate_id(item_id)?;
         let url = self.endpoint(&["Items", item_id]);
-        let request = self
-            .http
-            .request(Method::GET, url)
-            .query(&[("userId", session.user.id.as_str())]);
+        let request = self.http.request(Method::GET, url).query(&[
+            ("userId", session.user.id.as_str()),
+            ("fields", "MediaStreams"),
+        ]);
         let request = self.add_metadata(request, Some(&session.access_token));
         let response = request.send().await.map_err(transport_error)?;
         decode_response(response).await
