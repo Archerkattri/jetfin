@@ -56,6 +56,30 @@ from the same media-kit v1.1.11 release as the ARMv7 library in the artifact
 directory. The builder checks its SHA-256. This option is limited to debug
 signing and leaves the universal APK's ARM targets unchanged.
 
+## Signed TV previews
+
+The signed ARM64 and universal development APKs install as **Jetfin Preview**
+(`org.jetfin.tv.preview`). Stable Jetfin keeps its own app data. Sign in separately
+in the preview. The x86-64 debug package (`org.jetfin.tv.qa`) is for emulator tests.
+
+## Phone preview (debug only)
+
+For local handheld testing, pass `--phone-preview --profile dev --signing debug`
+with `--abi arm64-v8a`. The builder writes
+`Jetfin-Phone-Preview-<version>-<abi>-debug.apk` with the separate app ID
+`org.jetfin.handheld.preview` and launcher label **Jetfin Preview**, so it can
+install beside the TV app with its own app data. It uses desktop mode at the native
+pixel density, marks touchscreen required and Leanback optional, and disables the TV
+keyboard overlay. The preview requires a `-dev.N` version, the dev profile, and debug
+signing, and accepts only `dev.1` through `dev.99`. Its `versionCode` is
+`baseVersionCode * 100 + devNumber` (`1.0.17-dev.1` maps to `100001701`), keeping
+previews out of the stable TV update sequence.
+
+The phone preview reuses the TV manifest/JNI activity with a generated manifest. It
+has not been validated on phone/tablet hardware, is not a Play Store phone build,
+and still needs API 36 targeting and a separate store listing before any phone
+release.
+
 ## Preview limits
 
 Jetfin uses private Android storage for settings and caches. Android credential

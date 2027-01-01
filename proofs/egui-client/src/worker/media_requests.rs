@@ -19,6 +19,7 @@ use jellyfin_api::seerr::{
     SeerrRequestPayload, SeerrRequestResponse, SeerrSearchResponse, SeerrSearchResult,
     decode as decode_seerr,
 };
+use jellyfin_api::service_bridge::ServiceCapabilities;
 use jellyfin_api::sonarr::{
     SonarrClient, SonarrCommand, SonarrConfig, SonarrError, SonarrQueueItem,
     SonarrSeasonPassRequest, SonarrSeries, SonarrSeriesEditorRequest,
@@ -26,6 +27,7 @@ use jellyfin_api::sonarr::{
 use jellyfin_api::stream_addon::{
     StreamAddonClient, StreamAddonConfig, StreamAddonError, StreamAddonStream,
 };
+use jellyfin_api::{JellyfinClient, Session};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
@@ -762,7 +764,7 @@ pub(crate) struct MediaRequestsConfig {
 }
 
 /// The clients owned by the API worker thread.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MediaRequestsServices {
     seerr: Option<SeerrClient>,
     radarr: Option<RadarrClient>,
@@ -790,6 +792,37 @@ impl MediaRequestsServices {
             self.radarr.is_some(),
             self.sonarr.is_some(),
         )
+    }
+
+    /// Install same-origin bridge clients for services allowed by the local
+    /// configuration and advertised by the authenticated admin's server.
+    ///
+    /// Existing clients are never replaced, so a locally configured Radarr or
+    /// Sonarr always takes precedence. Bridge clients hold only the Jellyfin
+    /// session authorization (never a service API key) and are dropped with
+    /// this service set on sign-out, session replacement or reauthentication.
+    pub(crate) fn apply_service_bridge(
+        &mut self,
+        client: &JellyfinClient,
+        session: &Session,
+        capabilities: &ServiceCapabilities,
+        allow_radarr: bool,
+        allow_sonarr: bool,
+    ) {
+        if allow_radarr
+            && capabilities.radarr_available()
+            && self.radarr.is_none()
+            && let Ok(radarr) = client.radarr_service_bridge(session)
+        {
+            self.radarr = Some(radarr);
+        }
+        if allow_sonarr
+            && capabilities.sonarr_available()
+            && self.sonarr.is_none()
+            && let Ok(sonarr) = client.sonarr_service_bridge(session)
+        {
+            self.sonarr = Some(sonarr);
+        }
     }
 
     fn seerr(&self) -> Result<&SeerrClient, MediaRequestsError> {
@@ -1350,6 +1383,7 @@ fn check_radarr_status(status: reqwest::StatusCode) -> Result<(), MediaRequestsE
 /// decoding only. This client adds the few calls the screen needs, with the
 /// same header-only key handling as `RadarrClient` and `SonarrClient`. It
 /// belongs in the API crate once that crate grows its HTTP slice.
+#[derive(Clone)]
 struct SeerrClient {
     http: reqwest::Client,
     config: SeerrConfig,

@@ -167,6 +167,16 @@ fn external_player_help(kind: ExternalPlayerKind, takes_mpv_options: bool) -> &'
         ExternalPlayerKind::Vlc => {
             "VLC gets the resume position, but progress sync is not available for it."
         }
+        ExternalPlayerKind::MpcHc
+        | ExternalPlayerKind::MpcBe
+        | ExternalPlayerKind::PotPlayer
+        | ExternalPlayerKind::MpvNet
+        | ExternalPlayerKind::Iina
+        | ExternalPlayerKind::Celluloid
+        | ExternalPlayerKind::Haruna
+        | ExternalPlayerKind::SmPlayer => {
+            "Opens a local playback link. Keep Jetfin open. Resume and progress sync are unavailable for this player."
+        }
         ExternalPlayerKind::Custom if takes_mpv_options => {
             "The custom player gets mpv options, the resume position and a local IPC channel; progress and completion are reported to Jellyfin."
         }
@@ -276,6 +286,22 @@ pub(super) fn playback_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
                     &[
                         (ExternalPlayerKind::Mpv, "MPV"),
                         (ExternalPlayerKind::Vlc, "VLC"),
+                        #[cfg(target_os = "windows")]
+                        (ExternalPlayerKind::MpcHc, "MPC-HC"),
+                        #[cfg(target_os = "windows")]
+                        (ExternalPlayerKind::MpcBe, "MPC-BE"),
+                        #[cfg(target_os = "windows")]
+                        (ExternalPlayerKind::PotPlayer, "PotPlayer"),
+                        #[cfg(target_os = "windows")]
+                        (ExternalPlayerKind::MpvNet, "mpv.net"),
+                        #[cfg(target_os = "macos")]
+                        (ExternalPlayerKind::Iina, "IINA"),
+                        #[cfg(target_os = "linux")]
+                        (ExternalPlayerKind::Celluloid, "Celluloid"),
+                        #[cfg(target_os = "linux")]
+                        (ExternalPlayerKind::Haruna, "Haruna"),
+                        #[cfg(target_os = "linux")]
+                        (ExternalPlayerKind::SmPlayer, "SMPlayer"),
                         (ExternalPlayerKind::Custom, "Custom executable"),
                     ],
                 );

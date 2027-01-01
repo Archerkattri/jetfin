@@ -22,6 +22,56 @@ SPEC.loader.exec_module(build)
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
+class PhonePreviewTests(unittest.TestCase):
+    def test_lifecycle_identity_and_touch_launcher_are_separate_from_tv(self):
+        before = (PACKAGE / "AndroidManifest.xml").read_bytes()
+        with tempfile.TemporaryDirectory() as work:
+            root = ET.parse(build.preview_manifest(Path(work), phone=True)).getroot()
+        self.assertEqual((PACKAGE / "AndroidManifest.xml").read_bytes(), before)
+        self.assertNotEqual(root.attrib["package"], build.APP_ID)
+        activity = root.find("application/activity")
+        self.assertEqual(activity.get(ANDROID+"name"), "org.jetfin.tv.JetfinActivity")
+        self.assertEqual(activity.find("intent-filter/category").get(ANDROID+"name"), "android.intent.category.LAUNCHER")
+        features = {f.get(ANDROID+"name"): f.get(ANDROID+"required") for f in root.findall("uses-feature")}
+        self.assertEqual(features["android.hardware.touchscreen"], "true")
+        self.assertEqual(features["android.software.leanback"], "false")
+        self.assertEqual(root.find("application").get(ANDROID+"allowBackup"), "false")
+
+    def test_preview_is_debug_only_and_increasing(self):
+        versions = [f"1.0.{p}-dev.{n}" for p in (17,18) for n in range(1,100)]
+        codes = [build.phone_preview_code(v,"debug") for v in versions]
+        self.assertEqual(codes, sorted(set(codes)))
+        for mode in ("unsigned","release"):
+            with self.assertRaises(ValueError):
+                build.phone_preview_code(versions[0],mode)
+        with self.assertRaises(ValueError):
+            build.phone_preview_code(versions[0],"debug","release")
+        for version in ("1.0.17", "1.0.17-dev.100", "1.0.17-dev.0"):
+            with self.assertRaises(ValueError):
+                build.phone_preview_code(version,"debug")
+
+
+class SignedTvPreviewTests(unittest.TestCase):
+    def test_signed_tv_preview_cannot_replace_stable_or_qa(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = ET.parse(build.preview_manifest(Path(work))).getroot()
+        self.assertEqual(root.get("package"), "org.jetfin.tv.preview")
+        app = root.find("application")
+        self.assertEqual(app.get(ANDROID + "label"), "Jetfin Preview")
+        self.assertIsNone(app.get(ANDROID + "debuggable"))
+        self.assertEqual(app.find("activity").get(ANDROID + "name"), "org.jetfin.tv.JetfinActivity")
+        category = app.find("activity/intent-filter/category")
+        self.assertEqual(category.get(ANDROID + "name"), "android.intent.category.LEANBACK_LAUNCHER")
+        for abi in ("arm64-v8a", "universal"):
+            self.assertTrue(build.is_signed_tv_preview("1.0.17-dev.1", abi, "release"))
+            self.assertEqual(build.tv_version_code("1.0.17-dev.1", abi, "release"), 100001701)
+            self.assertFalse(build.is_signed_tv_preview("1.0.17", abi, "release"))
+            self.assertEqual(build.tv_version_code("1.0.17", abi, "release"), 1000017)
+            for invalid in ("1.0.17-dev.0", "1.0.17-dev.100", "1.0.17-beta.1"):
+                with self.assertRaises(ValueError):
+                    build.tv_version_code(invalid, abi, "release")
+
+
 class EmulatorPlaybackTests(unittest.TestCase):
     def test_opt_in_only_for_debug_signed_x64(self):
         self.assertIsNone(build.media_kit_inputs("x86_64", "debug", False))
@@ -134,6 +184,24 @@ class VersionCodeTests(unittest.TestCase):
         application = manifest.find("application")
         self.assertNotIn(f"{ANDROID}debuggable", application.attrib)
         self.assertEqual(application.attrib[f"{ANDROID}theme"], "@style/JetfinTheme")
+        activity = application.find("activity")
+        self.assertIsNotNone(activity)
+        # Keep the Java/JNI class name stable when --rename-manifest-package
+        # changes the app id for the x86-64 emulator build.
+        self.assertEqual(
+            activity.attrib[f"{ANDROID}name"], "org.jetfin.tv.JetfinActivity"
+        )
+
+    def test_generated_network_config_permits_optional_cleartext(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            res = Path(temporary) / "res"
+            build.make_resources(res)
+            config = ET.parse(res / "xml" / "network_security_config.xml").getroot()
+            self.assertEqual(config.tag, "network-security-config")
+            base = config.find("base-config")
+            self.assertIsNotNone(base)
+            self.assertEqual(base.attrib["cleartextTrafficPermitted"], "true")
+            self.assertIsNotNone(base.find("trust-anchors/certificates[@src='system']"))
 
     def test_generated_theme_matches_native_background(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -423,6 +491,15 @@ class StoreMetadataTests(unittest.TestCase):
                 self.assertEqual(image.size, expected, name)
                 self.assertEqual(image.mode, mode, name)
         self.assertLessEqual((metadata / "images/icon.png").stat().st_size, 1024 * 1024)
+
+    def test_dev_build_is_only_allowed_on_debug_emulator(self):
+        self.assertEqual(build.tv_version_code("1.0.17-dev.1", "x86_64", "debug"), 100001701)
+        self.assertTrue(build.is_qa_emulator_build("1.0.17-dev.1", "x86_64", "debug"))
+        self.assertFalse(build.is_qa_emulator_build("1.0.17", "x86_64", "debug"))
+        for abi, mode in [("arm64-v8a", "debug"), ("x86_64", "release"), ("x86_64", "unsigned")]:
+            with self.assertRaises(ValueError):
+                build.tv_version_code("1.0.17-dev.1", abi, mode)
+            self.assertFalse(build.is_qa_emulator_build("1.0.17-dev.1", abi, mode))
 
     def test_changelog_exists_for_current_version_code(self):
         version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]

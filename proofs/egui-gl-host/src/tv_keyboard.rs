@@ -25,10 +25,10 @@ const EXTRA_KEYS: [&str; 10] = ["\\", "|", "€", "£", "¥", "©", "é", "ñ", 
 const KEY_ROW_GAP: f32 = 4.0;
 const FRAME_MARGIN_X: i8 = 8;
 const FRAME_MARGIN_Y: i8 = 6;
-/// Keep the dock clear of the TV edge so overscan does not clip the bottom row.
-const KEYBOARD_BOTTOM_MARGIN: f32 = 16.0;
-/// Small gap between the content above and the dock's top edge.
-const KEYBOARD_TOP_CLEARANCE: f32 = 4.0;
+/// Keep the floating keyboard clear of the TV edge so overscan does not clip keys.
+const KEYBOARD_SIDE_MARGIN: f32 = 16.0;
+/// Gap between the keyboard strip and the form on the other side.
+const KEYBOARD_CONTENT_GAP: f32 = 24.0;
 
 /// Keep the newest typed characters visible in the TV keyboard's preview row.
 #[cfg(any(target_os = "android", test))]
@@ -62,40 +62,37 @@ pub struct TvKeyboard {
 impl TvKeyboard {
     #[cfg(any(target_os = "android", test))]
     fn key_height(screen_height: f32) -> f32 {
-        if screen_height < 520.0 { 21.0 } else { 26.0 }
+        if screen_height < 520.0 { 22.0 } else { 28.0 }
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn frame_height(screen_height: f32) -> f32 {
-        // One preview row plus the six key rows, all with the key height because
-        // `show` clamps the dock's `interact_size.y` to `key_height`.
-        let rows = (KEYS.len() + 2) as f32;
-        let gaps = (KEYS.len() + 1) as f32;
-        rows * Self::key_height(screen_height)
-            + gaps * KEY_ROW_GAP
-            + 2.0 * f32::from(FRAME_MARGIN_Y)
+    fn keyboard_width(screen_width: f32) -> f32 {
+        (screen_width * 0.42)
+            .clamp(300.0, 560.0)
+            .min(screen_width * 0.46)
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn reserved_height(screen_height: f32) -> f32 {
-        Self::frame_height(screen_height) + KEYBOARD_BOTTOM_MARGIN + KEYBOARD_TOP_CLEARANCE
+    fn reserved_width(screen_width: f32) -> f32 {
+        Self::keyboard_width(screen_width) + KEYBOARD_SIDE_MARGIN + KEYBOARD_CONTENT_GAP
     }
 
     #[cfg(any(target_os = "android", test))]
     pub fn reserve_space(&self, root: &mut egui::Ui) {
+        let reserved = if self.open {
+            Self::reserved_width(root.ctx().content_rect().width())
+        } else {
+            0.0
+        };
         root.ctx().data_mut(|data| {
             data.remove::<(String, String, Option<usize>)>(egui::Id::unique(
                 "tv_active_text_preview",
             ));
+            data.insert_temp(
+                egui::Id::unique("tv-keyboard-reserved-width"),
+                reserved,
+            );
         });
-        if self.open {
-            let height = Self::reserved_height(root.ctx().content_rect().height());
-            egui::Panel::bottom("android-tv-keyboard-space")
-                .exact_size(height)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE)
-                .show(root, |_| {});
-        }
     }
 
     fn row(&self, index: usize) -> &[&'static str; 10] {
@@ -114,6 +111,7 @@ impl TvKeyboard {
     }
 
     /// Follow form order on Connect and Sign-in even when a top-bar button has focus.
+    /// Profile pickers pass false so native arrow navigation reaches their grid.
     pub fn input_with_form_mode(
         &mut self,
         input: &mut egui::RawInput,
@@ -191,11 +189,7 @@ impl TvKeyboard {
                     "Shift" => self.shifted = !self.shifted,
                     "Space" => output.push(egui::Event::Text(" ".to_owned())),
                     "Delete" => output.push(key_event(egui::Key::Backspace)),
-                    "Done" => {
-                        self.open = false;
-                        // Submit the editor once; the next Enter would only reopen this keyboard.
-                        output.push(key_event(egui::Key::Enter));
-                    }
+                    "Done" => self.open = false,
                     text => output.push(egui::Event::Text(text.to_owned())),
                 },
                 egui::Key::Enter => {}
@@ -214,7 +208,11 @@ impl TvKeyboard {
         let colors = jellyfin_egui_client::active_palette();
         let rect = ctx.content_rect();
         let compact = rect.height() < 520.0;
-        let width = (rect.width() / 10.0 - 8.0).clamp(24.0, 56.0);
+        let width = Self::keyboard_width(rect.width());
+        let content_width = (width - 2.0 * f32::from(FRAME_MARGIN_X)).max(120.0);
+        let key_width = ((content_width - (KEYS[0].len() - 1) as f32 * KEY_ROW_GAP)
+            / KEYS[0].len() as f32)
+            .max(18.0);
         let key_height = Self::key_height(rect.height());
         let font_size = if compact { 11.5 } else { 13.0 };
         let preview = ctx.data(|d| {
@@ -226,8 +224,8 @@ impl TvKeyboard {
             .order(egui::Order::Foreground)
             .interactable(false)
             .anchor(
-                egui::Align2::CENTER_BOTTOM,
-                egui::vec2(0.0, -KEYBOARD_BOTTOM_MARGIN),
+                egui::Align2::RIGHT_CENTER,
+                egui::vec2(-KEYBOARD_SIDE_MARGIN, 0.0),
             )
             .show(ctx, |ui| {
                 let frame_response = egui::Frame::popup(ui.style())
@@ -247,11 +245,10 @@ impl TvKeyboard {
                     .inner_margin(egui::Margin::symmetric(FRAME_MARGIN_X, FRAME_MARGIN_Y))
                     .show(ui, |ui| {
                         // TV mode spacing raises interact_size.y to 36, which made every
-                        // horizontal row taller than the key and pushed the dock over the
-                        // page. Pin the dock's rows to the key height reserved above.
+                        // horizontal row taller than its keys. Pin rows to the key height.
                         ui.spacing_mut().interact_size.y = key_height;
                         ui.spacing_mut().item_spacing = egui::vec2(KEY_ROW_GAP, KEY_ROW_GAP);
-                        ui.set_max_width(width * KEYS[0].len() as f32 + 36.0);
+                        ui.set_width(content_width);
                         ui.horizontal(|ui| {
                             let (label, shown) = match &preview {
                                 Some((label, _, Some(count))) => (
@@ -294,7 +291,7 @@ impl TvKeyboard {
                             ui.horizontal(|ui| {
                                 for (j, label) in (*self.row(i)).into_iter().enumerate() {
                                     let (key_rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(width, key_height),
+                                        egui::vec2(key_width, key_height),
                                         egui::Sense::hover(),
                                     );
                                     self.key_rects.push((key_rect, i, j));
@@ -397,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_keyboard_fits_inside_reserved_tv_space() {
+    fn rendered_keyboard_fits_inside_reserved_side_strip() {
         let ctx = egui::Context::default();
         // TV mode spacing raises interact_size.y above the key height.
         ctx.all_styles_mut(|style| {
@@ -408,9 +405,8 @@ mod tests {
             open: true,
             ..Default::default()
         };
-        for (width, height) in [(1280.0, 720.0), (960.0, 360.0), (1280.0, 640.0)] {
+        for (width, height) in [(1137.0, 640.0), (1280.0, 720.0), (960.0, 360.0)] {
             let mut keyboard_rect = egui::Rect::NOTHING;
-            let mut reserved = 0.0;
             // An anchored Area needs one pass to measure before it settles on the edge.
             for _ in 0..2 {
                 let mut output = ctx.run_ui(
@@ -423,51 +419,65 @@ mod tests {
                     },
                     |root| {
                         keyboard.reserve_space(root);
-                        reserved = TvKeyboard::reserved_height(height);
                         keyboard_rect = keyboard.show(root.ctx());
                     },
                 );
                 output.textures_delta.clear();
             }
+            let reserved = TvKeyboard::reserved_width(width);
             assert!(
-                keyboard_rect.height() <= reserved,
-                "keyboard {} taller than reserved {reserved} at {width}x{height}",
-                keyboard_rect.height()
+                keyboard_rect.width() <= reserved,
+                "keyboard {} wider than reserved {reserved} at {width}x{height}",
+                keyboard_rect.width()
             );
             assert!(
-                keyboard_rect.top() >= height - reserved - 0.5,
-                "keyboard top {} enters content above reserved {reserved} at {width}x{height}",
-                keyboard_rect.top()
+                keyboard_rect.left() >= width - reserved - 0.5,
+                "keyboard left {} enters the form area at {width}x{height}",
+                keyboard_rect.left()
             );
             assert!(
-                keyboard_rect.bottom() <= height,
-                "keyboard bottom {} leaves the screen at {width}x{height}",
-                keyboard_rect.bottom()
+                keyboard_rect.right() <= width,
+                "keyboard right {} leaves the screen at {width}x{height}",
+                keyboard_rect.right()
             );
+            assert!(
+                keyboard_rect.top() >= 0.0 && keyboard_rect.bottom() <= height,
+                "keyboard leaves the screen vertically at {width}x{height}"
+            );
+            assert!(width - reserved >= 240.0);
         }
     }
 
     #[test]
-    fn compact_tv_reserves_space_for_keyboard_and_editor() {
+    fn compact_tv_reserves_width_for_keyboard_and_form() {
         let ctx = egui::Context::default();
         let keyboard = TvKeyboard {
             open: true,
             ..Default::default()
         };
-        for screen_height in [360.0, 432.0, 720.0] {
+        for (screen_width, screen_height) in [(1137.0, 640.0), (640.0, 360.0), (1280.0, 720.0)] {
             let input = RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(640.0, screen_height),
+                    egui::vec2(screen_width, screen_height),
                 )),
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |root| {
-                let initial = root.available_height();
                 keyboard.reserve_space(root);
-                let remaining = root.available_height();
-                assert!(initial - remaining >= TvKeyboard::reserved_height(screen_height));
-                assert!(remaining >= 120.0);
+                let reserved = root
+                    .ctx()
+                    .data(|data| {
+                        data.get_temp::<f32>(egui::Id::unique(
+                            "tv-keyboard-reserved-width",
+                        ))
+                    })
+                    .unwrap_or(0.0);
+                assert_eq!(reserved, TvKeyboard::reserved_width(screen_width));
+                assert!(
+                    screen_width - reserved >= 240.0,
+                    "form needs room beside the keyboard at {screen_width}x{screen_height}"
+                );
             });
             output.textures_delta.clear();
         }
@@ -582,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn done_closes_the_keyboard_and_submits_the_editor_once() {
+    fn done_closes_the_keyboard_and_keeps_editor_focused() {
         let ctx = egui::Context::default();
         let mut keyboard = TvKeyboard::default();
         let mut value = String::new();
@@ -608,15 +618,15 @@ mod tests {
             ctx.egui_wants_keyboard_input(),
         );
         assert!(!keyboard.open);
-        assert_eq!(input.events, vec![key_event(Key::Enter)]);
+        assert!(input.events.is_empty());
 
         let mut output = ctx.run_ui(input, |ui| {
             ui.add(egui::TextEdit::singleline(&mut value));
         });
         output.textures_delta.clear();
         assert!(
-            !ctx.text_edit_focused(),
-            "submitted editor gives up focus so the next Enter is not captured"
+            ctx.text_edit_focused(),
+            "Done dismisses the keyboard without dropping the field"
         );
     }
 

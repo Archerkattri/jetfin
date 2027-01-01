@@ -15,6 +15,9 @@ name = "jetfin_tv"
 crate-type = ["cdylib"]
 test = false
 
+[features]
+android-handheld = []
+
 [dependencies]
 egui = { version = "=0.37.0", features = ["default_fonts"] }
 egui-winit = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "wayland", "x11"] }

@@ -15,7 +15,7 @@ linked primary sources before submitting.
 | Debug-signed APK path | Preserved as the default (`--signing debug`). Output name still ends in `-debug.apk`. Debug APKs from `4490648` (1.0.13, ARM64 and x86-64) were rebuilt, signature-checked, and exercised on the API 36 TV emulator; the UI uses the shared desktop egui components in TV mode. The older `v1.0.12-dev` preview APK predates this UI and is stale. |
 | Owner-signed release APK path | Implemented in `packaging/android-tv/build.py` for `arm64-v8a` and universal `arm64-v8a` + `armeabi-v7a` release builds using an owner keystore outside the checkout. Validated locally with an ephemeral test key outside tracked files; GitHub Actions run [`53004627166`](https://github.com/Archerkattri/jetfin/actions/runs/53004627166) published the owner-signed 1.0.16 APKs. |
 | Stable app ID and device data | Application ID remains `org.jetfin.tv`; JNI entry point and manifest package are unchanged. In-place updates with the same certificate keep app data. |
-| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.16`, `versionCode` is `1000016` (legacy preview formula produced `10011`). Prereleases are rejected for Android builds. |
+| Monotonic versioning | Stable `X.Y.Z` versions map to `major * 1_000_000 + minor * 1_000 + patch`. For workspace `1.0.16`, `versionCode` is `1000016` (legacy preview formula produced `10011`). Signed TV previews use a separate package and `baseVersionCode * 100 + devNumber`. |
 | GitHub APK + checksum workflow | Configured in `.github/workflows/release-android-tv.yml`; `53004627166` succeeded and produced `Jetfin-TV-1.0.16-arm64-v8a.apk` (29,628,943 bytes, SHA-256 `1ae276052da97a48d86f36f1c30bdf2ee247af2b88e180f10091d37fcd2963cc`) and `Jetfin-TV-1.0.16-universal.apk` (44,382,968 bytes, SHA-256 `491440b46cc1e6208cb5f1649271fef589e0cad527d5568f0fcc87c5f4146e9e`), each with `.sha256`, attached to `v1.0.16`. Certificate signer SHA-256: `3c6dc267010bbf7ce8aafe12dd1e41678e8afd59eaeb3d69a499786139aeacb2`. |
 | Fastlane metadata | Text, 512x512 icon, 1024x500 feature graphic, 1280x720 TV banner, 6 Android TV emulator screenshots in `images/tvScreenshots/`, and changelog `1000016.txt` (older changelogs kept for earlier preview codes) are in `fastlane/metadata/android/en-US/`. Physical TV hardware screenshots are still missing. |
 | Obtainium / Downloader | Instructions below. No short code was registered. |
@@ -55,10 +55,11 @@ linked primary sources before submitting.
   `Jetfin-TV-<version>-arm64-v8a.apk` and `Jetfin-TV-<version>-universal.apk`.
 - **Version code:** the formula keeps ordering for stable SemVer releases while allowing
   1,000 patch and 1,000 minor values per major (major <= 2099, code <= 2,100,000,000).
-  Every new code is above the legacy preview formula. Prerelease tags or Cargo versions
-  such as `1.0.12-dev` are not buildable for Android; bump the workspace version in
+  For stable builds, update the workspace version in
   `Cargo.toml` and add `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`
-  for each release. Rebuilding the same version overwrites the same output name and
+  for each release. For previews, dispatch the Android workflow on the
+  `vX.Y.Z-dev.N` tag (N from 1 to 99). Verify the artifacts before attaching them
+  to the prerelease. Rebuilding the same version overwrites the same output name and
   version code, so it is not an upgrade for installed devices.
 
 ## Owner signing key
@@ -174,7 +175,7 @@ desktop update feed.
   `Cargo.toml`; that version must pass the stable SemVer/versionCode check and have a
   matching Fastlane changelog (tests enforce the current one). Before uploading, the
   workflow verifies the checksum and checks `aapt2 dump badging` for package
-  `org.jetfin.tv`, version name and version code.
+  `org.jetfin.tv` (or `org.jetfin.tv.preview` on manual preview builds), version name and version code.
 - **Key handling:** the keystore is decoded with mode `0600` under `$RUNNER_TEMP` only
   for the build step and removed in an `always()` step. Missing owner signing secrets
   fail the build; the workflow never falls back to a debug-signed artifact.
@@ -376,6 +377,9 @@ Rust/NDK target. AAB output has not been attempted or validated.
 - **Java/Android pieces:** `JetfinActivity.java` extends `NativeActivity`; `d8` packages
   the activity plus `rustls-platform-verifier-0.2.0.aar` and
   `kotlin-stdlib-2.2.20.jar`. `Cargo.lock` is checked to keep the verifier at 0.2.0.
+  The APK writes its own `network_security_config.xml` with cleartext allowed
+  because the Rust client enforces explicit per-server HTTP opt-in; the verifier
+  AAR's cleartext-disabled config would block the in-app option.
 - **Downloaded artifacts (SHA-256 checked in `build.py`):** verifier AAR from the
   rustls-platform-verifier `maven-archive` branch on `raw.githubusercontent.com`;
   Kotlin stdlib from Maven Central; for `arm64-v8a`, libmpv 0.41.0 from

@@ -72,6 +72,7 @@ def target_abis(abi):
 # Java_org_jetfin_tv_JetfinActivity_requestNativeShutdown. Changing the application ID
 # or signing certificate creates a different Android app and loses access to its data.
 APP_ID = "org.jetfin.tv"
+TV_PREVIEW_ID = APP_ID + ".preview"
 VERSION_CODE_LIMIT = 2_100_000_000
 VERSION_PATTERN = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
@@ -198,6 +199,63 @@ def version_code(version):
     if not 1 <= code <= VERSION_CODE_LIMIT:
         raise ValueError(f"Version {version} maps to invalid Android versionCode {code}")
     return code
+
+
+def phone_preview_code(version, signing_mode, profile="dev"):
+    """Keep development builds out of the stable TV update sequence."""
+    if signing_mode != "debug":
+        raise ValueError("Phone previews require debug signing")
+    if profile != "dev":
+        raise ValueError("Phone previews require the dev profile")
+    return preview_code(version)
+
+
+def preview_code(version):
+    match = re.fullmatch(r"([0-9]+[.][0-9]+[.][0-9]+)-dev[.]([1-9][0-9]?)", version)
+    if match is None:
+        raise ValueError("Previews require a dev.1 through dev.99 version")
+    code = version_code(match.group(1)) * 100 + int(match.group(2))
+    if code > VERSION_CODE_LIMIT:
+        raise ValueError("Preview versionCode is out of range")
+    return code
+
+
+def preview_manifest(work, *, phone=False):
+    """Give the preview its own app data and launcher while retaining the JNI class."""
+    ns = "http://schemas.android.com/apk/res/android"
+    ET.register_namespace("android", ns)
+    key = "{" + ns + "}"
+    tree = ET.parse(PACKAGE / "AndroidManifest.xml")
+    root = tree.getroot()
+    root.set("package", "org.jetfin.handheld.preview" if phone else TV_PREVIEW_ID)
+    app = root.find("application")
+    app.set(key + "label", "Jetfin Preview")
+    activity = app.find("activity")
+    activity.set(key + "name", APP_ID + ".JetfinActivity")
+    if phone:
+        for feature in root.findall("uses-feature"):
+            name = feature.get(key + "name")
+            if name in {"android.software.leanback", "android.hardware.touchscreen"}:
+                feature.set(key + "required", str(name == "android.hardware.touchscreen").lower())
+        activity.find("intent-filter/category").set(key + "name", "android.intent.category.LAUNCHER")
+    dest = work / "AndroidManifest.xml"
+    tree.write(dest, encoding="utf-8", xml_declaration=True)
+    return dest
+
+
+def is_qa_emulator_build(version, abi, signing):
+    """Local dev emulator APKs use a separate, debuggable package."""
+    return signing == "debug" and abi == "x86_64" and "-dev." in version
+
+
+def is_signed_tv_preview(version, abi, signing):
+    return signing == "release" and abi in RELEASE_ABIS and "-dev." in version
+
+
+def tv_version_code(version, abi, signing):
+    if is_qa_emulator_build(version, abi, signing) or is_signed_tv_preview(version, abi, signing):
+        return preview_code(version)
+    return version_code(version)
 
 
 def cargo_jobs(env):
@@ -334,6 +392,21 @@ def resolve_signing(
 
 
 APP_BACKGROUND = "#0A0A0C"
+NETWORK_SECURITY_CONFIG = """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
+"""
+
+
+def make_network_security_config(res):
+    xml = res / "xml"
+    xml.mkdir(parents=True, exist_ok=True)
+    (xml / "network_security_config.xml").write_text(NETWORK_SECURITY_CONFIG, encoding="utf-8")
 
 
 def make_resources(res):
@@ -347,6 +420,7 @@ def make_resources(res):
     font = ImageFont.truetype(str(ROOT / "assets/fonts/Inter.ttf"), 46)
     ImageDraw.Draw(banner).text((124, 90), "Jetfin", font=font, fill="white", anchor="lm")
     banner.save(drawables / "banner.png")
+    make_network_security_config(res)
     values = res / "values"
     values.mkdir()
     (values / "colors.xml").write_text(
@@ -428,13 +502,17 @@ def add_media_kit(apk, jar, inputs):
 
 
 def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=False, ndk_root=None,
-            emulator_playback=False):
+            emulator_playback=False, phone_preview=False):
     media_kit = media_kit_inputs(abi, signing["mode"], emulator_playback)
     check_manifest()
     verify_notice_freshness(ROOT)
     CACHE.mkdir(parents=True, exist_ok=True)
     version = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
-    code = version_code(version)
+    code = (
+        phone_preview_code(version, signing["mode"], profile)
+        if phone_preview
+        else tv_version_code(version, abi, signing["mode"])
+    )
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text("utf-8"))["package"]
     if not any(p["name"] == "rustls-platform-verifier-android" and p["version"] == VERIFIER_VERSION
                for p in packages):
@@ -503,6 +581,8 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
         env[f"CC_{target.replace('-', '_')}"] = str(clang)
         env[f"AR_{target.replace('-', '_')}"] = str(ndk / ("llvm-ar.exe" if windows else "llvm-ar"))
         rustc_args = cargo_rustc_args(profile, target, jobs, offline)
+        if phone_preview:
+            rustc_args.extend(["--features", "android-handheld"])
         if spec["page_size_16k"]:
             # NDK r27 needs these flags to load the APK on 64-bit devices with 16 KiB pages.
             rustc_args.extend([
@@ -515,15 +595,14 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
             ROOT / "target" / target / ("debug" if profile == "dev" else profile) / "libjetfin_tv.so"
         )
     apk_path = CACHE / apk_filename(version, abi, signing["mode"])
+    if phone_preview:
+        apk_path = CACHE / f"Jetfin-Phone-Preview-{version}-{abi}-debug.apk"
 
     with tempfile.TemporaryDirectory(dir=CACHE) as temporary:
         work = Path(temporary)
         res = work / "res"
         make_resources(res)
         with zipfile.ZipFile(verifier) as aar:
-            (res / "xml").mkdir()
-            (res / "xml/network_security_config.xml").write_bytes(
-                aar.read("res/xml/network_security_config.xml"))
             verifier_jar = work / "verifier.jar"
             verifier_jar.write_bytes(aar.read("classes.jar"))
         dex = work / "dex"
@@ -537,8 +616,17 @@ def package(sdk, java, abi, profile, signing, *, artifact_dir=None, offline=Fals
         compiled = work / "res.zip"
         run(sdk_tool("aapt2"), "compile", "--dir", res, "-o", compiled)
         unsigned = work / "unsigned.apk"
-        run(sdk_tool("aapt2"), "link", "-I", platform_jar, "--manifest", PACKAGE / "AndroidManifest.xml",
+        manifest = PACKAGE / "AndroidManifest.xml"
+        if phone_preview or is_signed_tv_preview(version, abi, signing["mode"]):
+            manifest = preview_manifest(work, phone=phone_preview)
+        qa_emulator = (
+            not phone_preview
+            and is_qa_emulator_build(version, abi, signing["mode"])
+        )
+        run(sdk_tool("aapt2"), "link", "-I", platform_jar, "--manifest", manifest,
             "--version-name", version, "--version-code", code,
+            *(["--rename-manifest-package", "org.jetfin.tv.qa", "--debug-mode"]
+              if qa_emulator else []),
             "-o", unsigned, compiled)
         stripped_libs = {}
         for concrete_abi, shared in built_shared.items():
@@ -630,6 +718,7 @@ def main():
     parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"), required=not os.environ.get("JAVA_HOME"))
     parser.add_argument("--abi", choices=("arm64-v8a", "armeabi-v7a", "universal", "x86_64"), default="arm64-v8a")
     parser.add_argument("--profile", choices=("dev", "release"), default="release")
+    parser.add_argument("--phone-preview", action="store_true", help="debug-only touch layout with separate app data")
     parser.add_argument("--emulator-playback", action="store_true",
                         help="include native libmpv in a debug-signed x86_64 emulator APK")
     parser.add_argument("--signing", choices=("debug", "unsigned", "release"), default="debug",
@@ -666,7 +755,7 @@ def main():
         package(args.sdk.resolve(), args.java_home.resolve(), args.abi, args.profile, signing,
                 artifact_dir=artifact_dir, offline=offline,
                 ndk_root=args.ndk.resolve() if args.ndk else None,
-                emulator_playback=args.emulator_playback)
+                emulator_playback=args.emulator_playback, phone_preview=args.phone_preview)
     except ValueError as error:
         parser.exit(1, f"error: {error}\n")
 

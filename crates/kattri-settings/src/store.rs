@@ -190,6 +190,7 @@ const GENERAL_KNOWN_FIELDS: &[&str] = &[
     "home_hero_auto_rotate",
     "home_hero_rotation_seconds",
     "home_hero_height_pct",
+    "home_card_scale",
     "details_backdrop_height_pct",
 ];
 
@@ -3187,6 +3188,39 @@ bold = true
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["settings.toml"]);
+    }
+
+    #[test]
+    fn home_card_scale_and_player_presets_round_trip() {
+        use crate::schema::{ExternalPlayerKind, InterfaceScale};
+        let mut settings = Settings::default();
+        assert!(
+            !to_toml_string(&settings)
+                .unwrap()
+                .contains("home_card_scale")
+        );
+        for player in [
+            ExternalPlayerKind::MpcHc,
+            ExternalPlayerKind::MpcBe,
+            ExternalPlayerKind::PotPlayer,
+            ExternalPlayerKind::MpvNet,
+            ExternalPlayerKind::Iina,
+            ExternalPlayerKind::Celluloid,
+            ExternalPlayerKind::Haruna,
+            ExternalPlayerKind::SmPlayer,
+        ] {
+            for percent in [0, 79, 80, 90, 100, 120, 160, 200] {
+                let scale = InterfaceScale::from_percent(percent);
+                settings.general.home_card_scale = Some(scale);
+                settings.playback.external_player_kind = player;
+                let parsed = load_from_str(&to_toml_string(&settings).unwrap()).unwrap();
+                assert_eq!(parsed.playback.external_player_kind, player);
+                assert_eq!(
+                    parsed.general.home_card_scale.unwrap().percent(),
+                    percent.clamp(80, 160)
+                );
+            }
+        }
     }
 
     #[test]

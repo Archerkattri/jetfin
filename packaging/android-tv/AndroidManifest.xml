@@ -23,7 +23,7 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/JetfinTheme">
         <activity
-            android:name=".JetfinActivity"
+            android:name="org.jetfin.tv.JetfinActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden|navigation|uiMode"
             android:launchMode="singleTask"
             android:process=":tv"

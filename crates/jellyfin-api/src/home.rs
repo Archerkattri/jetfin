@@ -88,7 +88,10 @@ impl JellyfinClient {
                 ("userId", session.user.id.clone()),
                 ("limit", clamp_limit(limit).to_string()),
                 ("mediaTypes", "Video".to_owned()),
-                ("fields", "PrimaryImageAspectRatio,Overview".to_owned()),
+                (
+                    "fields",
+                    "PrimaryImageAspectRatio,Overview,MediaStreams".to_owned(),
+                ),
                 ("enableImageTypes", "Primary,Backdrop,Thumb,Logo".to_owned()),
             ],
         )
@@ -103,6 +106,7 @@ impl JellyfinClient {
             &[
                 ("userId", session.user.id.clone()),
                 ("limit", clamp_limit(limit).to_string()),
+                ("fields", "MediaStreams".to_owned()),
                 ("enableResumable", "false".to_owned()),
             ],
         )
@@ -134,6 +138,7 @@ impl JellyfinClient {
         limit: u32,
     ) -> Result<Vec<BaseItemDto>, ApiError> {
         let mut query = vec![
+            ("fields", "MediaStreams".to_owned()),
             ("userId", session.user.id.clone()),
             ("limit", clamp_limit(limit).to_string()),
         ];
@@ -217,6 +222,56 @@ pub(crate) fn validate_id(value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Retain only the two streams needed for a Home card, without paths or delivery URLs.
+#[derive(Clone, PartialEq)]
+pub struct CardStreams(Vec<crate::MediaStreamInfo>);
+
+impl CardStreams {
+    pub fn streams(&self) -> &[crate::MediaStreamInfo] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for CardStreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CardStreams([REDACTED])")
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for CardStreams {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Streams;
+        impl<'de> serde::de::Visitor<'de> for Streams {
+            type Value = CardStreams;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of media streams")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<CardStreams, A::Error> {
+                let mut video = None;
+                let mut audio = None;
+                while let Some(mut stream) = seq.next_element::<crate::MediaStreamInfo>()? {
+                    stream.delivery_url = None;
+                    stream.path = None;
+                    match stream.stream_type.as_deref() {
+                        Some("Video") if video.is_none() => video = Some(stream),
+                        Some("Audio") if audio.is_none() || stream.is_default => {
+                            audio = Some(stream)
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(CardStreams(video.into_iter().chain(audio).collect()))
+            }
+        }
+        d.deserialize_seq(Streams)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{UserView, UserViewsResponse, clamp_limit};
@@ -232,6 +287,29 @@ mod tests {
         )
         .expect("valid config");
         JellyfinClient::new(config).expect("client")
+    }
+
+    #[test]
+    fn home_streams_keep_only_video_and_preferred_audio_without_paths() {
+        let item: BaseItemDto = serde_json::from_value(serde_json::json!({
+            "Id":"movie","Name":"Movie","MediaStreams":[
+                {"Type":"Subtitle","DeliveryUrl":"unused"},
+                {"Type":"Audio","Codec":"aac"},
+                {"Type":"Video","Path":"private-path","DeliveryUrl":"private-location"},
+                {"Type":"Audio","IsDefault":true,"Codec":"ac3"}
+            ]
+        }))
+        .unwrap();
+        let streams = item.media_streams.unwrap();
+        assert_eq!(streams.streams().len(), 2);
+        assert_eq!(streams.streams()[1].codec.as_deref(), Some("ac3"));
+        assert!(
+            streams
+                .streams()
+                .iter()
+                .all(|s| s.path.is_none() && s.delivery_url.is_none())
+        );
+        assert!(!format!("{streams:?}").contains("private"));
     }
 
     #[test]

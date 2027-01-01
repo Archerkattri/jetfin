@@ -99,6 +99,14 @@ fn player_kind(kind: ExternalPlayerKind) -> PlayerKind {
     match kind {
         ExternalPlayerKind::Mpv => PlayerKind::Mpv,
         ExternalPlayerKind::Vlc => PlayerKind::Vlc,
+        ExternalPlayerKind::MpcHc => PlayerKind::MpcHc,
+        ExternalPlayerKind::MpcBe => PlayerKind::MpcBe,
+        ExternalPlayerKind::PotPlayer => PlayerKind::PotPlayer,
+        ExternalPlayerKind::MpvNet => PlayerKind::MpvNet,
+        ExternalPlayerKind::Iina => PlayerKind::Iina,
+        ExternalPlayerKind::Celluloid => PlayerKind::Celluloid,
+        ExternalPlayerKind::Haruna => PlayerKind::Haruna,
+        ExternalPlayerKind::SmPlayer => PlayerKind::SmPlayer,
         ExternalPlayerKind::Custom => PlayerKind::Custom,
     }
 }
@@ -141,18 +149,26 @@ fn configure_player_environment(
 
 fn known_install_locations(kind: PlayerKind) -> Vec<PathBuf> {
     let mut locations = Vec::new();
-    // The resolver trusts every fallback. Never pass mpv IPC arguments to VLC.
-    if kind != PlayerKind::Vlc {
-        return locations;
-    }
     if cfg!(windows) {
+        let relative = match kind {
+            PlayerKind::Vlc => "VideoLAN/VLC/vlc.exe",
+            PlayerKind::MpcHc => "MPC-HC/mpc-hc64.exe",
+            PlayerKind::MpcBe => "MPC-BE x64/mpc-be64.exe",
+            PlayerKind::PotPlayer => "DAUM/PotPlayer/PotPlayerMini64.exe",
+            PlayerKind::MpvNet => "mpv.net/mpvnet.exe",
+            _ => return locations,
+        };
         for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(root) = std::env::var_os(variable) {
-                locations.push(PathBuf::from(root).join("VideoLAN/VLC/vlc.exe"));
+                locations.push(PathBuf::from(root).join(relative));
             }
         }
     } else if cfg!(target_os = "macos") {
-        locations.push(PathBuf::from("/Applications/VLC.app/Contents/MacOS/VLC"));
+        match kind {
+            PlayerKind::Vlc => locations.push(PathBuf::from("/Applications/VLC.app/Contents/MacOS/VLC")),
+            PlayerKind::Iina => locations.push(PathBuf::from("/Applications/IINA.app/Contents/MacOS/iina-cli")),
+            _ => {}
+        }
     }
     locations
 }
@@ -383,6 +399,14 @@ impl ExternalPlayback {
             label: match kind {
                 PlayerKind::Mpv => "MPV",
                 PlayerKind::Vlc => "VLC",
+                PlayerKind::MpcHc => "MPC-HC",
+                PlayerKind::MpcBe => "MPC-BE",
+                PlayerKind::PotPlayer => "PotPlayer",
+                PlayerKind::MpvNet => "mpv.net",
+                PlayerKind::Iina => "IINA",
+                PlayerKind::Celluloid => "Celluloid",
+                PlayerKind::Haruna => "Haruna",
+                PlayerKind::SmPlayer => "SMPlayer",
                 PlayerKind::Custom => "the custom player",
             },
             finished: false,

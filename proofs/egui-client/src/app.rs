@@ -441,27 +441,41 @@ fn server_preview_matches(
 
 /// Candidate URLs to probe for one server-address entry.
 ///
-/// A typed scheme is probed first, then the other scheme. A bare host or
-/// `host:port` probes HTTPS before HTTP. The HTTP attempt still goes through the
-/// explicit unencrypted-HTTP opt-in for non-local hosts.
-fn server_check_candidates(raw: &str) -> Vec<String> {
+/// An explicit `https://` address never falls back to plain HTTP: portless
+/// addresses try HTTPS on 443 and then 8920. An explicit `http://` address
+/// probes HTTP first and then HTTPS. A bare host or `host:port` probes HTTPS
+/// before HTTP, and portless addresses also try Jellyfin's conventional
+/// service ports while preserving any path prefix.
+pub(crate) fn server_check_candidates(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return vec![format!("https://{trimmed}"), format!("http://{trimmed}")];
+    let (schemes, rest): (&[&str], &str) = match trimmed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
+            (&["http", "https"][..], rest)
+        }
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => (&["https"][..], rest),
+        Some(_) => return vec![trimmed.to_owned()],
+        None => (&["https", "http"][..], trimmed),
     };
-    let lower = scheme.to_ascii_lowercase();
-    if lower != "http" && lower != "https" {
-        return vec![trimmed.to_owned()];
+    // URL parsers discard explicit default ports. Inspect the authority before
+    // parsing so :80 and :443 are just as authoritative as custom ports.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let suffix = &rest[authority.len()..];
+    let explicit_port = authority
+        .rsplit(']')
+        .next()
+        .is_some_and(|tail| tail.contains(':'));
+    let mut urls = Vec::new();
+    for &scheme in schemes {
+        urls.push(format!("{scheme}://{rest}"));
+        if !explicit_port && !authority.is_empty() && !authority.contains('@') {
+            let port = if scheme == "https" { 8920 } else { 8096 };
+            urls.push(format!("{scheme}://{authority}:{port}{suffix}"));
+        }
     }
-    let (first, second) = if lower == "http" {
-        ("http", "https")
-    } else {
-        ("https", "http")
-    };
-    vec![format!("{first}://{rest}"), format!("{second}://{rest}")]
+    urls
 }
 
 pub(crate) fn duration_from_egui_time(seconds: f64) -> Duration {
@@ -1039,7 +1053,7 @@ mod launch_intent_tests {
         app.password_input = Zeroizing::new("manual password".into());
         app.server_preview = Some((
             SERVER_URL.into(),
-            false,
+            true,
             ServerIdentity {
                 name: "Media server".into(),
                 version: Some("test".into()),
@@ -1208,7 +1222,7 @@ mod launch_intent_tests {
         app.password_input = Zeroizing::new("wrong password".into());
         app.server_preview = Some((
             SERVER_URL.into(),
-            false,
+            true,
             ServerIdentity {
                 name: "Media server".into(),
                 version: Some("test".into()),
@@ -1276,7 +1290,7 @@ mod launch_intent_tests {
         app.server_url = SERVER_URL.into();
         app.server_preview = Some((
             SERVER_URL.into(),
-            false,
+            true,
             ServerIdentity {
                 name: "Media server".into(),
                 version: Some("12.5.0".into()),
@@ -1941,6 +1955,116 @@ mod connection_boundary_tests {
                 "reconnect must declare capability advertisement"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ambient_backdrop_tests {
+    use super::{AppView, ConnectionStatus, KattriApp};
+    use crate::worker::{ApiWorker, WorkerCommand, WorkerEvent};
+    use std::time::Duration;
+
+    fn ambient_commands(app: &KattriApp) -> Vec<String> {
+        app.worker
+            .as_ref()
+            .expect("worker")
+            .take_commands_for_test()
+            .into_iter()
+            .filter_map(|command| match command {
+                WorkerCommand::GetBackdropArtwork {
+                    item_id,
+                    ambient: true,
+                    ..
+                } => Some(item_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settling_coalesces_rapid_target_churn_and_skips_non_server_modes() {
+        let ctx = egui::Context::default();
+        let (worker, _events) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.connection = ConnectionStatus::Connected;
+        app.navigation.view = AppView::Home;
+
+        app.ui_time = Duration::from_secs_f64(1.0);
+        app.request_settled_ambient_backdrop(&ctx, Some("a".into()));
+        assert!(ambient_commands(&app).is_empty());
+        app.ui_time = Duration::from_secs_f64(1.016);
+        app.request_settled_ambient_backdrop(&ctx, Some("b".into()));
+        assert!(ambient_commands(&app).is_empty());
+        app.ui_time = Duration::from_secs_f64(1.032);
+        app.request_settled_ambient_backdrop(&ctx, Some("c".into()));
+        assert!(ambient_commands(&app).is_empty());
+
+        app.ui_time = Duration::from_secs_f64(1.032 + KattriApp::AMBIENT_REQUEST_SETTLE + 0.001);
+        app.request_settled_ambient_backdrop(&ctx, Some("c".into()));
+        assert_eq!(ambient_commands(&app), vec!["c".to_owned()]);
+        assert_eq!(app.home_ambient_requests.len(), 1);
+
+        app.ui_time = Duration::from_secs_f64(2.0);
+        app.request_settled_ambient_backdrop(&ctx, Some("c".into()));
+        assert!(ambient_commands(&app).is_empty());
+
+        app.settings.settings_mut().general.backdrop = kattri_settings::BackdropPreference::Off;
+        app.ui_time = Duration::from_secs_f64(3.0);
+        app.request_settled_ambient_backdrop(&ctx, Some("d".into()));
+        app.request_ambient_backdrop_id("d");
+        assert!(ambient_commands(&app).is_empty());
+        assert!(app.ambient_fetch_target.is_none());
+    }
+
+    #[test]
+    fn late_old_backdrop_cannot_replace_the_hovered_card() {
+        let ctx = egui::Context::default();
+        let (worker, tx) = ApiWorker::with_event_sender_for_test();
+        let mut app = KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.connection = ConnectionStatus::Connected;
+        app.navigation.view = AppView::Home;
+        app.hovered_backdrop_id = Some("new".into());
+        app.home_ambient_requests.insert(70, "old".into());
+        app.home_ambient_requests.insert(71, "new".into());
+
+        tx.try_send(WorkerEvent::BackdropArtworkLoaded {
+            request_id: 70,
+            item_id: "old".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        })
+        .unwrap();
+        app.receive_worker_events(&ctx);
+        assert!(
+            app.ambient_texture().is_none(),
+            "a late response for an older hover must not be shown"
+        );
+
+        tx.try_send(WorkerEvent::BackdropArtworkLoaded {
+            request_id: 71,
+            item_id: "new".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        })
+        .unwrap();
+        app.receive_worker_events(&ctx);
+        let shown = app.ambient_texture().expect("hovered backdrop");
+        let expected = app
+            .home_ambient_backdrops
+            .iter()
+            .find(|(id, _)| id == "new")
+            .map(|(_, texture)| texture.id())
+            .expect("new texture cached");
+        let old = app
+            .home_ambient_backdrops
+            .iter()
+            .find(|(id, _)| id == "old")
+            .map(|(_, texture)| texture.id())
+            .expect("old texture still cached");
+        assert_eq!(shown.id, expected);
+        assert_ne!(shown.id, old);
     }
 }
 
@@ -3970,6 +4094,9 @@ pub struct KattriApp {
     home_ambient_backdrops: VecDeque<(String, egui::TextureHandle)>,
     home_ambient_requests: HashMap<u64, String>,
     home_ambient_failures: VecDeque<String>,
+    ambient_fetch_target: Option<String>,
+    ambient_target_since: f64,
+    last_ambient_displayed: Option<String>,
     pub(crate) hovered_backdrop_id: Option<String>,
     pub(crate) ambient_backdrop: crate::ui::ambient::AmbientBackdrop,
     /// Runtime facts the native host reports, such as the real libmpv and GPU identity.
@@ -4207,9 +4334,8 @@ pub struct KattriApp {
     pub(crate) quick_connect: Option<QuickConnectFlow>,
     server_preview: Option<(String, bool, ServerIdentity)>,
     server_check_pending: Option<(u64, String, bool)>,
+    server_check_input: String,
     server_check_candidates: VecDeque<String>,
-    server_check_blocked_http: bool,
-    server_check_prefer_opt_in_error: bool,
     pub(crate) server_check_error: Option<String>,
     quick_connect_probe_after: Option<Duration>,
     quick_connect_probe_pending: Option<(u64, String, bool)>,
@@ -4268,6 +4394,11 @@ pub struct KattriApp {
     pub(crate) requests_config_generation: u64,
     /// The newest configuration request id; older or post-disconnect replies are dropped.
     requests_config_request_id: Option<u64>,
+    /// Whether the one-shot companion service bridge probe was issued for this
+    /// session and local service configuration.
+    requests_bridge_probed: bool,
+    /// The newest in-flight companion service bridge probe request id.
+    requests_bridge_request_id: Option<u64>,
     /// Whether saved service connections were restored for the current profile/session.
     requests_services_restored: bool,
     /// Generation isolating credential-worker completions across sessions/profiles.
@@ -5680,7 +5811,7 @@ impl KattriApp {
         self.server_url = url.to_owned();
         self.username = user.to_owned();
         self.password_input = Zeroizing::new(password.to_owned());
-        self.allow_insecure_remote_http = url.starts_with("http://");
+        self.allow_insecure_remote_http = true;
         crate::debug_log::install_panic_hook();
         crate::debug_log::log("debug sign-in: prefilled form for the configured test server");
         // Start the server check now; the per-frame hook presses Connect once it answers.
@@ -5822,7 +5953,7 @@ impl KattriApp {
             linked_handoff: LinkedHandoffSlot::default(),
             compat_advisory: None,
             ack_recheck_for: None,
-            allow_insecure_remote_http: false,
+            allow_insecure_remote_http: true,
             remember_sign_in: true,
             saved_sign_in_available: None,
             server: None,
@@ -5879,6 +6010,9 @@ impl KattriApp {
             home_ambient_backdrops: VecDeque::new(),
             home_ambient_requests: HashMap::new(),
             home_ambient_failures: VecDeque::new(),
+            ambient_fetch_target: None,
+            ambient_target_since: 0.0,
+            last_ambient_displayed: None,
             hovered_backdrop_id: None,
             ambient_backdrop: crate::ui::ambient::AmbientBackdrop::default(),
             runtime_about: RuntimeAbout::default(),
@@ -6053,9 +6187,8 @@ impl KattriApp {
             quick_connect: None,
             server_preview: None,
             server_check_pending: None,
+            server_check_input: String::new(),
             server_check_candidates: VecDeque::new(),
-            server_check_blocked_http: false,
-            server_check_prefer_opt_in_error: false,
             server_check_error: None,
             quick_connect_probe_after: None,
             quick_connect_probe_pending: None,
@@ -6094,6 +6227,8 @@ impl KattriApp {
             requests_last_load: None,
             requests_config_generation: 0,
             requests_config_request_id: None,
+            requests_bridge_probed: false,
+            requests_bridge_request_id: None,
             requests_services_restored: false,
             requests_credential_generation: 0,
             requests_credential_worker: None,
@@ -7423,6 +7558,38 @@ impl KattriApp {
     /// volume maximum is read now, so a change in settings applies to the next command.
     /// Commands without a player action are refused and queue nothing.
     fn queue_socket_command(&mut self, command: RemoteCommand) {
+        // Track changes depend on the active local queue, which the stateless parser cannot see.
+        if matches!(command, RemoteCommand::Next | RemoteCommand::Previous) {
+            if !self.media_playing
+                || self.playback_start_loading
+                || self.joined_sync_play_group_id().is_some()
+            {
+                return;
+            }
+            let Some(active) = self.active_playback.as_ref() else {
+                return;
+            };
+            let Some(position) = self.active_player_position_for(&active.item_id) else {
+                return;
+            };
+            let id = active.item_id.clone();
+            if self.music_queue_current_item_id() == Some(&id) {
+                if command == RemoteCommand::Next {
+                    self.on_music_next(&id);
+                } else {
+                    let elapsed =
+                        Duration::from_nanos((position.position_ticks as u64).saturating_mul(100));
+                    if self.on_music_previous(&id, elapsed) {
+                        self.queue_player_intent(LocalAction::Seek { position_ms: 0 }, false);
+                    }
+                }
+            } else if command == RemoteCommand::Next {
+                self.on_episode_next(&id);
+            } else {
+                self.on_episode_previous(&id);
+            }
+            return;
+        }
         let max_volume_percent = self.playback_audio_settings().max_volume_percent;
         match local_action(command, max_volume_percent) {
             Ok(LocalAction::PlayItems {
@@ -8735,9 +8902,8 @@ impl KattriApp {
     pub(crate) fn clear_server_selection(&mut self) {
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_input.clear();
         self.server_check_candidates.clear();
-        self.server_check_blocked_http = false;
-        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.sign_in_show_form = false;
         self.compat_advisory = None;
@@ -8968,18 +9134,15 @@ impl KattriApp {
         {
             return;
         }
-        let Some((server_url, allow_insecure)) =
-            self.saved_servers.resume_candidate().map(|entry| {
-                (
-                    entry.base_url().to_owned(),
-                    entry.allow_insecure_remote_http(),
-                )
-            })
+        let Some(server_url) = self
+            .saved_servers
+            .resume_candidate()
+            .map(|entry| entry.base_url().to_owned())
         else {
             return;
         };
         self.server_url = server_url.clone();
-        self.allow_insecure_remote_http = allow_insecure;
+        self.allow_insecure_remote_http = true;
         self.remember_sign_in = true;
         let auto_user = self
             .saved_profiles
@@ -9001,7 +9164,12 @@ impl KattriApp {
             .worker
             .as_ref()
             .map_or(Err(WorkerSubmitError::Stopped), |worker| {
-                worker.resume_sign_in(request_id, server_url, allow_insecure, saved)
+                worker.resume_sign_in(
+                    request_id,
+                    server_url,
+                    self.allow_insecure_remote_http,
+                    saved,
+                )
             });
         if submitted.is_err() {
             self.browse.catalog_loading = false;
@@ -9073,11 +9241,7 @@ impl KattriApp {
         }
     }
 
-    pub(crate) fn select_saved_server(
-        &mut self,
-        server_url: &str,
-        allow_insecure_remote_http: bool,
-    ) {
+    pub(crate) fn select_saved_server(&mut self, server_url: &str) {
         if self.quick_connect.is_some() {
             self.cancel_quick_connect();
         }
@@ -9085,7 +9249,7 @@ impl KattriApp {
             return;
         }
         self.server_url = server_url.to_owned();
-        self.allow_insecure_remote_http = allow_insecure_remote_http;
+        self.allow_insecure_remote_http = true;
         self.username.clear();
         self.password_input.zeroize();
         self.password_input.clear();
@@ -9120,9 +9284,8 @@ impl KattriApp {
         self.saved_servers.cancel_pending_ack();
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_input.clear();
         self.server_check_candidates.clear();
-        self.server_check_blocked_http = false;
-        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.quick_connect_probe_after = None;
         self.quick_connect_probe_pending = None;
@@ -9236,9 +9399,8 @@ impl KattriApp {
         self.linked_handoff.cancel();
         self.server_preview = None;
         self.server_check_pending = None;
+        self.server_check_input.clear();
         self.server_check_candidates.clear();
-        self.server_check_blocked_http = false;
-        self.server_check_prefer_opt_in_error = false;
         self.server_check_error = None;
         self.compat_advisory = None;
         self.ack_recheck_for = None;
@@ -9288,32 +9450,16 @@ impl KattriApp {
             self.server_check_error = Some(ui_text(ids::CONNECT_WORKER_UNAVAILABLE).into());
             return;
         }
-        let typed_scheme = raw
-            .split_once("://")
-            .map(|(scheme, _)| scheme.to_ascii_lowercase());
-        let prefer_opt_in_error = !matches!(typed_scheme.as_deref(), Some("https"));
-        let mut blocked_http = false;
-        let mut candidates = VecDeque::new();
-        for url in server_check_candidates(&raw) {
-            if url.to_ascii_lowercase().starts_with("http://")
-                && jellyfin_api::plain_http_requires_explicit_opt_in(&url)
-                && !self.allow_insecure_remote_http
-            {
-                blocked_http = true;
-                continue;
-            }
-            candidates.push_back(url);
-        }
+        let mut candidates: VecDeque<String> = server_check_candidates(&raw).into();
         let Some(first) = candidates.pop_front() else {
-            self.server_check_error =
-                Some(jellyfin_api::ApiError::InsecureRemoteTransport.to_string());
+            self.server_check_error = Some(ui_text(ids::CONNECT_ERROR_SERVER_REQUIRED).into());
             return;
         };
+        self.allow_insecure_remote_http = true;
         self.server_address_changed(Duration::ZERO);
         self.server_url = first.clone();
+        self.server_check_input = raw;
         self.server_check_candidates = candidates;
-        self.server_check_blocked_http = blocked_http;
-        self.server_check_prefer_opt_in_error = prefer_opt_in_error;
         self.dispatch_server_check(first);
     }
 
@@ -9336,6 +9482,7 @@ impl KattriApp {
             });
         if result.is_err() {
             self.server_check_pending = None;
+            self.server_check_input.clear();
             self.server_check_candidates.clear();
             self.server_check_error = Some(ui_text(ids::APP_ERROR_QUEUE_NETWORK).into());
         }
@@ -9751,6 +9898,8 @@ impl KattriApp {
         self.requests_notice = None;
         self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
         self.requests_config_request_id = None;
+        self.requests_bridge_probed = false;
+        self.requests_bridge_request_id = None;
         self.requests_credential_generation = self.requests_credential_generation.wrapping_add(1);
         self.requests_pending_service_ops.clear();
         self.requests_pending_restore = None;
@@ -10048,6 +10197,7 @@ impl KattriApp {
         if !self.requests_stream_addon_restored {
             self.restore_stream_addon();
         }
+        self.maybe_detect_service_bridge();
         let tab = self.requests.tab();
         if let Some(retry) = self.requests.take_retry()
             && self
@@ -10155,6 +10305,8 @@ impl KattriApp {
         // A reply from the previous client set must not land in the new one.
         self.requests_config_generation = self.requests_config_generation.wrapping_add(1);
         self.requests_config_request_id = Some(request_id);
+        self.requests_bridge_probed = false;
+        self.requests_bridge_request_id = None;
         self.requests_last_load = None;
         self.requests_stream_lookup = None;
         self.requests_pending.clear();
@@ -10176,6 +10328,38 @@ impl KattriApp {
             services.configured(Service::Sonarr),
         )
         .with_stream_addon(services.stream_addon_configured())
+    }
+
+    /// Ask the worker once per session/config whether the signed-in admin's
+    /// Jellyfin server offers the companion Sonarr/Radarr proxy.
+    fn maybe_detect_service_bridge(&mut self) {
+        if self.requests_bridge_probed
+            || self.navigation.page != Page::Requests
+            || self.server.is_none()
+            || !self.user_is_admin
+            || self.has_pending_service_credential_work()
+        {
+            return;
+        }
+        let (allow_radarr, allow_sonarr) = {
+            let urls = &self.settings.settings().service_urls;
+            (urls.radarr_url.is_none(), urls.sonarr_url.is_none())
+        };
+        if !allow_radarr && !allow_sonarr {
+            self.requests_bridge_probed = true;
+            return;
+        }
+        let request_id = self.allocate_request_id();
+        let Some(worker) = self.worker.as_ref() else {
+            return;
+        };
+        if worker
+            .detect_service_bridge(request_id, allow_radarr, allow_sonarr)
+            .is_ok()
+        {
+            self.requests_bridge_probed = true;
+            self.requests_bridge_request_id = Some(request_id);
+        }
     }
 
     pub(crate) fn service_connection_url(&self, service: Service) -> &str {
@@ -14903,18 +15087,12 @@ impl KattriApp {
             self.play_item(request.item_id().to_owned(), false);
             return;
         }
-        let Some((base_url, allow_insecure, display_name)) = self
+        let Some((base_url, display_name)) = self
             .saved_servers
             .entries()
             .iter()
             .find(|entry| ServerKey::from_guid(entry.id().as_str()).ok().as_ref() == Some(&owner))
-            .map(|entry| {
-                (
-                    entry.base_url().to_owned(),
-                    entry.allow_insecure_remote_http(),
-                    entry.display_name().to_owned(),
-                )
-            })
+            .map(|entry| (entry.base_url().to_owned(), entry.display_name().to_owned()))
         else {
             self.linked_notice = Some(format!(
                 "{} is on a server that is no longer saved on this device.",
@@ -14922,7 +15100,7 @@ impl KattriApp {
             ));
             return;
         };
-        self.select_saved_server(&base_url, allow_insecure);
+        self.select_saved_server(&base_url);
         if self.server_url.trim() != base_url.trim() {
             self.linked_notice = Some("The current session could not be closed.".to_owned());
             return;
@@ -17375,6 +17553,9 @@ impl KattriApp {
         self.home_ambient_backdrops.clear();
         self.home_ambient_requests.clear();
         self.home_ambient_failures.clear();
+        self.ambient_fetch_target = None;
+        self.ambient_target_since = 0.0;
+        self.last_ambient_displayed = None;
         self.hovered_backdrop_id = None;
         self.ambient_backdrop = Default::default();
         self.cached_ambient_backdrop = None;
@@ -17402,8 +17583,16 @@ impl KattriApp {
     }
 
     const AMBIENT_CACHE_LIMIT: usize = 24;
+    /// Coalesce rapid hover/D-pad target changes before spending a network request.
+    const AMBIENT_REQUEST_SETTLE: f64 = 0.04;
 
     fn request_ambient_backdrop_id(&mut self, item_id: &str) {
+        if !matches!(
+            self.settings.settings().general.backdrop,
+            kattri_settings::BackdropPreference::Server
+        ) {
+            return;
+        }
         if self
             .home_ambient_backdrops
             .iter()
@@ -17428,6 +17617,114 @@ impl KattriApp {
         }
     }
 
+    fn request_settled_ambient_backdrop(&mut self, ctx: &egui::Context, target: Option<String>) {
+        if !matches!(
+            self.settings.settings().general.backdrop,
+            kattri_settings::BackdropPreference::Server
+        ) {
+            self.ambient_fetch_target = None;
+            return;
+        }
+        let Some(target) = target else {
+            self.ambient_fetch_target = None;
+            return;
+        };
+        if self
+            .home_ambient_backdrops
+            .iter()
+            .any(|(id, _)| id == &target)
+            || self.home_ambient_failures.iter().any(|id| id == &target)
+            || self
+                .home_ambient_requests
+                .values()
+                .any(|wanted| wanted == &target)
+        {
+            self.ambient_fetch_target = Some(target);
+            return;
+        }
+        let now = self.ui_time.as_secs_f64();
+        if self.ambient_fetch_target.as_deref() != Some(target.as_str()) {
+            self.ambient_fetch_target = Some(target);
+            self.ambient_target_since = now;
+            ctx.request_repaint_after(Duration::from_secs_f64(Self::AMBIENT_REQUEST_SETTLE));
+            return;
+        }
+        let elapsed = (now - self.ambient_target_since).max(0.0);
+        if elapsed >= Self::AMBIENT_REQUEST_SETTLE {
+            self.request_ambient_backdrop_id(&target);
+        } else {
+            let remaining = (Self::AMBIENT_REQUEST_SETTLE - elapsed).max(0.01);
+            ctx.request_repaint_after(Duration::from_secs_f64(remaining));
+        }
+    }
+
+    fn touch_ambient_texture(&mut self, item_id: &str) -> Option<egui::TextureHandle> {
+        let index = self
+            .home_ambient_backdrops
+            .iter()
+            .position(|(id, _)| id == item_id)?;
+        let (_, texture) = self.home_ambient_backdrops.remove(index)?;
+        self.home_ambient_backdrops
+            .push_back((item_id.to_owned(), texture.clone()));
+        self.last_ambient_displayed = Some(item_id.to_owned());
+        Some(texture)
+    }
+
+    fn remember_ambient_texture(&mut self, item_id: String, texture: egui::TextureHandle) {
+        if let Some(index) = self
+            .home_ambient_backdrops
+            .iter()
+            .position(|(id, _)| id == &item_id)
+        {
+            self.home_ambient_backdrops.remove(index);
+        }
+        let protected_last = self.last_ambient_displayed.clone();
+        let protected_hover = self.hovered_backdrop_id.clone();
+        while self.home_ambient_backdrops.len() >= Self::AMBIENT_CACHE_LIMIT {
+            let evict = self
+                .home_ambient_backdrops
+                .iter()
+                .position(|(id, _)| {
+                    protected_last.as_deref() != Some(id.as_str())
+                        && protected_hover.as_deref() != Some(id.as_str())
+                })
+                .or_else(|| (!self.home_ambient_backdrops.is_empty()).then_some(0));
+            let Some(index) = evict else {
+                break;
+            };
+            self.home_ambient_backdrops.remove(index);
+        }
+        self.home_ambient_backdrops.push_back((item_id, texture));
+    }
+
+    fn item_primary_artwork_texture(&self, target_id: &str) -> Option<egui::TextureHandle> {
+        self.items
+            .iter()
+            .find(|item| item.id == target_id || item.backdrop_id == target_id)
+            .and_then(|item| item.artwork_texture.clone())
+            .or_else(|| {
+                self.home
+                    .media()
+                    .find(|item| item.id == target_id || item.backdrop_id == target_id)
+                    .and_then(|item| item.artwork_texture.clone())
+            })
+            .or_else(|| {
+                self.search
+                    .media
+                    .0
+                    .iter()
+                    .find(|item| item.id == target_id || item.backdrop_id == target_id)
+                    .and_then(|item| item.artwork_texture.clone())
+            })
+            .or_else(|| {
+                self.similar
+                    .media
+                    .iter()
+                    .find(|item| item.id == target_id || item.backdrop_id == target_id)
+                    .and_then(|item| item.artwork_texture.clone())
+            })
+    }
+
     // A late texture must not resurrect an evicted slide. Failed attempts and outstanding
     // tickets follow the same lifetime as the decoded images, even on a server with no artwork.
     fn retain_hero_artwork(&mut self, candidates: &[String]) {
@@ -17443,7 +17740,7 @@ impl KattriApp {
     }
 
     /// Loads separate sharp hero and blurred ambient textures for the selected item.
-    fn request_home_hero_backdrop(&mut self) {
+    fn request_home_hero_backdrop(&mut self, ctx: &egui::Context) {
         if self.navigation.view == AppView::Library {
             let target_id = self
                 .browse
@@ -17452,12 +17749,11 @@ impl KattriApp {
                 .clone()
                 .or_else(|| self.hovered_backdrop_id.clone())
                 .or_else(|| self.items.first().map(|item| item.backdrop_id.clone()));
-            if let Some(id) = target_id {
-                self.request_ambient_backdrop_id(&id);
-            }
+            self.request_settled_ambient_backdrop(ctx, target_id);
             return;
         }
         if self.navigation.view != AppView::Home {
+            self.ambient_fetch_target = None;
             return;
         }
         let hero_key = (
@@ -17490,8 +17786,6 @@ impl KattriApp {
                         self.request_logo_artwork(&candidate_id, &candidate_id, None);
                     }
                 }
-                // Preload blurred ambient textures alongside sharp hero slides so rotation stays in sync.
-                self.request_ambient_backdrop_id(&candidate_id);
             }
             self.home_hero_current_item_id = item_id;
             self.home_hero_candidates_key = Some(hero_key);
@@ -17505,9 +17799,7 @@ impl KattriApp {
             .clone()
             .or_else(|| self.hovered_backdrop_id.clone())
             .or_else(|| self.home_hero_current_item_id.clone());
-        if let Some(ambient_target) = ambient_target {
-            self.request_ambient_backdrop_id(&ambient_target);
-        }
+        self.request_settled_ambient_backdrop(ctx, ambient_target);
     }
 
     pub(crate) fn request_character_avatar_pack(&mut self, pack: &str) {
@@ -17584,7 +17876,7 @@ impl KattriApp {
         }
     }
 
-    pub(crate) fn ambient_texture(&self) -> Option<egui::load::SizedTexture> {
+    pub(crate) fn ambient_texture(&mut self) -> Option<egui::load::SizedTexture> {
         use crate::ui::ambient::{AmbientInput, AmbientPageKind, resolve_ambient_target};
         fn sized_texture(texture: &egui::TextureHandle) -> egui::load::SizedTexture {
             egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
@@ -17618,51 +17910,64 @@ impl KattriApp {
                 } else {
                     AmbientPageKind::Utility
                 };
-                let hero_id = self.home.hero_item_id();
-                let page_fallback = if page == AmbientPageKind::Browse {
-                    self.items
-                        .first()
-                        .map(|item| item.backdrop_id.as_str())
-                        .or_else(|| {
-                            self.search
-                                .media
-                                .0
-                                .first()
-                                .map(|item| item.backdrop_id.as_str())
-                        })
-                } else {
-                    None
+                let (target_id, strict) = {
+                    let hero_id = self.home.hero_item_id();
+                    let page_fallback = if page == AmbientPageKind::Browse {
+                        self.items
+                            .first()
+                            .map(|item| item.backdrop_id.as_str())
+                            .or_else(|| {
+                                self.search
+                                    .media
+                                    .0
+                                    .first()
+                                    .map(|item| item.backdrop_id.as_str())
+                            })
+                    } else {
+                        None
+                    };
+                    let detail_backdrop_id = self
+                        .browse
+                        .details
+                        .selected_details
+                        .as_ref()
+                        .and_then(|d| d.series_id.as_deref())
+                        .or(self.browse.details.selected_item_id.as_deref());
+                    let target = resolve_ambient_target(AmbientInput {
+                        page,
+                        selected_item_id: detail_backdrop_id,
+                        hovered_backdrop_id: self.hovered_backdrop_id.as_deref(),
+                        hero_item_id: hero_id.as_deref(),
+                        hero_visible: self.home.hero_visible,
+                        page_fallback_id: page_fallback,
+                    });
+                    (target.item_id.map(str::to_owned), target.strict)
                 };
-                let detail_backdrop_id = self
-                    .browse
-                    .details
-                    .selected_details
-                    .as_ref()
-                    .and_then(|d| d.series_id.as_deref())
-                    .or(self.browse.details.selected_item_id.as_deref());
-                let target = resolve_ambient_target(AmbientInput {
-                    page,
-                    selected_item_id: detail_backdrop_id,
-                    hovered_backdrop_id: self.hovered_backdrop_id.as_deref(),
-                    hero_item_id: hero_id.as_deref(),
-                    hero_visible: self.home.hero_visible,
-                    page_fallback_id: page_fallback,
-                });
-                if let Some(id) = target.item_id {
-                    let exact = self
-                        .home_ambient_backdrops
-                        .iter()
-                        .find(|(shown, _)| shown == id)
-                        .map(|(_, texture)| texture)
-                        .or_else(|| self.home_hero_backdrops.get(id))
-                        .or_else(|| {
-                            (page == AmbientPageKind::Details)
-                                .then_some(self.selected_artwork_texture.as_ref())
-                                .flatten()
-                        })
-                        .map(sized_texture);
-                    if exact.is_some() || target.strict {
-                        return exact;
+                if let Some(id) = target_id.as_deref() {
+                    if let Some(texture) = self.touch_ambient_texture(id) {
+                        return Some(sized_texture(&texture));
+                    }
+                    if let Some(texture) = self.home_hero_backdrops.get(id).cloned() {
+                        self.last_ambient_displayed = Some(id.to_owned());
+                        return Some(sized_texture(&texture));
+                    }
+                    if page == AmbientPageKind::Details
+                        && let Some(texture) = self.selected_artwork_texture.as_ref()
+                    {
+                        let sized = sized_texture(texture);
+                        self.last_ambient_displayed = Some(id.to_owned());
+                        return Some(sized);
+                    }
+                    if strict {
+                        return None;
+                    }
+                    if let Some(texture) = self.item_primary_artwork_texture(id) {
+                        return Some(sized_texture(&texture));
+                    }
+                    if self.hovered_backdrop_id.is_some() {
+                        // Never show another item's cached backdrop while the hovered
+                        // card's own artwork is still loading or unavailable.
+                        return None;
                     }
                 }
                 if matches!(
@@ -17671,10 +17976,16 @@ impl KattriApp {
                 ) {
                     return None;
                 }
-                self.home_ambient_backdrops
-                    .back()
-                    .map(|(_, texture)| sized_texture(texture))
-                    .or_else(|| self.home.hero_artwork())
+                if let Some(last_id) = self.last_ambient_displayed.clone()
+                    && let Some(texture) = self.touch_ambient_texture(&last_id)
+                {
+                    return Some(sized_texture(&texture));
+                }
+                if let Some(texture) = self.home_ambient_backdrops.back().map(|(_, t)| t.clone()) {
+                    return Some(sized_texture(&texture));
+                }
+                self.home
+                    .hero_artwork()
                     .or_else(|| self.cached_ambient_backdrop.as_ref().map(sized_texture))
             }
         }
@@ -18754,7 +19065,21 @@ impl KattriApp {
 
     /// True while the single-column Connect / Sign-in form is shown.
     pub fn is_connect_screen(&self) -> bool {
-        !matches!(self.connection, ConnectionStatus::Connected)
+        !(crate::ui::has_server(&self.connection)
+            || (self.navigation.view == AppView::Library
+                && matches!(self.navigation.page, Page::Downloads | Page::Settings)))
+    }
+
+    /// True while remote Up/Down should follow the vertical connect form.
+    /// The saved-profile picker is a horizontal grid and keeps native arrows.
+    pub fn uses_tv_vertical_form(&self) -> bool {
+        self.is_connect_screen()
+            && (self.server_preview().is_none()
+                || self.sign_in_show_form
+                || self
+                    .saved_profiles
+                    .for_server(self.server_url.trim())
+                    .is_empty())
     }
 
     fn record_sync_play_status_result(&mut self, request_id: u64, accepted: bool) {
@@ -19078,16 +19403,10 @@ impl KattriApp {
 
             match event {
                 WorkerEvent::ServerChecked { request_id, server } => {
-                    if let Some((url, mut allow_http)) = self.take_current_server_check(request_id)
-                    {
-                        if url.starts_with("https://") {
-                            allow_http = false;
-                            self.allow_insecure_remote_http = false;
-                        }
+                    if let Some((url, allow_http)) = self.take_current_server_check(request_id) {
                         self.server_preview = Some((url, allow_http, server));
+                        self.server_check_input.clear();
                         self.server_check_candidates.clear();
-                        self.server_check_blocked_http = false;
-                        self.server_check_prefer_opt_in_error = false;
                         self.server_check_error = None;
                         ctx.request_repaint();
                     }
@@ -19101,6 +19420,13 @@ impl KattriApp {
                             && let Some(fallback) = self
                                 .saved_servers
                                 .fallback_url_for(&server_url)
+                                .filter(|url| {
+                                    // A saved alternative must respect an explicit HTTPS request.
+                                    url.starts_with("https://")
+                                        || !self.server_check_input.split_once("://").is_some_and(
+                                            |(scheme, _)| scheme.eq_ignore_ascii_case("https"),
+                                        )
+                                })
                                 .map(str::to_owned)
                         {
                             self.server_failover_attempted = true;
@@ -19121,16 +19447,10 @@ impl KattriApp {
                             continue;
                         }
                         self.server_preview = None;
-                        let message = if self.server_check_prefer_opt_in_error
-                            && self.server_check_blocked_http
-                        {
-                            jellyfin_api::ApiError::InsecureRemoteTransport.to_string()
-                        } else {
-                            message
-                        };
+                        if !self.server_check_input.is_empty() {
+                            self.server_url = std::mem::take(&mut self.server_check_input);
+                        }
                         self.server_check_candidates.clear();
-                        self.server_check_blocked_http = false;
-                        self.server_check_prefer_opt_in_error = false;
                         self.record_error_for_crash_report(&format!(
                             "server check failed: {message}"
                         ));
@@ -20509,6 +20829,30 @@ impl KattriApp {
                     self.requests_pending.clear();
                     self.requests_mutations.clear();
                 }
+                WorkerEvent::ServiceBridgeDetected {
+                    request_id,
+                    services,
+                } => {
+                    if self.requests_bridge_request_id != Some(request_id) {
+                        continue;
+                    }
+                    self.requests_bridge_request_id = None;
+                    let current = self.configured_media_services();
+                    if current.seerr() != services.seerr()
+                        || current.radarr() != services.radarr()
+                        || current.sonarr() != services.sonarr()
+                    {
+                        tracing::debug!(request_id, "Requests & Manage bridge services updated");
+                        self.requests.set_service(Service::Seerr, services.seerr());
+                        self.requests
+                            .set_service(Service::Radarr, services.radarr());
+                        self.requests
+                            .set_service(Service::Sonarr, services.sonarr());
+                        self.requests_last_load = None;
+                        self.requests_pending.clear();
+                        self.requests_mutations.clear();
+                    }
+                }
                 WorkerEvent::DownloadStartFinished { item_id, result } => {
                     self.batch_started.remove(&item_id);
                     match result {
@@ -21169,10 +21513,7 @@ impl KattriApp {
                     {
                         let _ = worker.save_cached_ambient(path, width, height, rgba);
                     }
-                    if self.home_ambient_backdrops.len() >= Self::AMBIENT_CACHE_LIMIT {
-                        self.home_ambient_backdrops.pop_front();
-                    }
-                    self.home_ambient_backdrops.push_back((item_id, texture));
+                    self.remember_ambient_texture(item_id, texture);
                 }
                 WorkerEvent::BackdropArtworkUnavailable {
                     request_id,
@@ -21183,10 +21524,12 @@ impl KattriApp {
                     item_id,
                 } if self.home_ambient_requests.get(&request_id) == Some(&item_id) => {
                     self.home_ambient_requests.remove(&request_id);
-                    if self.home_ambient_failures.len() >= Self::AMBIENT_CACHE_LIMIT {
-                        self.home_ambient_failures.pop_front();
+                    if !self.home_ambient_failures.iter().any(|id| id == &item_id) {
+                        if self.home_ambient_failures.len() >= Self::AMBIENT_CACHE_LIMIT {
+                            self.home_ambient_failures.pop_front();
+                        }
+                        self.home_ambient_failures.push_back(item_id);
                     }
-                    self.home_ambient_failures.push_back(item_id);
                 }
                 WorkerEvent::BackdropArtworkUnavailable {
                     request_id,
@@ -22713,7 +23056,7 @@ impl KattriApp {
     pub fn ui(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         self.update_background(&ctx);
-        self.request_home_hero_backdrop();
+        self.request_home_hero_backdrop(&ctx);
         let width = root.available_width();
         self.show_profile_overlays(&ctx);
         if let Some(url) = crate::ui::open_url::show(&ctx, &mut self.open_url) {
@@ -23512,6 +23855,7 @@ mod home_navigation_tests {
             studios: None,
             chapters: None,
             provider_ids: None,
+            media_streams: None,
         }
     }
 
@@ -25559,7 +25903,10 @@ mod player_startup_tests {
     fn settings_can_probe_devices_while_signed_out() {
         let mut app = KattriApp::new_for_test(egui::Context::default());
         app.navigate_to(Page::Settings);
-        assert!(app.is_connect_screen());
+        assert!(
+            !app.is_connect_screen(),
+            "local Settings is not the Connect / Sign-in form"
+        );
         assert!(app.needs_player_runtime());
     }
 }
@@ -26254,7 +26601,49 @@ mod quick_connect_availability_tests {
         );
         assert_eq!(
             server_check_candidates("HTTPS://media.example/jf"),
-            vec!["https://media.example/jf", "http://media.example/jf"]
+            vec!["https://media.example/jf", "https://media.example:8920/jf"]
+        );
+        assert_eq!(
+            server_check_candidates("https://media.example:443/jf"),
+            vec!["https://media.example:443/jf"]
+        );
+        assert_eq!(
+            server_check_candidates("http://media.example/jf"),
+            vec![
+                "http://media.example/jf",
+                "http://media.example:8096/jf",
+                "https://media.example/jf",
+                "https://media.example:8920/jf"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("media.example:8096/jf"),
+            vec![
+                "https://media.example:8096/jf",
+                "http://media.example:8096/jf"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("media.example/jf"),
+            vec![
+                "https://media.example/jf",
+                "https://media.example:8920/jf",
+                "http://media.example/jf",
+                "http://media.example:8096/jf"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("http://[::1]"),
+            [
+                "http://[::1]",
+                "http://[::1]:8096",
+                "https://[::1]",
+                "https://[::1]:8920"
+            ]
+        );
+        assert_eq!(
+            server_check_candidates("media:443"),
+            ["https://media:443", "http://media:443"]
         );
         assert_eq!(
             server_check_candidates("ftp://media.example"),
@@ -26264,15 +26653,44 @@ mod quick_connect_availability_tests {
     }
 
     #[test]
+    fn tv_vertical_form_skips_the_saved_profile_picker() {
+        let mut app = super::KattriApp::new_for_test(egui::Context::default());
+        app.server_url = "http://media.lan".into();
+        assert!(app.uses_tv_vertical_form());
+        app.server_preview = Some((
+            "http://media.lan".into(),
+            true,
+            super::ServerIdentity {
+                name: "Fixture".into(),
+                version: None,
+                id: Some("fixture".into()),
+            },
+        ));
+        assert!(
+            app.uses_tv_vertical_form(),
+            "no saved profiles shows the username field"
+        );
+        app.saved_profiles.remember("http://media.lan", "alice");
+        app.sign_in_show_form = false;
+        assert!(
+            !app.uses_tv_vertical_form(),
+            "saved profile grid keeps native arrow navigation"
+        );
+        app.sign_in_show_form = true;
+        assert!(app.uses_tv_vertical_form());
+    }
+
+    #[test]
     fn check_current_server_starts_with_https_for_a_bare_intranet_hostname() {
         let mut app = super::KattriApp::new_for_test(egui::Context::default());
         app.server_url = "  jellyfin.home.arpa:8096  ".into();
         app.check_current_server();
         assert_eq!(app.server_url, "https://jellyfin.home.arpa:8096");
-        assert!(!app.allow_insecure_remote_http);
-        assert!(app.server_check_candidates.is_empty());
-        assert!(app.server_check_blocked_http);
-        assert!(app.server_check_prefer_opt_in_error);
+        assert!(app.allow_insecure_remote_http);
+        assert_eq!(
+            app.server_check_candidates,
+            ["http://jellyfin.home.arpa:8096".to_owned()]
+        );
     }
 
     #[test]
@@ -26281,7 +26699,6 @@ mod quick_connect_availability_tests {
         let (worker, events) = super::ApiWorker::with_event_sender_for_test();
         let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
         app.server_url = "jellyfin.home.arpa:8096".into();
-        app.allow_insecure_remote_http = true;
         app.check_current_server();
         let (first_id, first_url, allow) = app.server_check_pending.clone().expect("pending");
         assert_eq!(first_url, "https://jellyfin.home.arpa:8096");
@@ -26313,18 +26730,46 @@ mod quick_connect_availability_tests {
         assert!(!app.server_check_pending());
         assert!(app.visible_server_preview().is_some());
         assert!(app.server_check_candidates.is_empty());
-        assert!(!app.server_check_blocked_http);
     }
 
     #[test]
-    fn bare_intranet_http_without_opt_in_reports_the_checkbox_after_https_fails() {
+    fn portless_retry_without_consent_reaches_the_http_service_port() {
+        let ctx = egui::Context::default();
+        let (worker, events) = super::ApiWorker::with_event_sender_for_test();
+        let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
+        app.server_url = "media.lan".into();
+        app.check_current_server();
+        for expected in [
+            "https://media.lan",
+            "https://media.lan:8920",
+            "http://media.lan",
+        ] {
+            let (request_id, url, _) = app.server_check_pending.clone().unwrap();
+            assert_eq!(url, expected);
+            events
+                .try_send(super::WorkerEvent::ServerCheckFailed {
+                    request_id,
+                    message: "offline".into(),
+                })
+                .unwrap();
+            app.receive_worker_events(&ctx);
+        }
+        let (_, next_url, _) = app.server_check_pending.clone().unwrap();
+        assert_eq!(next_url, "http://media.lan:8096");
+        assert_eq!(app.server_url, next_url);
+        assert!(app.server_check_error.is_none());
+    }
+
+    #[test]
+    fn bare_intranet_https_failure_falls_back_to_http_without_a_checkbox() {
         let ctx = egui::Context::default();
         let (worker, events) = super::ApiWorker::with_event_sender_for_test();
         let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
         app.server_url = "jellyfin.home.arpa:8096".into();
         app.check_current_server();
-        let (request_id, url, _) = app.server_check_pending.clone().expect("pending");
+        let (request_id, url, allow) = app.server_check_pending.clone().expect("pending");
         assert_eq!(url, "https://jellyfin.home.arpa:8096");
+        assert!(allow);
         events
             .try_send(super::WorkerEvent::ServerCheckFailed {
                 request_id,
@@ -26333,34 +26778,84 @@ mod quick_connect_availability_tests {
             })
             .unwrap();
         app.receive_worker_events(&ctx);
-        assert!(!app.server_check_pending());
-        assert!(
-            app.server_check_error
-                .as_deref()
-                .is_some_and(|message| message.contains("Allow unencrypted HTTP"))
-        );
+        let (_, next_url, allow) = app.server_check_pending.clone().expect("http fallback");
+        assert_eq!(next_url, "http://jellyfin.home.arpa:8096");
+        assert!(allow);
+        assert_eq!(app.server_url, next_url);
     }
 
     #[test]
-    fn explicit_https_failure_keeps_tls_error_when_http_is_not_enabled() {
+    fn bare_host_path_retries_each_candidate_and_restores_the_input() {
         let ctx = egui::Context::default();
         let (worker, events) = super::ApiWorker::with_event_sender_for_test();
         let mut app = super::KattriApp::new_for_test_with_worker(ctx.clone(), worker);
-        app.server_url = "https://jellyfin.home.arpa:8096".into();
+        app.server_url = "  media.lan/jf  ".into();
         app.check_current_server();
-        let (request_id, _, _) = app.server_check_pending.clone().expect("pending");
-        events
-            .try_send(super::WorkerEvent::ServerCheckFailed {
-                request_id,
-                message: "Secure connection failed. Check the server certificate and TLS settings."
-                    .into(),
-            })
+        for expected in [
+            "https://media.lan/jf",
+            "https://media.lan:8920/jf",
+            "http://media.lan/jf",
+            "http://media.lan:8096/jf",
+        ] {
+            let (request_id, url, allow) = app.server_check_pending.clone().expect("pending");
+            assert_eq!(url, expected);
+            assert!(allow);
+            assert_eq!(app.server_url, expected);
+            events
+                .try_send(super::WorkerEvent::ServerCheckFailed {
+                    request_id,
+                    message: "offline".into(),
+                })
+                .unwrap();
+            app.receive_worker_events(&ctx);
+        }
+        assert!(!app.server_check_pending());
+        assert_eq!(app.server_url, "media.lan/jf");
+        assert_eq!(app.server_check_error.as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn explicit_https_retries_only_https_ports_and_never_downgrades() {
+        let ctx = egui::Context::default();
+        let (worker, events) = super::ApiWorker::with_event_sender_for_test();
+        let root = super::create_disposable_test_root().unwrap();
+        let mut app =
+            super::KattriApp::new_for_test_with_config_root(ctx.clone(), Some(worker), &root);
+        app.saved_servers
+            .remember("Home", "https://media.lan/jf", true)
             .unwrap();
-        app.receive_worker_events(&ctx);
+        app.saved_servers
+            .set_fallback_url("https://media.lan/jf", Some("http://backup.lan"))
+            .unwrap();
+        assert_eq!(
+            app.saved_servers.fallback_url_for("https://media.lan/jf"),
+            Some("http://backup.lan")
+        );
+        app.server_url = "https://media.lan/jf".into();
+        app.check_current_server();
+        for expected in ["https://media.lan/jf", "https://media.lan:8920/jf"] {
+            let (request_id, url, allow) = app.server_check_pending.clone().expect("pending");
+            assert_eq!(url, expected);
+            assert!(allow);
+            assert_eq!(app.server_url, expected);
+            events
+                .try_send(super::WorkerEvent::ServerCheckFailed {
+                    request_id,
+                    message:
+                        "Secure connection failed. Check the server certificate and TLS settings."
+                            .into(),
+                })
+                .unwrap();
+            app.receive_worker_events(&ctx);
+        }
+        assert!(!app.server_check_pending());
+        assert_eq!(app.server_url, "https://media.lan/jf");
         assert_eq!(
             app.server_check_error.as_deref(),
             Some("Secure connection failed. Check the server certificate and TLS settings.")
         );
+        drop(app);
+        super::remove_disposable_test_root(&root).unwrap();
     }
 
     #[test]
@@ -26368,27 +26863,23 @@ mod quick_connect_availability_tests {
         let mut app = super::KattriApp::new_for_test(egui::Context::default());
         let url = "https://media.example";
         for same_url in [false, true] {
-            for allowed in [false, true] {
-                for same_transport in [false, true] {
-                    app.server_url = if same_url {
-                        format!("  {url}  ")
-                    } else {
-                        "https://other.example".into()
-                    };
-                    app.allow_insecure_remote_http = allowed;
-                    let requested = if same_transport { allowed } else { !allowed };
-                    app.server_check_pending = Some((17, url.into(), requested));
-                    for stale in [16, 18, u64::MAX] {
-                        assert_eq!(app.take_current_server_check(stale), None);
-                        assert!(app.server_check_pending());
-                    }
-                    assert_eq!(
-                        app.take_current_server_check(17),
-                        (same_url && same_transport).then(|| (url.to_owned(), allowed))
-                    );
-                    assert!(!app.server_check_pending());
-                    assert_eq!(app.take_current_server_check(17), None);
+            for same_transport in [false, true] {
+                app.server_url = if same_url {
+                    format!("  {url}  ")
+                } else {
+                    "https://other.example".into()
+                };
+                app.server_check_pending = Some((17, url.into(), same_transport));
+                for stale in [16, 18, u64::MAX] {
+                    assert_eq!(app.take_current_server_check(stale), None);
+                    assert!(app.server_check_pending());
                 }
+                assert_eq!(
+                    app.take_current_server_check(17),
+                    (same_url && same_transport).then(|| (url.to_owned(), true))
+                );
+                assert!(!app.server_check_pending());
+                assert_eq!(app.take_current_server_check(17), None);
             }
         }
     }
@@ -30132,6 +30623,69 @@ mod playback_state_tests {
             play_session_id: None,
             error_code: None,
         }
+    }
+
+    #[test]
+    fn phone_track_navigation_requires_active_matching_playback_outside_syncplay() {
+        for sample in [None, Some("wrong"), Some("one")] {
+            for joined in [false, true] {
+                let mut app = KattriApp::new_for_test(egui::Context::default());
+                for id in ["one", "two"] {
+                    app.music_queue
+                        .add(jellyfin_api::session_reporting::QueueItem::new(id))
+                        .unwrap();
+                }
+                app.music_queue.select(0).unwrap();
+                app.active_playback = Some(ActivePlayback {
+                    item_id: "one".into(),
+                    options_request_id: 4,
+                    start_request_id: 5,
+                    selection: direct_play(),
+                    burn_in_subtitle_stream_index: None,
+                });
+                app.observe_active_player_position(sample, Some(5.0), Some(false), Some(1.0));
+                if joined {
+                    app.sync_play_state = SyncPlayState::Joined {
+                        group_id: "group".into(),
+                    };
+                }
+                app.queue_socket_command(RemoteCommand::Next);
+                assert_eq!(app.music_queue_current_item_id(), Some("one"));
+                app.set_media_playing(true);
+                let allowed = sample == Some("one") && !joined;
+                app.queue_socket_command(RemoteCommand::Previous);
+                let expected = if allowed {
+                    vec![LocalAction::Seek { position_ms: 0 }]
+                } else {
+                    vec![]
+                };
+                assert_eq!(app.take_player_intents(), expected);
+                app.queue_socket_command(RemoteCommand::Next);
+                assert_eq!(
+                    app.music_queue_current_item_id(),
+                    Some(if allowed { "two" } else { "one" })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remote_track_navigation_without_adjacent_episode_is_a_noop() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.active_playback = Some(ActivePlayback {
+            item_id: "episode-one".into(),
+            options_request_id: 4,
+            start_request_id: 5,
+            selection: direct_play(),
+            burn_in_subtitle_stream_index: None,
+        });
+        app.set_media_playing(true);
+        app.observe_active_player_position(Some("episode-one"), Some(5.0), Some(false), Some(1.0));
+        for command in [RemoteCommand::Next, RemoteCommand::Previous] {
+            app.queue_socket_command(command);
+        }
+        assert!(app.take_player_intents().is_empty());
+        assert_eq!(app.music_queue_current_item_id(), None);
     }
 
     #[test]

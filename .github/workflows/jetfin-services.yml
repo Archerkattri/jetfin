@@ -1,0 +1,37 @@
+name: Jetfin Services plugin
+on:
+  pull_request:
+    paths: ["plugins/**", ".github/workflows/jetfin-services.yml"]
+  push:
+    branches: ["rust-main"]
+    tags: ["v*"]
+    paths: ["plugins/**", ".github/workflows/jetfin-services.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify plugin version matches the release tag
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(dotnet msbuild plugins/Jetfin.Services/Jetfin.Services.csproj -getProperty:Version -nologo)"
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: Test the server bridge
+        run: dotnet run --project plugins/Jetfin.Services.Tests -c Release
+      - name: Package only the plugin and instructions
+        run: |
+          dotnet build plugins/Jetfin.Services -c Release -warnaserror
+          zip -j Jetfin.Services.zip plugins/Jetfin.Services/bin/Release/net10.0/Jetfin.Services.dll plugins/Jetfin.Services/README.md
+          sha256sum Jetfin.Services.zip > Jetfin.Services.zip.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Jetfin.Services
+          path: |
+            Jetfin.Services.zip
+            Jetfin.Services.zip.sha256
+          if-no-files-found: error

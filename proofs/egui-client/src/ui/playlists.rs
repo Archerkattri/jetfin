@@ -323,13 +323,22 @@ fn playlist_cards(
                         egui::Sense::hover()
                     },
                 );
-                let bg = if response_btn.hovered() && enabled {
+                let bg = if (response_btn.hovered() || response_btn.has_focus()) && enabled {
                     colors.raised
                 } else {
                     colors.panel
                 };
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, card_radius, bg);
+                if response_btn.has_focus() {
+                    painter.rect_stroke(
+                        rect,
+                        card_radius,
+                        egui::Stroke::new(crate::theme::FOCUS_RING_WIDTH, colors.focus),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                center_focused_row(&response_btn);
                 let badge = egui::Rect::from_center_size(
                     egui::pos2(rect.left() + 34.0, rect.center().y),
                     egui::vec2(40.0, 40.0),
@@ -468,6 +477,7 @@ fn addable_media_list(ui: &mut egui::Ui, media: &[AddableMedia], state: &mut Pla
                     enabled,
                     egui::Checkbox::new(&mut selected, bounded_label(&item.title)),
                 );
+                center_focused_row(&checkbox);
                 checkbox.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         Role::CheckBox,
@@ -603,6 +613,9 @@ fn playlist_entries(
                                 ),
                             )
                         });
+                        for control in [&move_up, &move_down, &remove] {
+                            center_focused_row(control);
+                        }
                         if remove.clicked() {
                             response.intents.push(PlaylistIntent::RemoveEntry {
                                 playlist_id: opened.playlist_id.to_owned(),
@@ -642,6 +655,13 @@ fn bounded_label(label: &str) -> String {
         format!("{visible}…")
     } else {
         visible
+    }
+}
+
+// Keep the next row inside the virtualized range before the next remote press.
+fn center_focused_row(response: &egui::Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(Some(egui::Align::Center));
     }
 }
 

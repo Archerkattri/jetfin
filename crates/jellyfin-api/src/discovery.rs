@@ -12,7 +12,7 @@
 
 use std::{
     fmt, io,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -30,6 +30,10 @@ pub const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 4 * 1024;
 pub const MAX_DISCOVERY_DATAGRAMS: usize = 128;
 /// Maximum number of unique candidates returned by one scan.
 pub const MAX_DISCOVERY_CANDIDATES: usize = 32;
+/// Maximum number of destinations probed by one scan.
+pub const MAX_DISCOVERY_TARGETS: usize = 16;
+/// Largest accepted discovery host name or advertisement.
+const MAX_DISCOVERY_HOST_BYTES: usize = 255;
 /// Largest permitted scan duration.
 pub const MAX_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -46,7 +50,7 @@ const MAX_SERVER_NAME_BYTES: usize = 256;
 /// addresses. A nonstandard port is accepted only for loopback testing.
 #[derive(Clone, Debug)]
 pub struct DiscoveryOptions {
-    target: SocketAddr,
+    targets: Vec<SocketAddr>,
     timeout: Duration,
     max_datagrams: usize,
     max_candidates: usize,
@@ -56,7 +60,21 @@ impl DiscoveryOptions {
     /// Set a single local IPv4 destination, useful for directed broadcasts or
     /// a caller-selected interface address.
     pub fn with_target(mut self, target: SocketAddr) -> Self {
-        self.target = target;
+        self.targets = vec![target];
+        self
+    }
+
+    /// Add local IPv4 destinations to the scan, keeping the default local
+    /// broadcast. Duplicate destinations are ignored.
+    pub fn with_additional_targets(
+        mut self,
+        targets: impl IntoIterator<Item = SocketAddr>,
+    ) -> Self {
+        for target in targets {
+            if !self.targets.contains(&target) {
+                self.targets.push(target);
+            }
+        }
         self
     }
 
@@ -82,14 +100,12 @@ impl DiscoveryOptions {
     }
 
     fn is_valid(&self) -> bool {
-        let SocketAddr::V4(target) = self.target else {
-            return false;
-        };
-        let ip = *target.ip();
-        let local_target =
-            ip == Ipv4Addr::BROADCAST || ip.is_private() || ip.is_loopback() || ip.is_link_local();
-        local_target
-            && (target.port() == DISCOVERY_PORT || ip.is_loopback())
+        !self.targets.is_empty()
+            && self.targets.len() <= MAX_DISCOVERY_TARGETS
+            && self
+                .targets
+                .iter()
+                .all(|target| valid_discovery_target(*target))
             && !self.timeout.is_zero()
             && self.timeout <= MAX_DISCOVERY_TIMEOUT
             && (1..=MAX_DISCOVERY_DATAGRAMS).contains(&self.max_datagrams)
@@ -97,10 +113,20 @@ impl DiscoveryOptions {
     }
 }
 
+fn valid_discovery_target(target: SocketAddr) -> bool {
+    let SocketAddr::V4(target) = target else {
+        return false;
+    };
+    let ip = *target.ip();
+    let local_target =
+        ip == Ipv4Addr::BROADCAST || ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    local_target && (target.port() == DISCOVERY_PORT || ip.is_loopback())
+}
+
 impl Default for DiscoveryOptions {
     fn default() -> Self {
         Self {
-            target: SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT)),
+            targets: vec![SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT))],
             timeout: DEFAULT_DISCOVERY_TIMEOUT,
             max_datagrams: MAX_DISCOVERY_DATAGRAMS,
             max_candidates: MAX_DISCOVERY_CANDIDATES,
@@ -108,7 +134,160 @@ impl Default for DiscoveryOptions {
     }
 }
 
-/// A server advertised by a UDP discovery response.
+/// A validated discovery host resolved to local IPv4 destinations.
+///
+/// The host is kept so a server that advertises a container-local address can
+/// also be offered under the user-provided DNS name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DiscoveryTarget {
+    host: String,
+    addresses: Vec<SocketAddr>,
+}
+
+impl DiscoveryTarget {
+    /// The normalized host name or IPv4 literal supplied by the caller.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Check public identity without session credentials. Pin the validated LAN
+    /// addresses for this request, retaining the hostname, port, and path for
+    /// TLS, Host, and reverse-proxy routing.
+    pub async fn probe(&self, url: &str, allow_http: bool) -> Option<DiscoveryCandidate> {
+        if url.is_empty() || url.len() > MAX_DISCOVERY_URL_BYTES {
+            return None;
+        }
+        let mut config = crate::ClientConfig::new(
+            url,
+            "Jetfin",
+            "Discovery",
+            "discovery",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .ok()?;
+        let address = config.base_url.clone();
+        if !address.host_str()?.eq_ignore_ascii_case(&self.host) {
+            return None;
+        }
+        if allow_http {
+            config = config.with_insecure_remote_http();
+        }
+        let port = address.port_or_known_default()?;
+        let endpoints: Vec<_> = self
+            .addresses
+            .iter()
+            .map(|a| SocketAddr::new(a.ip(), port))
+            .collect();
+        let client = crate::JellyfinClient::build(config, Some(&endpoints)).ok()?;
+        let info = client.public_system_info().await.ok()?;
+        if !info.has_jellyfin_identity() {
+            return None;
+        }
+        let id = info.id?;
+        let name = info.server_name?;
+        Some(DiscoveryCandidate {
+            address,
+            id,
+            name,
+            source: *endpoints.first()?,
+        })
+    }
+
+    /// Local IPv4 destinations resolved for this host.
+    pub fn addresses(&self) -> &[SocketAddr] {
+        &self.addresses
+    }
+}
+
+impl fmt::Debug for DiscoveryTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DiscoveryTarget")
+            .field("host", &"[REDACTED]")
+            .field("addresses", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Normalize and resolve one user-supplied discovery host.
+///
+/// Accepted forms are a bare hostname or IPv4 address, `host:port[/path]`, or
+/// an `http(s)://host[:port][/path]` address. The UDP probe always uses the
+/// Jellyfin discovery port 7359; a supplied port and path are preserved by
+/// callers for the direct public-info check. Public destinations, credentials,
+/// queries, fragments, and IPv6-only targets are refused.
+pub fn resolve_discovery_target(input: &str) -> Result<DiscoveryTarget, DiscoveryError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DISCOVERY_HOST_BYTES * 2
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    let has_scheme = trimmed.contains("://");
+    if has_scheme {
+        let scheme = trimmed
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .unwrap_or_default();
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(DiscoveryError::InvalidOptions);
+        }
+    } else if trimmed.contains(['?', '#', '@']) {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    let candidate = if has_scheme {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    if has_user_info(&candidate) {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    let url = Url::parse(&candidate).map_err(|_| DiscoveryError::InvalidOptions)?;
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    let host = url.host_str().unwrap_or_default().to_owned();
+    if host.is_empty()
+        || host.len() > MAX_DISCOVERY_HOST_BYTES
+        || host.chars().any(char::is_control)
+    {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    let mut addresses = Vec::new();
+    let resolved = (host.as_str(), DISCOVERY_PORT)
+        .to_socket_addrs()
+        .map_err(|_| DiscoveryError::InvalidOptions)?;
+    for address in resolved {
+        let SocketAddr::V4(address) = address else {
+            continue;
+        };
+        let target = SocketAddr::V4(address);
+        if !address.ip().is_broadcast()
+            && valid_discovery_target(target)
+            && !addresses.contains(&target)
+            && addresses.len() < MAX_DISCOVERY_TARGETS
+        {
+            addresses.push(target);
+        }
+    }
+    if addresses.is_empty() {
+        return Err(DiscoveryError::InvalidOptions);
+    }
+    Ok(DiscoveryTarget { host, addresses })
+}
+
+/// An untrusted server found by UDP or a public identity check.
 ///
 /// This is an untrusted candidate; callers must require an explicit user
 /// choice and apply their normal connection policy before using its URL.
@@ -136,9 +315,33 @@ impl DiscoveryCandidate {
         &self.name
     }
 
-    /// The source address of the UDP response.
+    /// The UDP source or first pinned endpoint for a direct check.
     pub fn source(&self) -> SocketAddr {
         self.source
+    }
+
+    /// Return a copy whose advertised host is replaced by a caller-verified
+    /// DNS name. The scheme, port, and path from the server response survive.
+    pub fn with_host(&self, host: &str) -> Option<Self> {
+        let host = host.trim();
+        if host.is_empty()
+            || host.len() > MAX_DISCOVERY_HOST_BYTES
+            || host.chars().any(|character| {
+                character.is_control()
+                    || character.is_whitespace()
+                    || matches!(character, '/' | '@' | '?' | '#')
+            })
+        {
+            return None;
+        }
+        let mut address = self.address.clone();
+        address.set_host(Some(host)).ok()?;
+        Some(Self {
+            address,
+            id: self.id.clone(),
+            name: self.name.clone(),
+            source: self.source,
+        })
     }
 }
 
@@ -184,7 +387,7 @@ fn lan_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
 }
 
 fn discovery_sockets(
-    target: SocketAddr,
+    targets: &[SocketAddr],
 ) -> Result<Vec<(UdpSocket, Vec<SocketAddr>)>, DiscoveryError> {
     use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
     let bind = |ip| {
@@ -193,15 +396,25 @@ fn discovery_sockets(
         socket.set_nonblocking(true)?;
         Ok(socket)
     };
-    let mut sockets = vec![(
-        bind(Ipv4Addr::UNSPECIFIED).map_err(socket_error)?,
-        vec![target],
-    )];
-    if target != SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT)) {
+    let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+    let mut sockets = Vec::new();
+    let unicast: Vec<SocketAddr> = targets
+        .iter()
+        .copied()
+        .filter(|target| *target != broadcast)
+        .collect();
+    if !unicast.is_empty() {
+        sockets.push((bind(Ipv4Addr::UNSPECIFIED).map_err(socket_error)?, unicast));
+    }
+    if !targets.contains(&broadcast) {
         return Ok(sockets);
     }
 
     // Retain limited broadcast as a fallback when interface lookup isn't available.
+    sockets.push((
+        bind(Ipv4Addr::UNSPECIFIED).map_err(socket_error)?,
+        vec![broadcast],
+    ));
     let mut bound = Vec::new();
     for address in NetworkInterface::show()
         .unwrap_or_default()
@@ -220,7 +433,7 @@ fn discovery_sockets(
             bound.push(addr.ip);
             sockets.push((
                 socket,
-                vec![target, SocketAddr::from((destination, DISCOVERY_PORT))],
+                vec![broadcast, SocketAddr::from((destination, DISCOVERY_PORT))],
             ));
         }
     }
@@ -263,7 +476,7 @@ pub fn discover_lan_servers(
         return Err(DiscoveryError::Cancelled);
     }
 
-    let sockets = discovery_sockets(options.target)?;
+    let sockets = discovery_sockets(&options.targets)?;
 
     let start = Instant::now();
     let deadline = start
@@ -415,6 +628,23 @@ fn has_user_info(raw_url: &str) -> bool {
     authority.is_empty() || authority.contains('@')
 }
 
+impl crate::PublicSystemInfo {
+    /// Reject unrelated JSON before offering sign-in on a probed web port.
+    pub fn has_jellyfin_identity(&self) -> bool {
+        matches!(
+            self.product_name.as_deref(),
+            Some("Jellyfin" | "Jellyfin Server")
+        ) && self
+            .id
+            .as_deref()
+            .is_some_and(|id| valid_text_field(id, MAX_SERVER_ID_BYTES))
+            && self
+                .server_name
+                .as_deref()
+                .is_some_and(|name| valid_text_field(name, MAX_SERVER_NAME_BYTES))
+    }
+}
+
 fn valid_text_field(value: &str, max_bytes: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
@@ -445,5 +675,138 @@ mod tests {
         ] {
             assert!(lan_broadcast(ip, Ipv4Addr::new(255, 255, 255, 0)).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_pins_dns_preserves_host_and_requires_http_consent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = DiscoveryTarget {
+            host: "media.invalid".into(),
+            addresses: vec![SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT))],
+        };
+        let url = format!("http://media.invalid:{port}/jf");
+        assert!(target.probe(&url, false).await.is_none());
+        assert!(
+            target
+                .probe(&format!("http://127.0.0.1:{port}/jf"), true)
+                .await
+                .is_none()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        let responder = tokio::spawn(async move {
+            for body in [
+                r#"{"unrelated":true}"#,
+                r#"{"ProductName":"Jellyfin Server","Id":"fixture","ServerName":"Test"}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET /jf/System/Info/Public "));
+                let headers = request.to_ascii_lowercase();
+                assert!(headers.contains(&format!("host: media.invalid:{port}")));
+                assert!(!headers.contains("token="));
+                assert!(!headers.contains("password"));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(target.probe(&url, true).await.is_none());
+        assert_eq!(target.probe(&url, true).await.unwrap().name(), "Test");
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn discovery_target_parser_accepts_local_hosts_and_rejects_unsafe_forms() {
+        let target = resolve_discovery_target(" 127.0.0.1:7359 ").expect("loopback target");
+        assert_eq!(target.host(), "127.0.0.1");
+        assert_eq!(
+            target.addresses(),
+            &[SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT))]
+        );
+        assert_eq!(resolve_discovery_target("127.0.0.1:8096").unwrap(), target);
+        for input in [
+            "http://127.0.0.1:8096/",
+            "http://127.0.0.1:8096/jf/",
+            "127.0.0.1:8096/jf/",
+            "127.0.0.1/jf/",
+        ] {
+            let url_target = resolve_discovery_target(input).expect("URL target");
+            assert_eq!(url_target.host(), "127.0.0.1");
+            assert_eq!(
+                url_target.addresses(),
+                &[SocketAddr::from(([127, 0, 0, 1], DISCOVERY_PORT))]
+            );
+        }
+        for invalid in [
+            "",
+            "http://user:secret@127.0.0.1",
+            "http://@127.0.0.1",
+            "http://127.0.0.1/path?query=1",
+            "127.0.0.1?query=1",
+            "127.0.0.1/path#fragment",
+            "127.0.0.1:0",
+            "203.0.113.10",
+            "[::1]:7359",
+            "ftp://127.0.0.1",
+        ] {
+            assert_eq!(
+                resolve_discovery_target(invalid),
+                Err(DiscoveryError::InvalidOptions),
+                "{invalid:?}"
+            );
+        }
+        let debug = format!("{target:?}");
+        assert!(!debug.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn discovery_candidate_host_replacement_preserves_scheme_port_and_path() {
+        let candidate = DiscoveryCandidate {
+            address: Url::parse("http://172.18.0.8:8096/jf").expect("sample URL"),
+            id: "server-id".to_owned(),
+            name: "server-name".to_owned(),
+            source: SocketAddr::from(([192, 168, 1, 11], DISCOVERY_PORT)),
+        };
+        let rewritten = candidate.with_host("ARCHER").expect("valid host");
+        assert_eq!(rewritten.address().as_str(), "http://archer:8096/jf");
+        assert_eq!(rewritten.id, "server-id");
+        assert_eq!(rewritten.name, "server-name");
+        assert!(candidate.with_host("bad/host").is_none());
+        assert!(candidate.with_host("bad host").is_none());
+    }
+
+    #[test]
+    fn target_validation_bounds_multi_target_scans() {
+        let mut options = DiscoveryOptions::default();
+        for index in 0..MAX_DISCOVERY_TARGETS - 1 {
+            options = options.with_additional_targets([SocketAddr::from((
+                [10, 0, 0, index as u8 + 1],
+                DISCOVERY_PORT,
+            ))]);
+        }
+        assert!(options.is_valid());
+        let duplicate = SocketAddr::from(([10, 0, 0, 1], DISCOVERY_PORT));
+        let deduped = options.clone().with_additional_targets([duplicate]);
+        assert!(deduped.is_valid());
+        assert_eq!(deduped.targets.len(), MAX_DISCOVERY_TARGETS);
+        let too_many =
+            options.with_additional_targets([SocketAddr::from(([10, 0, 0, 99], DISCOVERY_PORT))]);
+        assert!(!too_many.is_valid());
+        let replacement =
+            DiscoveryOptions::default().with_target(SocketAddr::from(([127, 0, 0, 1], 10000)));
+        assert!(replacement.is_valid());
+        assert_eq!(replacement.targets.len(), 1);
     }
 }

@@ -676,6 +676,29 @@ pub(crate) fn show(
     colors: Palette,
     gamepad_actions: &mut Vec<NavAction>,
 ) {
+    // The TV remote emits real keys. Keep the controller matrix only for
+    // separately polled gamepads, which do not emit egui key events.
+    let native_focus = app.tv_mode && {
+        let mode = ui.make_persistent_id("devices-gamepad");
+        let key = ui.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+        });
+        if key || !gamepad_actions.is_empty() {
+            ui.data_mut(|data| data.insert_temp(mode, !key));
+        }
+        !ui.data(|data| data.get_temp::<bool>(mode).unwrap_or_default())
+    };
+    if app.tv_mode
+        && !native_focus
+        && !ui.ctx().text_edit_focused()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && let Some(id) = ui.memory(|m| m.focused())
+    {
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
+    let mut refresh_button = None;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(
@@ -705,9 +728,17 @@ pub(crate) fn show(
                 .corner_radius(egui::CornerRadius::same(18))
                 .min_size(egui::vec2(96.0, 34.0)),
             );
+            if native_focus
+                && refresh.enabled()
+                && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+                && !egui::Popup::is_any_open(ui.ctx())
+            {
+                refresh.request_focus();
+            }
             if refresh.clicked() {
                 app.request_remote_sessions();
             }
+            refresh_button = Some(refresh);
             if app.devices.is_loading() {
                 ui.spinner();
             }
@@ -767,6 +798,16 @@ pub(crate) fn show(
     }
     let targets = app.devices.focus_targets(play_item_available);
     let mut slider_focused = false;
+    // Refresh sits on the far right. Spatial navigation cannot always find
+    // the first session's buttons on the opposite side of a wide screen.
+    let mut first_action = None;
+    let mut action_button = |ui: &mut egui::Ui, colors, focused, enabled, label: &str| {
+        let response = action_button(ui, colors, focused, enabled, label);
+        if native_focus && response.enabled() && first_action.is_none() {
+            first_action = Some(response.clone());
+        }
+        response
+    };
 
     egui::ScrollArea::vertical()
         .id_salt("devices_sessions")
@@ -895,7 +936,7 @@ pub(crate) fn show(
                         ui.horizontal_wrapped(|ui| {
                             let mut col = 0;
                             let focus = app.devices.focus_position();
-                            let focused = |col: usize| focus == (index, col);
+                            let focused = |col: usize| !native_focus && focus == (index, col);
                             if session.controllable() && play_item_available {
                                 let response = action_button(
                                     ui,
@@ -1162,6 +1203,24 @@ pub(crate) fn show(
             }
         });
 
+    // Android delivers D-pad keys to egui. The smaller controller matrix omits
+    // e.g. Stop and Mute, and would also activate Pause on the same press.
+    if native_focus {
+        if let (Some(refresh), Some(first)) = (refresh_button, first_action)
+            && refresh.enabled()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.memory(|m| m.top_modal_layer().is_none())
+        {
+            let arrow = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+            if refresh.has_focus() && arrow(egui::Key::ArrowDown) {
+                super::focus_destination(&first);
+                first.scroll_to_me(None);
+            } else if first.has_focus() && arrow(egui::Key::ArrowUp) {
+                super::focus_destination(&refresh);
+            }
+        }
+        return;
+    }
     if !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) && !slider_focused {
         let accepted = [
             NavAction::Left,
@@ -1604,6 +1663,31 @@ mod tests {
             super::show(ui, app, crate::theme::palette(), &mut actions);
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn tv_remote_uses_widget_focus_without_moving_the_controller_matrix() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::KattriApp::new_for_test(ctx.clone());
+        app.tv_mode = true;
+        app.devices.begin_list(1);
+        app.devices
+            .list_loaded(1, vec![playing_session("one", false, true)]);
+        press(&ctx, &mut app, None, Vec::new());
+        let refresh = ctx.memory(|m| m.focused()).expect("initial focus");
+        press(&ctx, &mut app, Some(egui::Key::ArrowDown), Vec::new());
+        press(&ctx, &mut app, None, Vec::new());
+        assert_ne!(
+            ctx.memory(|m| m.focused()).expect("session action"),
+            refresh
+        );
+        press(&ctx, &mut app, Some(egui::Key::ArrowUp), Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(refresh));
+        press(&ctx, &mut app, Some(egui::Key::ArrowDown), Vec::new());
+        press(&ctx, &mut app, Some(egui::Key::ArrowRight), Vec::new());
+        assert_eq!(app.devices.focus_position(), (0, 0));
+        press(&ctx, &mut app, None, vec![NavAction::Right]);
+        assert_eq!(app.devices.focus_position(), (0, 1));
     }
 
     #[test]

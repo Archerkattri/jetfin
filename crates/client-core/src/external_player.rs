@@ -31,6 +31,14 @@ const NEAR_END_DENOMINATOR: i64 = 10;
 pub enum PlayerKind {
     Mpv,
     Vlc,
+    MpcHc,
+    MpcBe,
+    PotPlayer,
+    MpvNet,
+    Iina,
+    Celluloid,
+    Haruna,
+    SmPlayer,
     Custom,
 }
 
@@ -45,7 +53,15 @@ impl PlayerKind {
         match self {
             Self::Mpv => Some("--start"),
             Self::Vlc => Some("--start-time"),
-            Self::Custom => None,
+            Self::MpcHc
+            | Self::MpcBe
+            | Self::PotPlayer
+            | Self::MpvNet
+            | Self::Iina
+            | Self::Celluloid
+            | Self::Haruna
+            | Self::SmPlayer
+            | Self::Custom => None,
         }
     }
 }
@@ -65,7 +81,16 @@ pub const fn ipc_support_with_options(kind: PlayerKind, takes_mpv_options: bool)
     match kind {
         PlayerKind::Mpv => IpcSupport::MpvJson,
         PlayerKind::Custom if takes_mpv_options => IpcSupport::MpvJson,
-        PlayerKind::Vlc | PlayerKind::Custom => IpcSupport::Unsupported,
+        PlayerKind::MpcHc
+        | PlayerKind::MpcBe
+        | PlayerKind::PotPlayer
+        | PlayerKind::MpvNet
+        | PlayerKind::Iina
+        | PlayerKind::Celluloid
+        | PlayerKind::Haruna
+        | PlayerKind::SmPlayer
+        | PlayerKind::Vlc
+        | PlayerKind::Custom => IpcSupport::Unsupported,
     }
 }
 
@@ -125,6 +150,14 @@ pub fn executable_name(kind: PlayerKind, windows: bool) -> &'static str {
     let name = match kind {
         PlayerKind::Mpv => "mpv",
         PlayerKind::Vlc => "vlc",
+        PlayerKind::MpcHc => "mpc-hc64.exe",
+        PlayerKind::MpcBe => "mpc-be64.exe",
+        PlayerKind::PotPlayer => "PotPlayerMini64.exe",
+        PlayerKind::MpvNet => "mpvnet.exe",
+        PlayerKind::Iina => "iina-cli",
+        PlayerKind::Celluloid => "celluloid",
+        PlayerKind::Haruna => "haruna",
+        PlayerKind::SmPlayer => "smplayer",
         PlayerKind::Custom => "player",
     };
     if windows {
@@ -132,6 +165,7 @@ pub fn executable_name(kind: PlayerKind, windows: bool) -> &'static str {
             PlayerKind::Mpv => "mpv.exe",
             PlayerKind::Vlc => "vlc.exe",
             PlayerKind::Custom => "player.exe",
+            _ => name,
         }
     } else {
         name
@@ -320,7 +354,7 @@ pub fn launch_arguments_with_options(
     } else if let (Some(flag), Some(seconds)) = (kind.resume_flag(), resume_seconds(resume_ticks)) {
         arguments.push(format!("{flag}={seconds:.3}").into());
     }
-    if mpv_options || kind != PlayerKind::Custom {
+    if mpv_options || kind == PlayerKind::Vlc {
         arguments.push("--".into());
     }
     arguments.push(url.into());
@@ -1073,6 +1107,48 @@ mod tests {
                 Err(ExternalPlayerError::InvalidRelayUrl),
                 "{refused:?}"
             );
+        }
+    }
+
+    #[test]
+    fn desktop_presets_only_receive_the_validated_relay_argument() {
+        let relay = "http://127.0.0.1:1/r/example";
+        for kind in [
+            PlayerKind::MpcHc,
+            PlayerKind::MpcBe,
+            PlayerKind::PotPlayer,
+            PlayerKind::MpvNet,
+            PlayerKind::Iina,
+            PlayerKind::Celluloid,
+            PlayerKind::Haruna,
+            PlayerKind::SmPlayer,
+        ] {
+            for opts in [false, true] {
+                for platform in [
+                    HostPlatform::Windows,
+                    HostPlatform::MacOs,
+                    HostPlatform::Linux,
+                ] {
+                    assert_eq!(
+                        ipc_support_with_options(kind, opts),
+                        IpcSupport::Unsupported
+                    );
+                    let args = launch_arguments_with_options(
+                        kind,
+                        platform,
+                        relay,
+                        Some(90_000_000),
+                        Some(Path::new("unused")),
+                        opts,
+                    )
+                    .unwrap();
+                    assert_eq!(args, vec![OsString::from(relay)]);
+                    assert!(
+                        launch_arguments(kind, platform, "https://example.invalid/", None, None)
+                            .is_err()
+                    );
+                }
+            }
         }
     }
 

@@ -16,6 +16,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::is_local_host;
+use crate::service_bridge::ServiceBridgeAuth;
 
 /// Default byte budget for one Radarr JSON response.
 pub const MAX_RADARR_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -28,11 +29,22 @@ pub const MOVIES_SEARCH_COMMAND: &str = "MoviesSearch";
 
 const API_PREFIX: [&str; 2] = ["api", "v3"];
 
+/// Authentication used by a Radarr client.
+///
+/// A local Radarr server uses its own `X-Api-Key`; the companion bridge uses
+/// the signed-in Jellyfin session through the same-origin proxy. The two modes
+/// are mutually exclusive so a bridge request can never carry `X-Api-Key`.
+#[derive(Clone)]
+enum RadarrAuth {
+    ApiKey(Zeroizing<String>),
+    ServiceBridge(ServiceBridgeAuth),
+}
+
 /// Connection settings for one Radarr server.
 #[derive(Clone)]
 pub struct RadarrConfig {
     base_url: Url,
-    api_key: Zeroizing<String>,
+    auth: RadarrAuth,
     allow_insecure_remote_http: bool,
 }
 
@@ -59,7 +71,25 @@ impl RadarrConfig {
         }
         Ok(Self {
             base_url,
-            api_key,
+            auth: RadarrAuth::ApiKey(api_key),
+            allow_insecure_remote_http: false,
+        })
+    }
+
+    /// Build a config that routes `/api/v3/...` through the Jetfin companion
+    /// plugin on the configured Jellyfin server.
+    pub(crate) fn for_service_bridge(
+        client: &crate::JellyfinClient,
+        session: &crate::Session,
+    ) -> Result<Self, RadarrError> {
+        let auth = ServiceBridgeAuth::new(client, session);
+        let base_url = auth
+            .service_base_url("radarr")
+            .map_err(|_| RadarrError::InvalidConfiguration)?;
+        Ok(Self {
+            base_url,
+            auth: RadarrAuth::ServiceBridge(auth),
+            // The bridge reuses JellyfinClient's already-validated transport.
             allow_insecure_remote_http: false,
         })
     }
@@ -73,10 +103,6 @@ impl RadarrConfig {
     /// The configured base URL. It never contains the API key.
     pub fn base_url(&self) -> &Url {
         &self.base_url
-    }
-
-    fn api_key(&self) -> &str {
-        self.api_key.as_str()
     }
 
     /// Build an `/api/v3/...` URL. Path segments are validated and encoded, so
@@ -137,20 +163,27 @@ impl RadarrClient {
     /// Build a client. Plain HTTP to a public host is refused unless the
     /// config opted in with [`RadarrConfig::with_insecure_remote_http`].
     pub fn new(config: RadarrConfig) -> Result<Self, RadarrError> {
-        if config.base_url.scheme() == "http"
-            && !is_local_host(config.base_url.host_str().unwrap_or_default())
-            && !config.allow_insecure_remote_http
-        {
-            return Err(RadarrError::InsecureRemoteTransport);
-        }
-        let http = HttpClient::builder()
-            .redirect(Policy::none())
-            // The API key must not travel through a system or environment proxy.
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|_| RadarrError::ClientInitialization)?;
+        let http = match &config.auth {
+            RadarrAuth::ApiKey(_) => {
+                if config.base_url.scheme() == "http"
+                    && !is_local_host(config.base_url.host_str().unwrap_or_default())
+                    && !config.allow_insecure_remote_http
+                {
+                    return Err(RadarrError::InsecureRemoteTransport);
+                }
+                HttpClient::builder()
+                    .redirect(Policy::none())
+                    // The API key must not travel through a system or environment proxy.
+                    .no_proxy()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(60))
+                    .build()
+                    .map_err(|_| RadarrError::ClientInitialization)?
+            }
+            // Share the Jellyfin client so base path, TLS/mTLS, extra headers,
+            // no-proxy and no-redirect settings stay identical.
+            RadarrAuth::ServiceBridge(auth) => auth.http_client().clone(),
+        };
         Ok(Self { http, config })
     }
 
@@ -167,10 +200,15 @@ impl RadarrClient {
         path: &[&str],
     ) -> Result<reqwest::RequestBuilder, RadarrError> {
         let url = self.config.endpoint(path)?;
-        Ok(self
-            .http
-            .request(method, url)
-            .header(RADARR_API_KEY_HEADER, self.config.api_key()))
+        match &self.config.auth {
+            RadarrAuth::ApiKey(api_key) => Ok(self
+                .http
+                .request(method, url)
+                .header(RADARR_API_KEY_HEADER, api_key.as_str())),
+            RadarrAuth::ServiceBridge(auth) => {
+                Ok(auth.authenticate(self.http.request(method, url)))
+            }
+        }
     }
 
     /// Send a request and decode a successful JSON response with the default bound.

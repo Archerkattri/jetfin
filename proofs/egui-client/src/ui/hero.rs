@@ -135,6 +135,8 @@ pub struct HeroItem<'a> {
     pub id: &'a str,
     pub title: &'a str,
     pub subtitle: Option<&'a str>,
+    /// Compact video/audio specifications from an available media source.
+    pub specs: Option<&'a str>,
     pub overview: Option<&'a str>,
     pub backdrop: Option<SizedTexture>,
     pub logo: Option<SizedTexture>,
@@ -182,6 +184,7 @@ pub struct HeroResponse {
 /// Persistent banner state: which item is showing and when it started showing.
 #[derive(Default)]
 pub struct HeroBanner {
+    controls_focused: bool,
     shown_id: Option<String>,
     changed_at: f64,
     /// Index into the caller-supplied candidate list. `None` means "use the first
@@ -353,33 +356,62 @@ impl HeroBanner {
             );
         }
         let subtitle = item.subtitle.map(str::trim).filter(|text| !text.is_empty());
-        let mut subtitle_top = if overview.is_some() {
-            overview_top - 10.0
-        } else {
-            block_bottom
-        };
-        if let Some(sub) = subtitle {
-            let sub_color = hero_text.gamma_multiply(alpha * 0.88);
-            let sub_galley = layout_text_aligned(
+        let specs = item.specs.map(str::trim).filter(|text| !text.is_empty());
+        let subtitle_color = hero_text.gamma_multiply(alpha * 0.88);
+        let subtitle_galley = subtitle.map(|sub| {
+            layout_text_aligned(
                 &painter,
                 sub,
                 FontId::proportional((layout.overview_size + 1.0).max(15.0)),
-                sub_color,
+                subtitle_color,
                 layout.text_width,
                 1,
                 layout.halign,
-            );
-            subtitle_top -= sub_galley.size().y;
+            )
+        });
+        let specs_color = hero_muted.gamma_multiply(alpha * 0.95);
+        let specs_galley = specs.map(|text| {
+            let size = (layout.overview_size - 2.0).max(12.0);
+            layout_text_aligned(
+                &painter,
+                text,
+                FontId::proportional(size),
+                specs_color,
+                layout.text_width,
+                1,
+                layout.halign,
+            )
+        });
+        let mut cursor_top = if overview.is_some() {
+            overview_top
+        } else {
+            block_bottom
+        };
+        let mut subtitle_top = cursor_top;
+        if let Some(galley) = subtitle_galley {
+            if overview.is_some() {
+                subtitle_top -= 10.0;
+            }
+            subtitle_top -= galley.size().y;
             painter.galley(
                 Pos2::new(layout.anchor, subtitle_top),
-                sub_galley,
-                sub_color,
+                galley,
+                subtitle_color,
             );
+            cursor_top = subtitle_top;
         }
-        let title_bottom = if subtitle.is_some() {
-            subtitle_top - 6.0
+        if let Some(galley) = specs_galley {
+            let mut specs_top = cursor_top - galley.size().y;
+            if subtitle.is_some() || overview.is_some() {
+                specs_top -= 6.0;
+            }
+            painter.galley(Pos2::new(layout.anchor, specs_top), galley, specs_color);
+            cursor_top = specs_top;
+        }
+        let title_bottom = if subtitle.is_some() || specs.is_some() {
+            cursor_top - 6.0
         } else if overview.is_some() {
-            overview_top - 12.0
+            cursor_top - 12.0
         } else {
             block_bottom
         };
@@ -445,6 +477,8 @@ impl HeroBanner {
             .corner_radius(egui::CornerRadius::same((BUTTON_H / 2.0) as u8))
             .min_size(layout.play_rect.size()),
         );
+        self.controls_focused = primary.has_focus();
+        super::tv_focus_outline(ui, &primary, 26);
         let mut secondary = |info_rect: Rect, label| {
             let (info_fill, info_stroke) = if palette.background.r() > 128 {
                 (
@@ -454,7 +488,7 @@ impl HeroBanner {
             } else {
                 (Color32::WHITE.gamma_multiply(46.0 / 255.0), Stroke::NONE)
             };
-            ui.put(
+            let button = ui.put(
                 info_rect,
                 egui::Button::new(
                     RichText::new(ui_text(label))
@@ -465,8 +499,10 @@ impl HeroBanner {
                 .stroke(info_stroke)
                 .corner_radius(egui::CornerRadius::same((BUTTON_H / 2.0) as u8))
                 .min_size(info_rect.size()),
-            )
-            .clicked()
+            );
+            self.controls_focused |= button.has_focus();
+            super::tv_focus_outline(ui, &button, 26);
+            button.clicked()
         };
         let start_over = layout
             .restart_rect
@@ -528,6 +564,8 @@ impl HeroBanner {
                     Color32::WHITE.gamma_multiply(if light_page { 0.60 } else { 0.36 })
                 };
                 painter.rect_filled(dot_rect, egui::CornerRadius::same(3), color);
+                self.controls_focused |= hit.has_focus();
+                super::tv_focus_outline(ui, &hit, 8);
                 x += w + dot_gap;
             }
             if let Some(progress) = opts.rotation_progress {
@@ -560,6 +598,10 @@ impl HeroBanner {
             info: info || (!item.playable && primary.clicked()),
             jump_to,
         }
+    }
+
+    pub(super) fn controls_focused(&self) -> bool {
+        self.controls_focused
     }
 }
 
@@ -848,6 +890,7 @@ mod tests {
                 resumable: false,
                 title: "Fixture",
                 subtitle: None,
+                specs: None,
                 overview: None,
                 backdrop: None,
                 logo: None,
@@ -895,6 +938,7 @@ mod tests {
             resumable: false,
             title: "Hero Title",
             subtitle: Some("A subtitle"),
+            specs: None,
             overview: Some("An overview that sits over the dark text scrim."),
             backdrop: None,
             logo: None,
@@ -937,6 +981,7 @@ mod tests {
             resumable: false,
             title: "Hero",
             subtitle: None,
+            specs: None,
             overview: None,
             backdrop: None,
             logo: None,
@@ -973,5 +1018,68 @@ mod tests {
                 .all(|delay| *delay >= std::time::Duration::from_millis(200)),
             "progress redraws must not wake at frame rate: {delays:?}"
         );
+    }
+
+    fn text_shape<'a>(
+        output: &'a egui::FullOutput,
+        expected: &str,
+    ) -> Option<&'a egui::epaint::TextShape> {
+        fn find<'a>(shape: &'a egui::Shape, expected: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == expected => Some(text),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, expected)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, expected))
+    }
+
+    #[test]
+    fn hero_specs_stay_inside_narrow_and_wide_layouts() {
+        let specs = "4K · HEVC · HDR10 · E-AC-3 5.1";
+        for width in [320.0_f32, 960.0] {
+            let ctx = egui::Context::default();
+            let mut hero = HeroBanner::default();
+            let item = HeroItem {
+                id: "hero-specs",
+                playable: true,
+                resumable: false,
+                title: "Hero Title",
+                subtitle: Some("A subtitle"),
+                specs: Some(specs),
+                overview: Some("An overview that sits over the dark text scrim."),
+                backdrop: None,
+                logo: None,
+            };
+            let opts = HeroOptions {
+                height: 360.0,
+                show_more_info: false,
+                ..HeroOptions::default()
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    hero.show(ui, &item, &opts);
+                },
+            );
+            output.textures_delta.clear();
+            let specs_shape = text_shape(&output, specs).expect("hero specs are rendered");
+            assert!(specs_shape.pos.x >= 0.0, "width={width} specs escaped left");
+            assert!(
+                specs_shape.pos.x + specs_shape.galley.size().x <= width + 1.0,
+                "width={width} specs escaped right"
+            );
+            let title = text_shape(&output, item.title).expect("title rendered");
+            assert!(
+                specs_shape.pos.y > title.pos.y,
+                "width={width} specs sit below the title"
+            );
+        }
     }
 }

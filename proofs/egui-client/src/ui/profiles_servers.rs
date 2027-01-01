@@ -732,12 +732,6 @@ fn apply(app: &mut KattriApp, action: PageAction, state: &mut PageState) {
             });
         }
         PageAction::UseServer { base_url } => {
-            let allow_insecure = app
-                .saved_servers
-                .entries()
-                .iter()
-                .find(|entry| model::same_server(entry.base_url(), &base_url))
-                .is_some_and(|entry| entry.allow_insecure_remote_http());
             if !matches!(app.connection, ConnectionStatus::Disconnected { .. }) && !app.disconnect()
             {
                 state.notice = Some(model::Notice::error(
@@ -746,7 +740,7 @@ fn apply(app: &mut KattriApp, action: PageAction, state: &mut PageState) {
                 return;
             }
             app.server_url = base_url;
-            app.allow_insecure_remote_http = allow_insecure;
+            app.allow_insecure_remote_http = true;
             app.clear_server_selection();
             app.check_current_server();
             app.navigate_to(Page::Home);
@@ -817,7 +811,7 @@ fn apply(app: &mut KattriApp, action: PageAction, state: &mut PageState) {
                 let _ = app.disconnect();
             }
             app.server_url.clear();
-            app.allow_insecure_remote_http = false;
+            app.allow_insecure_remote_http = true;
             app.clear_server_selection();
             app.navigate_to(Page::Home);
         }

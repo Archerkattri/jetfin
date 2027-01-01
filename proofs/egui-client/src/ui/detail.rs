@@ -98,6 +98,8 @@ pub struct DetailPanel {
     hide_unwatched_spoilers: bool,
     /// Item ID whose hidden episode summary the viewer explicitly revealed in this view.
     revealed_spoiler_item_id: Option<String>,
+    /// Compact specifications from the selected available media source, shown in the header.
+    media_specs: Option<super::media_source::SourceSpecs>,
 }
 
 #[derive(Debug)]
@@ -125,6 +127,14 @@ impl DetailPanel {
         self.hide_unwatched_spoilers = hide;
     }
 
+    /// Attach the selected available media source so its compact resolution, codec,
+    /// HDR and audio specifications stay readable in the header without another request.
+    pub fn set_media_source(&mut self, source: Option<&jellyfin_api::MediaSourceInfo>) {
+        self.media_specs = source
+            .map(super::media_source::SourceSpecs::from_source)
+            .filter(|specs| !specs.is_empty());
+    }
+
     /// Returns and clears any chapter seek requested by clicking a chapter card.
     pub fn take_requested_chapter_ticks(&mut self) -> Option<u64> {
         self.requested_chapter_ticks.take()
@@ -149,6 +159,10 @@ impl DetailPanel {
             .min(700.0)
             .min((width - 2.0 * inset).max(1.0));
         let metadata = metadata_labels(item);
+        let specs = self
+            .media_specs
+            .as_ref()
+            .and_then(super::media_source::SourceSpecs::compact);
         let genres = visible_genres(item);
         let title_height = ui
             .fonts_mut(|fonts| {
@@ -162,6 +176,20 @@ impl DetailPanel {
             .size()
             .y;
         let metadata_height = if metadata.is_empty() { 0.0 } else { 8.0 + 22.0 };
+        let specs_height = specs.as_ref().map_or(0.0, |text| {
+            let h = ui
+                .fonts_mut(|fonts| {
+                    fonts.layout(
+                        text.clone(),
+                        FontId::proportional(13.5),
+                        Color32::WHITE,
+                        text_width,
+                    )
+                })
+                .size()
+                .y;
+            8.0 + h
+        });
         let genres_height = genres.as_ref().map_or(0.0, |text| {
             let h = ui
                 .fonts_mut(|fonts| {
@@ -177,7 +205,7 @@ impl DetailPanel {
             8.0 + h
         });
         let estimated_block_height =
-            title_height + metadata_height + genres_height + 8.0 + 48.0 + inset;
+            title_height + metadata_height + specs_height + genres_height + 8.0 + 48.0 + inset;
         let top_row_height = inset + 36.0;
         let spacer = (min_hero_height - top_row_height - estimated_block_height).max(16.0);
 
@@ -281,6 +309,15 @@ impl DetailPanel {
                                 );
                             }
                         });
+                    }
+                    if let Some(specs) = specs {
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(specs).strong().size(13.5).color(header_text),
+                            )
+                            .wrap(),
+                        );
                     }
                     if let Some(genres) = genres {
                         ui.add_space(8.0);
@@ -1693,5 +1730,71 @@ mod tests {
             );
         }
         crate::theme::set_current_preset(ThemePreset::JellyfinDark);
+    }
+
+    #[test]
+    fn media_specs_stay_readable_in_the_detail_header_without_hover() {
+        use jellyfin_api::MediaSourceInfo;
+
+        let item: BaseItemDto = serde_json::from_value(json!({
+            "Id": "movie-specs",
+            "Name": "Specification Film",
+            "Type": "Movie",
+            "ProductionYear": 2026
+        }))
+        .expect("fixture parses");
+        let source: MediaSourceInfo = serde_json::from_value(json!({
+            "Id": "source",
+            "MediaStreams": [
+                {"Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160,
+                 "BitDepth": 10, "VideoRangeType": "HDR10"},
+                {"Type": "Audio", "Codec": "eac3", "ChannelLayout": "5.1", "IsDefault": true}
+            ]
+        }))
+        .expect("source fixture");
+        let expected = "4K · HEVC · HDR10 · E-AC-3 5.1";
+        for width in [900.0, 320.0] {
+            let context = egui::Context::default();
+            let mut panel = DetailPanel::default();
+            panel.set_media_source(Some(&source));
+            let mut output = context.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.show(ui, &item, None, |_| None, |_| {});
+                },
+            );
+            output.textures_delta.clear();
+            let specs = text_shape(&output, expected).expect("specs line is rendered");
+            assert!(
+                specs.pos.x < width,
+                "width={width} specs escaped right edge"
+            );
+            assert!(
+                specs.pos.y + specs.galley.size().y < 900.0,
+                "width={width} specs escaped bottom edge"
+            );
+            if width == 900.0 {
+                let title = text_shape(&output, &item.name).expect("title rendered");
+                assert!(specs.pos.y > title.pos.y, "specs sit below the title");
+            }
+        }
+        let context = egui::Context::default();
+        let mut panel = DetailPanel::default();
+        panel.set_media_source(Some(&source));
+        panel.set_media_source(None);
+        let mut output = context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                panel.show(ui, &item, None, |_| None, |_| {});
+            },
+        );
+        output.textures_delta.clear();
+        assert!(text_shape(&output, expected).is_none());
     }
 }

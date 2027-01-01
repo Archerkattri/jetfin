@@ -265,3 +265,48 @@ fn default_destination_uses_the_official_discovery_port() {
     let formatted = format!("{options:?}");
     assert!(formatted.contains(&format!("{DISCOVERY_PORT}")));
 }
+
+#[test]
+fn unicast_targets_are_all_probed_and_results_are_combined() {
+    let first = loopback_socket();
+    let second = loopback_socket();
+    let first_addr = first.local_addr().expect("first responder address");
+    let second_addr = second.local_addr().expect("second responder address");
+    let first_thread = thread::spawn(move || {
+        let mut buffer = [0_u8; 128];
+        let (length, client) = first.recv_from(&mut buffer).expect("first probe");
+        assert_eq!(&buffer[..length], DISCOVERY_REQUEST);
+        first
+            .send_to(
+                &response("http://jellyfin-one.example", "first-id", "First"),
+                client,
+            )
+            .expect("first response");
+    });
+    let second_thread = thread::spawn(move || {
+        let mut buffer = [0_u8; 128];
+        let (length, client) = second.recv_from(&mut buffer).expect("second probe");
+        assert_eq!(&buffer[..length], DISCOVERY_REQUEST);
+        second
+            .send_to(
+                &response("http://jellyfin-two.example", "second-id", "Second"),
+                client,
+            )
+            .expect("second response");
+    });
+
+    let options = DiscoveryOptions::default()
+        .with_target(first_addr)
+        .with_additional_targets([second_addr])
+        .with_timeout(Duration::from_millis(500))
+        .with_max_datagrams(8);
+    let candidates = discover_lan_servers(options, &AtomicBool::new(false))
+        .expect("multi-target discovery succeeds");
+    first_thread.join().expect("first responder exits");
+    second_thread.join().expect("second responder exits");
+
+    assert_eq!(candidates.len(), 2);
+    let ids: Vec<&str> = candidates.iter().map(|candidate| candidate.id()).collect();
+    assert!(ids.contains(&"first-id"));
+    assert!(ids.contains(&"second-id"));
+}

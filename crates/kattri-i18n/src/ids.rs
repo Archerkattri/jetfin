@@ -18,8 +18,8 @@ pub const CONNECT_OPTION_REMEMBER_SIGN_IN: &str = "connect.option.remember_sign_
 pub const CONNECT_NOTE_REMEMBER_SIGN_IN: &str = "connect.note.remember_sign_in";
 pub const CONNECT_SAVED_SIGN_IN_EXPIRED: &str = "connect.error.saved_sign_in_expired";
 pub const CONNECT_BUTTON_SUBMIT: &str = "connect.button.submit";
+pub const CONNECT_SIGN_IN_HEADING: &str = "connect.sign_in_heading";
 pub const CONNECT_BUTTON_QUIT: &str = "connect.button.quit";
-pub const CONNECT_OPTION_ALLOW_PUBLIC_HTTP: &str = "connect.option.allow_public_http";
 pub const CONNECT_NOTE_BACKGROUND: &str = "connect.note.background";
 pub const BROWSE_SORT_DATE_ADDED: &str = "browse.sort.date_added";
 pub const BROWSE_SORT_LABEL: &str = "browse.sort.label";
@@ -42,7 +42,6 @@ pub const BROWSE_FILTER_UNSUPPORTED: &str = "browse.filter.unsupported";
 pub const ACCESS_CONNECT_SERVER_ADDRESS: &str = "access.connect.server_address";
 pub const ACCESS_CONNECT_USERNAME: &str = "access.connect.username";
 pub const ACCESS_CONNECT_PASSWORD: &str = "access.connect.password";
-pub const ACCESS_CONNECT_ALLOW_PUBLIC_HTTP: &str = "access.connect.allow_public_http";
 pub const ACCESS_CONNECT_SUBMIT: &str = "access.connect.submit";
 pub const ACCESS_BROWSE_SEARCH_FIELD: &str = "access.browse.search_field";
 pub const ACCESS_BROWSE_SEARCH_CLEAR: &str = "access.browse.search_clear";
@@ -59,12 +58,8 @@ pub const SHELL_PROFILE_MAIN: &str = "shell.profile.main";
 pub const SHELL_BRAND_NAME: &str = "shell.brand.name";
 pub const SHELL_BUTTON_BACK_TO_PROFILES: &str = "shell.button.back_to_profiles";
 pub const SHELL_BUTTON_BACK_TO_ADMIN: &str = "shell.button.back_to_admin";
-pub const CONNECT_SAVED_SERVERS: &str = "connect.saved_servers";
 pub const CONNECT_SAVED_ACTION: &str = "connect.saved_action";
 pub const CONNECT_HEADING: &str = "connect.heading";
-pub const CONNECT_SUBTITLE: &str = "connect.subtitle";
-pub const CONNECT_HTTP_NOTE: &str = "connect.http_note";
-pub const CONNECT_HTTP_HOSTNAME_NOTE: &str = "connect.http_hostname_note";
 pub const CONNECT_SERVERS_TAB: &str = "connect.servers_tab";
 pub const CONNECT_HINT_SERVER_ADDRESS: &str = "connect.hint.server_address";
 pub const SHELL_SERVER_VERSION_UNKNOWN: &str = "shell.server.version_unknown";
@@ -555,6 +550,8 @@ pub const SETTINGS_GENERAL_HOME_HERO_ROTATION_HELP: &str =
     "settings.general.home_hero_rotation_help";
 pub const SETTINGS_GENERAL_HOME_HERO_HEIGHT: &str = "settings.general.home_hero_height";
 pub const SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP: &str = "settings.general.home_hero_height_help";
+pub const SETTINGS_GENERAL_HOME_CARD_SIZE: &str = "settings.general.home_card_size";
+pub const SETTINGS_GENERAL_HOME_CARD_SIZE_RESET: &str = "settings.general.home_card_size.reset";
 pub const SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT: &str =
     "settings.general.details_backdrop_height";
 pub const SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP: &str =
@@ -589,12 +586,11 @@ pub const SETTINGS_GENERAL_LANGUAGE_TESTING: &str = "settings.general.language.t
 pub const SETTINGS_GENERAL_THEME: &str = "settings.general.theme";
 pub const SETTINGS_GENERAL_THEME_JELLYFIN_DARK: &str = "settings.general.theme.jellyfin_dark";
 pub const SETTINGS_GENERAL_THEME_WARM_DARK: &str = "settings.general.theme.warm_dark";
-pub const CONNECT_DISCOVERY_START: &str = "connect.discovery.start";
+pub const CONNECT_DISCOVERY_HEADING: &str = "connect.discovery.heading";
 pub const CONNECT_DISCOVERY_SCANNING: &str = "connect.discovery.scanning";
-pub const CONNECT_DISCOVERY_CANCEL: &str = "connect.discovery.cancel";
 pub const CONNECT_DISCOVERY_EMPTY: &str = "connect.discovery.empty";
-pub const CONNECT_DISCOVERY_CANCELLED: &str = "connect.discovery.cancelled";
 pub const CONNECT_DISCOVERY_FAILED: &str = "connect.discovery.failed";
+pub const CONNECT_DISCOVERY_REFRESH: &str = "connect.discovery.refresh";
 pub const SETTINGS_GENERAL_LIBRARY_LAYOUT: &str = "settings.general.library_layout";
 pub const SETTINGS_GENERAL_LIBRARY_LAYOUT_GRID: &str = "settings.general.library_layout.grid";
 pub const SETTINGS_GENERAL_LIBRARY_LAYOUT_LIST: &str = "settings.general.library_layout.list";
@@ -1117,8 +1113,8 @@ pub const ALL: &[&str] = &[
     CONNECT_NOTE_REMEMBER_SIGN_IN,
     CONNECT_SAVED_SIGN_IN_EXPIRED,
     CONNECT_BUTTON_SUBMIT,
+    CONNECT_SIGN_IN_HEADING,
     CONNECT_BUTTON_QUIT,
-    CONNECT_OPTION_ALLOW_PUBLIC_HTTP,
     CONNECT_NOTE_BACKGROUND,
     BROWSE_SORT_DATE_ADDED,
     BROWSE_SORT_LABEL,
@@ -1141,7 +1137,6 @@ pub const ALL: &[&str] = &[
     ACCESS_CONNECT_SERVER_ADDRESS,
     ACCESS_CONNECT_USERNAME,
     ACCESS_CONNECT_PASSWORD,
-    ACCESS_CONNECT_ALLOW_PUBLIC_HTTP,
     ACCESS_CONNECT_SUBMIT,
     ACCESS_BROWSE_SEARCH_FIELD,
     ACCESS_BROWSE_SEARCH_CLEAR,
@@ -1158,12 +1153,8 @@ pub const ALL: &[&str] = &[
     SHELL_BRAND_NAME,
     SHELL_BUTTON_BACK_TO_PROFILES,
     SHELL_BUTTON_BACK_TO_ADMIN,
-    CONNECT_SAVED_SERVERS,
     CONNECT_SAVED_ACTION,
     CONNECT_HEADING,
-    CONNECT_SUBTITLE,
-    CONNECT_HTTP_NOTE,
-    CONNECT_HTTP_HOSTNAME_NOTE,
     CONNECT_SERVERS_TAB,
     CONNECT_HINT_SERVER_ADDRESS,
     SHELL_SERVER_VERSION_UNKNOWN,
@@ -1747,6 +1738,8 @@ pub const ALL: &[&str] = &[
     SETTINGS_GENERAL_HOME_HERO_ROTATION_HELP,
     SETTINGS_GENERAL_HOME_HERO_HEIGHT,
     SETTINGS_GENERAL_HOME_HERO_HEIGHT_HELP,
+    SETTINGS_GENERAL_HOME_CARD_SIZE,
+    SETTINGS_GENERAL_HOME_CARD_SIZE_RESET,
     SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT,
     SETTINGS_GENERAL_DETAILS_BACKDROP_HEIGHT_HELP,
     SETTINGS_GENERAL_LAYOUT_RESET,
@@ -1777,12 +1770,11 @@ pub const ALL: &[&str] = &[
     SETTINGS_GENERAL_THEME,
     SETTINGS_GENERAL_THEME_JELLYFIN_DARK,
     SETTINGS_GENERAL_THEME_WARM_DARK,
-    CONNECT_DISCOVERY_START,
+    CONNECT_DISCOVERY_HEADING,
     CONNECT_DISCOVERY_SCANNING,
-    CONNECT_DISCOVERY_CANCEL,
     CONNECT_DISCOVERY_EMPTY,
-    CONNECT_DISCOVERY_CANCELLED,
     CONNECT_DISCOVERY_FAILED,
+    CONNECT_DISCOVERY_REFRESH,
     SETTINGS_GENERAL_LIBRARY_LAYOUT,
     SETTINGS_GENERAL_LIBRARY_LAYOUT_GRID,
     SETTINGS_GENERAL_LIBRARY_LAYOUT_LIST,

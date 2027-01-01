@@ -372,7 +372,7 @@ fn direction_comes_from_the_requested_locale_even_when_text_falls_back() {
     assert_eq!(rtl.direction(), Direction::Rtl);
     assert_eq!(
         rtl.text(ids::CONNECT_BUTTON_SUBMIT, &[]),
-        "Connect to Jellyfin",
+        "Sign in",
         "no Arabic catalog: the English text is used"
     );
     let ltr = match Translator::new(&locale("de-DE"), &[en]) {

@@ -4,6 +4,49 @@ All notable changes to Jellyfin Kattri are recorded here. The project follows
 [Semantic Versioning](https://semver.org/). Dates are release dates on GitHub.
 Everything before 0.7.0 was published as a prerelease.
 
+## 1.0.17-dev.1 - 2027-01-01 UTC (development preview)
+
+### Home and media details
+
+- Show resolution, video codec, dynamic range and audio format when the server supplies stream details. The detail header follows the selected version.
+- Reduce the delay before Home switches artwork when you settle on a card.
+
+### Server integrations
+
+- Add the optional [Jetfin Services plugin](plugins/Jetfin.Services/README.md) for Jellyfin administrators. Configure Sonarr and Radarr once on the server and use Requests & Manage without copying those API keys to every device. Existing local connections take priority.
+
+### Networking and discovery
+
+- Respond to Jellyfin's session keepalive requests so an idle remote-control connection can stay open while you browse.
+- Find saved and local servers automatically in one **Available servers** list. Saved hosts are checked directly against Jellyfin's public identity endpoint while local UDP discovery runs, with no separate cross-VLAN setup section.
+- Check server tries HTTPS on 443 and 8920 and HTTP on 80 and 8096 when you omit a port. Explicit HTTPS stays encrypted. A supplied port and base path are preserved, and a failed probe restores the original address.
+- Allow HTTP sign-in without a checkbox, including intranet hostnames. Use an explicit `https://` address to keep credentials and traffic encrypted.
+
+### Desktop
+
+- Add platform-specific external player presets: MPC-HC, MPC-BE, PotPlayer, and mpv.net on Windows; IINA on macOS; Celluloid, Haruna, and SMPlayer on Linux. Presets receive only the validated loopback relay URL; custom players and presets no longer get a `--` separator unless they use mpv options.
+- Add an independent Home card size slider (80% to 160%) with a reset button, stored only when non-default and applied to Home shelves.
+- Handle remote session Next and Previous commands for the active matching music queue or adjacent episode, refusing commands during SyncPlay or playback start.
+- Add Night sky and Copper custom theme color presets and label the row Color presets.
+
+### Android TV
+
+- Float the on-screen keyboard as a right-side card and keep the sign-in form in the remaining space, so the keyboard no longer covers the field or the card.
+- Use native focus navigation for the saved-profile picker, restore focus after errors and list changes, and keep Done from submitting or dropping the active field unexpectedly.
+- Restore D-pad navigation on offline local pages, keep focus on the seek bar while seeking, and focus the first actionable secondary subtitle when primary tracks are absent.
+- Keep one focus outline on Devices, move from Refresh to the first available control, and return focus when closing a dialog.
+- Show focus on item details and playlist rows. Let playback controls fade after the remote goes idle.
+- Permit cleartext at Android's network-security layer so plain HTTP servers are not blocked by the packaged TLS verifier configuration.
+- Keep local development APKs on a separate, debuggable `org.jetfin.tv.qa` package for the x86-64 emulator build path.
+
+### Android preview
+
+- Add a debug-only phone preview build flag (`--phone-preview --profile dev --signing debug`). It uses the separate app ID `org.jetfin.handheld.preview`, launcher label Jetfin Preview, its own app data, touchscreen required and Leanback optional, native pixel density, desktop mode with the TV keyboard overlay disabled, and `versionCode = baseVersionCode * 100 + devNumber`. Previews refuse non-dev versions, non-dev profiles, and non-debug signing.
+
+### Validation status
+
+Signed TV previews install separately as Jetfin Preview (`org.jetfin.tv.preview`). Physical Shield, Fire TV, phone and tablet testing remains open.
+
 ## 1.0.16-dev.4 - 2026-12-31 UTC (development preview)
 
 ### Networking and sign-in

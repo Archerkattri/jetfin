@@ -547,7 +547,7 @@ impl<'session> GlHost<'session> {
         let mut kattri_app = KattriApp::with_launch_profile(egui.clone(), profile);
         #[cfg(target_os = "android")]
         {
-            kattri_app.tv_mode = true;
+            kattri_app.tv_mode = !cfg!(feature = "android-handheld");
         }
         #[cfg(target_os = "android")]
         tracing::info!(
@@ -1107,7 +1107,11 @@ impl<'session> GlHost<'session> {
         #[cfg(target_os = "android")]
         let android_needs_zoom_redraw = {
             let native_ppp = (self.window.scale_factor() as f32).max(0.5);
-            let target_ppp = (self.physical_size.height as f32 / 640.0).clamp(1.0, 4.0);
+            let target_ppp = if cfg!(feature = "android-handheld") {
+                native_ppp
+            } else {
+                (self.physical_size.height as f32 / 640.0).clamp(1.0, 4.0)
+            };
             let zoom = target_ppp / native_ppp * self.kattri_app.interface_zoom();
             let zoom_differs = (self.egui.zoom_factor() - zoom).abs() > 0.01;
             // Apply zoom_factor only after Frame 0 so egui's new_zoom_factor handler scales a real
@@ -1128,12 +1132,14 @@ impl<'session> GlHost<'session> {
         #[cfg(debug_assertions)]
         debug_harness::inject(&mut input, &self.window, &self.egui);
         #[cfg(target_os = "android")]
-        self.tv_keyboard.input_with_form_mode(
-            &mut input,
-            self.egui.text_edit_focused(),
-            self.egui.egui_wants_keyboard_input(),
-            self.kattri_app.is_connect_screen(),
-        );
+        if !cfg!(feature = "android-handheld") {
+            self.tv_keyboard.input_with_form_mode(
+                &mut input,
+                self.egui.text_edit_focused(),
+                self.egui.egui_wants_keyboard_input(),
+                self.kattri_app.uses_tv_vertical_form(),
+            );
+        }
         // The picker closes this window once the replacement process has started. egui-winit
         // reports that request as a viewport input event, not as a window event.
         let quit_for_update = self.kattri_app.take_quit_for_update();
@@ -1266,8 +1272,7 @@ impl<'session> GlHost<'session> {
         // control, such as a button in the player details panel, keeps them working.
         let typing = self.egui.text_edit_focused();
         let popup_open = egui::Popup::is_any_open(&self.egui);
-        let shortcuts_enabled =
-            playback_shortcuts_enabled(typing, popup_open)
+        let shortcuts_enabled = playback_shortcuts_enabled(typing, popup_open)
             && !self.kattri_app.dialogue_open()
             && !self.kattri_app.subtitle_search_open();
         let playback_keys = if shortcuts_enabled {
@@ -1473,10 +1478,14 @@ impl<'session> GlHost<'session> {
             self.osd_visibility.on_input(osd_now);
         }
         let local_stream_only_media = self.local_stem.is_some() && !self.mpv.reporting_enabled();
-        let controls_visible = player_controls_visible(
+        let controls_visible = player_controls_visible_for_input(
             self.osd_visibility.is_visible_at(osd_now) || local_stream_only_media,
             self.egui.memory(|memory| memory.focused().is_some()),
-            egui::Popup::is_any_open(&self.egui) || self.mpv.media_info_open(),
+            popup_open
+                || self.mpv.media_info_open()
+                || typing
+                || self.egui.memory(|m| m.top_modal_layer().is_some()),
+            self.kattri_app.tv_mode,
         );
         let osd_toast_text = self
             .osd_toast
@@ -2260,7 +2269,7 @@ impl<'session> GlHost<'session> {
                                     .circle_filled(dot.center(), 4.0, chrome.warning);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Video playback is unavailable on this computer",
+                                        "Video playback is unavailable on this device",
                                     )
                                     .color(chrome.muted),
                                 );
@@ -4557,6 +4566,16 @@ fn player_controls_visible(timed: bool, focused: bool, popup_open: bool) -> bool
     player_controls::player_controls_visible(timed, focused, popup_open)
 }
 
+fn player_controls_visible_for_input(
+    timed: bool,
+    focused: bool,
+    editing_or_popup: bool,
+    tv: bool,
+) -> bool {
+    // TV gives Play focus automatically. Only interaction renews the OSD timer.
+    player_controls_visible(timed, focused && !tv, editing_or_popup)
+}
+
 fn append_gamepad_navigation_events(
     input: &mut egui::RawInput,
     actions: &[kattri_client_core::focus::NavAction],
@@ -4879,6 +4898,15 @@ fn existing_file_names(directory: &Path) -> std::io::Result<Vec<String>> {
 
 #[cfg(test)]
 mod shell_tests {
+    #[test]
+    fn tv_default_focus_expires_but_interaction_and_open_menus_keep_controls_visible() {
+        use super::player_controls_visible_for_input as visible;
+        assert!(!visible(false, true, false, true));
+        assert!(visible(true, true, false, true));
+        assert!(visible(false, true, true, true));
+        assert!(visible(false, true, false, false));
+    }
+
     #[test]
     fn playback_controls_do_not_hide_focused_widgets_or_open_menus() {
         assert!(!super::player_controls_visible(false, false, false));
@@ -6111,13 +6139,22 @@ mod tests {
 
     #[test]
     fn a_dialog_always_prevents_escape_from_stopping_playback() {
-        for typing in [false,true] {
-            for info in [false,true] {
-                for popup in [false,true] {
-                    let ctx=egui::Context::default();
-                    if popup {egui::Popup::open_id(&ctx,egui::Id::unique("track-menu"));}
-                    let expected=if popup {TheaterEscapeAction::ClosePopup} else {TheaterEscapeAction::DialogOwnsEscape};
-                    assert_eq!(theater_escape_action(&ctx,true,typing,true,info),expected);
+        for typing in [false, true] {
+            for info in [false, true] {
+                for popup in [false, true] {
+                    let ctx = egui::Context::default();
+                    if popup {
+                        egui::Popup::open_id(&ctx, egui::Id::unique("track-menu"));
+                    }
+                    let expected = if popup {
+                        TheaterEscapeAction::ClosePopup
+                    } else {
+                        TheaterEscapeAction::DialogOwnsEscape
+                    };
+                    assert_eq!(
+                        theater_escape_action(&ctx, true, typing, true, info),
+                        expected
+                    );
                 }
             }
         }

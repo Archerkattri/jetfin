@@ -1468,6 +1468,13 @@ pub enum WorkerEvent {
         request_id: u64,
         services: media_requests::ConfiguredServices,
     },
+    /// One automatic same-origin companion service probe finished. It carries
+    /// only which services are now usable; session credentials stay in the
+    /// worker and are dropped when the session changes or signs out.
+    ServiceBridgeDetected {
+        request_id: u64,
+        services: media_requests::ConfiguredServices,
+    },
     /// Decoded external poster/backdrop artwork for Requests & Manage.
     ExternalArtworkLoaded {
         generation: u64,
@@ -2353,6 +2360,13 @@ pub(crate) enum WorkerCommand {
     ConfigureMediaRequests {
         request_id: u64,
         config: media_requests::MediaRequestsConfig,
+    },
+    /// Ask the authenticated server whether a companion plugin can proxy
+    /// Radarr and/or Sonarr for locally unconfigured services.
+    DetectServiceBridge {
+        request_id: u64,
+        allow_radarr: bool,
+        allow_sonarr: bool,
     },
     /// Fetch and decode a bounded external poster/backdrop image for Requests & Manage.
     LoadExternalArtwork {
@@ -3952,6 +3966,20 @@ impl ApiWorker {
             .send(WorkerCommand::ConfigureMediaRequests { request_id, config })
     }
 
+    /// Probe the same-origin companion service bridge off the UI thread.
+    pub(crate) fn detect_service_bridge(
+        &self,
+        request_id: u64,
+        allow_radarr: bool,
+        allow_sonarr: bool,
+    ) -> Result<(), WorkerSubmitError> {
+        self.commands.send(WorkerCommand::DetectServiceBridge {
+            request_id,
+            allow_radarr,
+            allow_sonarr,
+        })
+    }
+
     /// Queue a bounded external artwork fetch (TMDB poster/backdrop or local MediaCover).
     pub(crate) fn load_external_artwork(
         &self,
@@ -4111,6 +4139,7 @@ fn build_client(
         env!("CARGO_PKG_VERSION"),
     )
     .map_err(|error| error.to_string())?;
+    // The sign-in form enables HTTP. Linked background targets retain their own policy.
     if allow_insecure_remote_http {
         config = config.with_insecure_remote_http();
     }
@@ -4151,6 +4180,20 @@ mod tls_file_tests {
         assert!(client_tls_pem().is_err());
         CLIENT_TLS.with(|slot| *slot.borrow_mut() = crate::worker::ClientTlsFiles::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_in_http_does_not_override_linked_target_policy() {
+        assert!(super::build_client("http://media.lan:8096/jf", false, "device").is_err());
+        assert!(super::build_client("http://media.lan:8096/jf", true, "device").is_ok());
+    }
+
+    #[test]
+    fn build_client_refuses_url_credentials_without_echoing_them() {
+        let error = super::build_client("http://user:hunter2@media.lan:8096", true, "device")
+            .expect_err("credentials in URL are refused");
+        assert!(!error.contains("hunter2"));
+        assert!(!error.contains("user:"));
     }
 
     #[test]
@@ -4213,6 +4256,43 @@ fn sign_in_error_message(error: &ApiError, authenticating: bool) -> String {
 }
 
 #[cfg(test)]
+mod public_identity_tests {
+    use super::PublicSystemInfo;
+
+    fn identity(
+        product_name: Option<&str>,
+        id: Option<&str>,
+        server_name: Option<&str>,
+    ) -> PublicSystemInfo {
+        PublicSystemInfo {
+            server_name: server_name.map(str::to_owned),
+            version: None,
+            product_name: product_name.map(str::to_owned),
+            id: id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn generic_json_with_only_id_and_name_is_rejected() {
+        assert!(!identity(None, Some("fixture"), Some("Test")).has_jellyfin_identity());
+        assert!(
+            !identity(Some("Other Server"), Some("fixture"), Some("Test")).has_jellyfin_identity()
+        );
+        assert!(!identity(Some("Jellyfin Server"), Some(""), Some("Test")).has_jellyfin_identity());
+        assert!(
+            !identity(Some("Jellyfin Server"), Some("fixture"), Some(" ")).has_jellyfin_identity()
+        );
+    }
+
+    #[test]
+    fn jellyfin_public_identity_is_accepted() {
+        for product in ["Jellyfin", "Jellyfin Server"] {
+            assert!(identity(Some(product), Some("fixture"), Some("Test")).has_jellyfin_identity());
+        }
+    }
+}
+
+#[cfg(test)]
 mod sign_in_error_tests {
     use super::sign_in_error_message;
     use jellyfin_api::ApiError;
@@ -4223,8 +4303,7 @@ mod sign_in_error_tests {
         assert!(sign_in_error_message(&ApiError::Unreachable, false).contains("Could not reach"));
         assert!(sign_in_error_message(&ApiError::Timeout, false).contains("did not respond"));
         assert!(
-            sign_in_error_message(&ApiError::InsecureRemoteTransport, false)
-                .contains("Allow unencrypted HTTP")
+            sign_in_error_message(&ApiError::InsecureRemoteTransport, false).contains("Plain HTTP")
         );
         assert_eq!(
             sign_in_error_message(&ApiError::ReauthenticationRequired, true),
@@ -4527,6 +4606,7 @@ async fn execute_command(
     device_id: &str,
 ) {
     let session_boundary = command.is_boundary();
+    let had_session = state.session.is_some();
     let WorkerState {
         mut client,
         mut session,
@@ -4557,11 +4637,19 @@ async fn execute_command(
             } => {
                 let result = match build_client(&server_url, allow_insecure_remote_http, device_id)
                 {
-                    Ok(client) => client
-                        .public_system_info()
-                        .await
-                        .map(|info| server_identity(&info))
-                        .map_err(|error| sign_in_error_message(&error, false)),
+                    Ok(client) => tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        client.public_system_info(),
+                    )
+                    .await
+                    .unwrap_or(Err(ApiError::Timeout))
+                    .and_then(|info| {
+                        if !info.has_jellyfin_identity() {
+                            return Err(ApiError::InvalidConfiguration);
+                        }
+                        Ok(server_identity(&info))
+                    })
+                    .map_err(|error| sign_in_error_message(&error, false)),
                     Err(error) => Err(error),
                 };
                 match result {
@@ -8919,6 +9007,34 @@ async fn execute_command(
                 )
                 .await;
             }
+            WorkerCommand::DetectServiceBridge {
+                request_id,
+                allow_radarr,
+                allow_sonarr,
+            } => {
+                if let (Some(client), Some(session)) = (client.as_ref(), session.as_ref())
+                    && session.user.is_administrator()
+                    && let Ok(capabilities) = client.service_capabilities(session).await
+                {
+                    Arc::make_mut(&mut media_requests).apply_service_bridge(
+                        client,
+                        session,
+                        &capabilities,
+                        allow_radarr,
+                        allow_sonarr,
+                    );
+                }
+                let configured = media_requests.configured();
+                send_event(
+                    events,
+                    ctx,
+                    WorkerEvent::ServiceBridgeDetected {
+                        request_id,
+                        services: configured,
+                    },
+                )
+                .await;
+            }
             WorkerCommand::MediaRequests { command } => {
                 let event = media_requests::execute_with_addon(
                     command,
@@ -9024,6 +9140,10 @@ async fn execute_command(
     let quality_info_cache = quality_info_cache.filter(|_| session.is_some());
     let session_socket = session_socket.filter(|_| session.is_some());
     let clock_sampler = clock_sampler.filter(|_| session.is_some());
+    if had_session && session.is_none() {
+        // An expired login can end a session without an explicit Disconnect command.
+        media_requests = Arc::default();
+    }
     *state = WorkerState {
         client,
         session,
@@ -13258,6 +13378,349 @@ mod devices_command_tests {
         assert_eq!(request_id, 9);
         assert_eq!(target_session_id, "target");
         assert_eq!(result, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod service_bridge_worker_tests {
+    use super::{
+        WorkerCommand, WorkerEvent, WorkerSink, WorkerState, execute_command, media_requests,
+    };
+    use jellyfin_api::{ClientConfig, JellyfinClient};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone, Debug)]
+    struct Captured {
+        path: String,
+        has_api_key: bool,
+        has_authorization: bool,
+    }
+
+    struct Fixture {
+        url: String,
+        requests: Arc<Mutex<Vec<Captured>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_fixture(administrator: bool) -> Fixture {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixture");
+        let address = listener.local_addr().expect("fixture address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured);
+                tokio::spawn(async move {
+                    serve_bridge_fixture(stream, captured, administrator).await;
+                });
+            }
+        });
+        Fixture {
+            url: format!("http://{address}"),
+            requests,
+            task,
+        }
+    }
+
+    async fn serve_bridge_fixture(
+        mut stream: TcpStream,
+        captured: Arc<Mutex<Vec<Captured>>>,
+        administrator: bool,
+    ) {
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let Ok(read) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let Ok(read) = stream.read(&mut chunk).await else {
+                return;
+            };
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        let request_line = headers.lines().next().unwrap_or_default();
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let lower = headers.to_ascii_lowercase();
+        if let Ok(mut requests) = captured.lock() {
+            requests.push(Captured {
+                path: path.clone(),
+                has_api_key: lower.contains("x-api-key:"),
+                has_authorization: lower.contains("authorization:"),
+            });
+        }
+        let route = path.split('?').next().unwrap_or_default();
+        let (status, body) = if route.ends_with("/Users/AuthenticateByName") {
+            (
+                200,
+                format!(
+                    r#"{{"AccessToken":"worker-session-token","User":{{"Id":"user-1","Name":"Fixture","Policy":{{"IsAdministrator":{administrator}}}}}}}"#
+                ),
+            )
+        } else if route.ends_with("/Jetfin/Services") {
+            (
+                200,
+                r#"{"version":1,"sonarr":true,"radarr":true}"#.to_owned(),
+            )
+        } else if route.contains("/Jetfin/Services/sonarr/api/v3/series")
+            || route.contains("/Jetfin/Services/radarr/api/v3/movie")
+            || route.contains("/local-radarr/api/v3/movie")
+        {
+            (200, "[]".to_owned())
+        } else {
+            (404, "{}".to_owned())
+        };
+        let reason = if status == 200 { "OK" } else { "Not Found" };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    }
+
+    async fn authenticate(fixture: &Fixture) -> (JellyfinClient, jellyfin_api::Session) {
+        let client = JellyfinClient::new(
+            ClientConfig::new(
+                &format!("{}/jellyfin", fixture.url),
+                "worker-test",
+                "fixture",
+                "device",
+                "test",
+            )
+            .expect("valid config"),
+        )
+        .expect("client");
+        let session = client
+            .authenticate("fixture", "fixture")
+            .await
+            .expect("authenticate");
+        (client, session)
+    }
+
+    fn local_radarr_access(fixture: &Fixture) -> media_requests::ServiceAccess {
+        media_requests::ServiceAccess {
+            base_url: format!("{}/local-radarr", fixture.url),
+            api_key: zeroize::Zeroizing::new("local-radarr-key".to_owned()),
+            allow_insecure_remote_http: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_probe_adds_missing_services_and_preserves_local_radarr() {
+        let fixture = start_fixture(true).await;
+        let (client, session) = authenticate(&fixture).await;
+        let mut local = media_requests::MediaRequestsServices::default();
+        local.configure(media_requests::MediaRequestsConfig {
+            radarr: Some(local_radarr_access(&fixture)),
+            ..media_requests::MediaRequestsConfig::default()
+        });
+        let mut state = WorkerState {
+            client: Some(client),
+            session: Some(session),
+            media_requests: Arc::new(local),
+            ..WorkerState::default()
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let events = WorkerSink::for_test(sender);
+
+        execute_command(
+            WorkerCommand::DetectServiceBridge {
+                request_id: 11,
+                allow_radarr: true,
+                allow_sonarr: true,
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        let event = receiver.recv().await.expect("detected event");
+        let WorkerEvent::ServiceBridgeDetected {
+            request_id,
+            services,
+        } = event
+        else {
+            panic!("expected ServiceBridgeDetected");
+        };
+        assert_eq!(request_id, 11);
+        assert!(!services.seerr());
+        assert!(services.radarr());
+        assert!(services.sonarr());
+
+        execute_command(
+            WorkerCommand::MediaRequests {
+                command: media_requests::MediaRequestsCommand::LoadMovies { request_id: 12 },
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.expect("movies event"),
+            WorkerEvent::MediaRequests {
+                event: media_requests::MediaRequestsEvent::MoviesLoaded { request_id: 12, .. }
+            }
+        ));
+        execute_command(
+            WorkerCommand::MediaRequests {
+                command: media_requests::MediaRequestsCommand::LoadSeries { request_id: 13 },
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.expect("series event"),
+            WorkerEvent::MediaRequests {
+                event: media_requests::MediaRequestsEvent::SeriesLoaded { request_id: 13, .. }
+            }
+        ));
+
+        let requests = fixture.requests.lock().expect("requests").clone();
+        let capability = requests
+            .iter()
+            .find(|request| request.path.ends_with("/jellyfin/Jetfin/Services"))
+            .expect("capability probe");
+        assert!(capability.has_authorization);
+        assert!(!capability.has_api_key);
+        let movies = requests
+            .iter()
+            .find(|request| request.path.contains("/local-radarr/api/v3/movie"))
+            .expect("local Radarr request");
+        assert!(movies.has_api_key);
+        assert!(!movies.has_authorization);
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.contains("/Jetfin/Services/radarr/")),
+            "local Radarr must not be replaced by the bridge"
+        );
+        let series = requests
+            .iter()
+            .find(|request| {
+                request
+                    .path
+                    .contains("/Jetfin/Services/sonarr/api/v3/series")
+            })
+            .expect("bridged Sonarr request");
+        assert!(series.has_authorization);
+        assert!(!series.has_api_key);
+    }
+
+    #[tokio::test]
+    async fn sign_out_drops_bridge_clients_and_stops_session_use() {
+        let fixture = start_fixture(true).await;
+        let (client, session) = authenticate(&fixture).await;
+        let mut state = WorkerState {
+            client: Some(client),
+            session: Some(session),
+            ..WorkerState::default()
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let events = WorkerSink::for_test(sender);
+        execute_command(
+            WorkerCommand::DetectServiceBridge {
+                request_id: 21,
+                allow_radarr: true,
+                allow_sonarr: true,
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.expect("detected"),
+            WorkerEvent::ServiceBridgeDetected { services, .. }
+                if services.radarr() && services.sonarr()
+        ));
+        assert!(state.media_requests.configured().radarr());
+
+        execute_command(
+            WorkerCommand::Disconnect { forget_saved: true },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        assert!(state.session.is_none());
+        assert!(state.client.is_none());
+        let configured = state.media_requests.configured();
+        assert!(!configured.radarr());
+        assert!(!configured.sonarr());
+    }
+
+    #[tokio::test]
+    async fn non_admin_never_probes_or_installs_bridge_services() {
+        let fixture = start_fixture(false).await;
+        let (client, session) = authenticate(&fixture).await;
+        let mut state = WorkerState {
+            client: Some(client),
+            session: Some(session),
+            ..WorkerState::default()
+        };
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let events = WorkerSink::for_test(sender);
+        execute_command(
+            WorkerCommand::DetectServiceBridge {
+                request_id: 31,
+                allow_radarr: true,
+                allow_sonarr: true,
+            },
+            &mut state,
+            &events,
+            "device",
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.expect("detected"),
+            WorkerEvent::ServiceBridgeDetected { services, .. }
+                if !services.radarr() && !services.sonarr()
+        ));
+        let requests = fixture.requests.lock().expect("requests").clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.ends_with("/Jetfin/Services")),
+            "non-admin probes are refused locally"
+        );
     }
 }
 

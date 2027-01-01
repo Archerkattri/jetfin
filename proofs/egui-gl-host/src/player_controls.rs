@@ -1227,6 +1227,8 @@ fn seek_bar(
             }
         });
         if let Some(delta) = seek {
+            // The arrow was handled here. Cancel egui's pending spatial move.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             action = Some(PlayerControlAction::SeekRelative(delta));
         }
     }
@@ -2197,9 +2199,8 @@ fn subtitles_popover_contents(
             "Subtitle track",
             LOADING_SUBTITLE_TRACKS,
             opacity,
-            opening && first_row,
+            false,
         );
-        first_row = false;
     }
     if first_row
         && !subtitles_available(view)
@@ -5569,6 +5570,10 @@ mod tests {
         let state = keyboard_view(&chapters, &secondary);
         assert!(tab_to(&context, state, ControlId::SeekBar));
         let frame = overlay_frame(&context, key_press(egui::Key::ArrowRight), state);
+        assert_eq!(
+            focused_control(&context, &frame.rects),
+            Some(ControlId::SeekBar)
+        );
         let seeks = frame
             .actions
             .iter()

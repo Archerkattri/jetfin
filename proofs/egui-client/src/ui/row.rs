@@ -39,6 +39,11 @@ pub(super) trait RowItem {
     fn poster(&self) -> PosterView<'_>;
     fn accessible_name(&self) -> String;
 
+    /// Compact video/audio facts shown only while this card is focused or hovered.
+    fn spec_line(&self) -> Option<&str> {
+        None
+    }
+
     fn image_aspect(&self, row_aspect: f32) -> f32 {
         row_aspect
     }
@@ -190,7 +195,14 @@ impl PosterRow {
                 activated = Some(index);
             }
         }
-        if response.secondary_clicked()
+        if response.has_focus()
+            && ctx.input(|input| {
+                input.key_pressed(egui::Key::Menu)
+                    || (input.modifiers.shift && input.key_pressed(egui::Key::F10))
+            })
+        {
+            self.menu_card = Some(self.focus);
+        } else if response.secondary_clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
             self.menu_card = direction::run_pointer_index_for(
@@ -231,13 +243,15 @@ impl PosterRow {
         let painter = ui.painter_at(paint_clip);
         let base_y = rect.top() + pad_y;
         let text_y = base_y + poster_h + pad_y + TEXT_GAP;
+        let pointer_hover = if response.hovered() {
+            ctx.input(|i| i.pointer.hover_pos())
+        } else {
+            None
+        };
         for index in visible.clone() {
             let card = cards[index].poster();
-            let goal = if row_active && index == self.focus {
-                1.0
-            } else {
-                0.0
-            };
+            let focused = row_active && index == self.focus;
+            let goal = if focused { 1.0 } else { 0.0 };
             let t = ctx.animate_value_with_time(
                 response.id.with(("poster_focus", card.id)),
                 goal,
@@ -253,6 +267,15 @@ impl PosterRow {
                 Vec2::new(card_w, image_h) * scale,
             );
             paint_poster(&painter, poster, &card, t, palette, rtl);
+            let hovered = pointer_hover.is_some_and(|pos| poster.expand(4.0).contains(pos));
+            if (focused || hovered)
+                && let Some(specs) = cards[index]
+                    .spec_line()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+            {
+                paint_spec_badge(&painter, poster, specs, rtl);
+            }
             visible_posters.push((index, poster));
 
             let halign = direction::text_align_for(dir);
@@ -393,6 +416,37 @@ fn paint_poster(
     }
 }
 
+/// Draw compact specifications inside the poster so focused and hovered cards stay
+/// informative without changing the row's height or the narrow TV layout.
+fn paint_spec_badge(painter: &Painter, poster: Rect, text: &str, rtl: bool) {
+    let pad = Vec2::new(6.0, 3.0);
+    let max_text_w = (poster.width() - 16.0 - pad.x * 2.0).max(20.0);
+    let color = Color32::WHITE;
+    let font = FontId::proportional(11.0);
+    let halign = if rtl { Align::RIGHT } else { Align::LEFT };
+    let galley = layout_text_aligned(painter, text, font, color, max_text_w, 1, halign);
+    let size = galley.size() + pad * 2.0;
+    let left = if rtl {
+        poster.right() - 8.0 - size.x
+    } else {
+        poster.left() + 8.0
+    };
+    let left = left.clamp(
+        poster.left() + 4.0,
+        (poster.right() - 4.0 - size.x).max(poster.left() + 4.0),
+    );
+    let bottom_pad = if poster.height() > 40.0 { 18.0 } else { 6.0 };
+    let top = (poster.bottom() - bottom_pad - size.y).max(poster.top() + 4.0);
+    let pill = Rect::from_min_size(Pos2::new(left, top), size);
+    painter.rect_filled(pill, CornerRadius::same(5), Color32::from_black_alpha(185));
+    let text_pos = if rtl {
+        Pos2::new(pill.right() - pad.x, pill.top() + pad.y)
+    } else {
+        Pos2::new(pill.left() + pad.x, pill.top() + pad.y)
+    };
+    painter.galley(text_pos, galley, color);
+}
+
 /// Two-stop placeholder colours derived deterministically from `seed`.
 pub(super) fn seed_colors(seed: &str) -> (Color32, Color32) {
     let mut hasher = DefaultHasher::new();
@@ -493,6 +547,7 @@ mod tests {
         title: String,
         accessible_name: Option<String>,
         subtitle: Option<String>,
+        specs: Option<String>,
         progress: Option<f32>,
         image: Option<SizedTexture>,
     }
@@ -506,6 +561,10 @@ mod tests {
                 progress: self.progress,
                 image: self.image,
             }
+        }
+
+        fn spec_line(&self) -> Option<&str> {
+            self.specs.as_deref()
         }
 
         fn accessible_name(&self) -> String {
@@ -580,6 +639,7 @@ mod tests {
                 title: n.to_string(),
                 accessible_name: None,
                 subtitle: None,
+                specs: None,
                 progress: None,
                 image: None,
             })
@@ -629,6 +689,7 @@ mod tests {
                 title: "A deliberately long card title that wraps".to_owned(),
                 accessible_name: None,
                 subtitle: None,
+                specs: None,
                 progress: None,
                 image: None,
             })
@@ -704,6 +765,7 @@ mod tests {
                 title: n.to_string(),
                 accessible_name: None,
                 subtitle: None,
+                specs: None,
                 progress: None,
                 image: None,
             })
@@ -814,6 +876,7 @@ mod tests {
             title: title.into(),
             accessible_name: accessible_name.map(str::to_owned),
             subtitle: None,
+            specs: None,
             progress,
             image: None,
         };
@@ -844,5 +907,122 @@ mod tests {
         let no_detail = [card("plain", "Plain item", None, None)];
         let fallback = accessible_label(&context, &mut row, &no_detail);
         assert!(fallback.contains("Plain item"));
+    }
+
+    fn text_shape<'a>(
+        output: &'a egui::FullOutput,
+        expected: &str,
+    ) -> Option<&'a egui::epaint::TextShape> {
+        fn find<'a>(shape: &'a Shape, expected: &str) -> Option<&'a egui::epaint::TextShape> {
+            match shape {
+                Shape::Text(text) if text.galley.job.text == expected => Some(text),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, expected)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, expected))
+    }
+
+    #[test]
+    fn focused_card_shows_compact_specs_without_requiring_hover() {
+        let ctx = egui::Context::default();
+        let specs = "4K · HEVC · HDR10 · E-AC-3 5.1";
+        let cards = [RowCard {
+            id: "movie".to_owned(),
+            title: "Movie".to_owned(),
+            accessible_name: None,
+            subtitle: None,
+            specs: Some(specs.to_owned()),
+            progress: None,
+            image: None,
+        }];
+        let opts = RowOptions {
+            direction: Direction::Ltr,
+            ..RowOptions::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 420.0));
+        let mut row = PosterRow::default();
+        let mut first = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let response = row.show(ui, "Movies", &cards, &opts);
+                response.focus_response.request_focus();
+            },
+        );
+        first.textures_delta.clear();
+        assert!(
+            text_shape(&first, specs).is_none(),
+            "an unfocused, unhovered card stays clean"
+        );
+        let mut focused = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                row.show(ui, "Movies", &cards, &opts);
+            },
+        );
+        focused.textures_delta.clear();
+        assert!(
+            text_shape(&focused, specs).is_some(),
+            "keyboard focus shows specs without pointer hover"
+        );
+    }
+
+    #[test]
+    fn hovered_card_shows_compact_specs_inside_the_poster() {
+        let ctx = egui::Context::default();
+        let specs = "1080p · H.264 · AAC Stereo";
+        let cards = [RowCard {
+            id: "movie".to_owned(),
+            title: "Movie".to_owned(),
+            accessible_name: None,
+            subtitle: None,
+            specs: Some(specs.to_owned()),
+            progress: Some(0.5),
+            image: None,
+        }];
+        let opts = RowOptions {
+            direction: Direction::Ltr,
+            ..RowOptions::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 420.0));
+        let mut row = PosterRow::default();
+        let mut poster_center = Pos2::ZERO;
+        let mut first = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let response = row.show(ui, "Movies", &cards, &opts);
+                poster_center = response.visible_posters[0].1.center();
+            },
+        );
+        first.textures_delta.clear();
+        assert!(text_shape(&first, specs).is_none());
+        let mut hovered = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(poster_center)],
+                ..Default::default()
+            },
+            |ui| {
+                row.show(ui, "Movies", &cards, &opts);
+            },
+        );
+        hovered.textures_delta.clear();
+        let badge = text_shape(&hovered, specs).expect("hovered card shows specs");
+        assert!(
+            badge.pos.x >= 0.0 && badge.pos.x + badge.galley.size().x <= screen.width(),
+            "spec badge stays inside the narrow row"
+        );
     }
 }

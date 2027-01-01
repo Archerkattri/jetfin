@@ -421,6 +421,9 @@ pub struct GeneralSettings {
     /// and an older build keeps the key in `[general._unknown]` when it saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_hero_height_pct: Option<LayoutHeightPercent>,
+    /// Independent Home card scale. Omit the default to preserve older documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_card_scale: Option<InterfaceScale>,
     /// Optional details backdrop height, as a percentage of the responsive shipped height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details_backdrop_height_pct: Option<LayoutHeightPercent>,
@@ -475,6 +478,7 @@ impl Default for GeneralSettings {
             home_hero_auto_rotate: true,
             home_hero_rotation_seconds: 8,
             home_hero_height_pct: None,
+            home_card_scale: None,
             details_backdrop_height_pct: None,
             hide_unwatched_episode_spoilers: false,
             personal_discovery_insights: false,
@@ -1671,6 +1675,14 @@ pub enum ExternalPlayerKind {
     #[default]
     Mpv,
     Vlc,
+    MpcHc,
+    MpcBe,
+    PotPlayer,
+    MpvNet,
+    Iina,
+    Celluloid,
+    Haruna,
+    SmPlayer,
     Custom,
 }
 

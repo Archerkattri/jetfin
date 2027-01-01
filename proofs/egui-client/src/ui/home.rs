@@ -63,6 +63,8 @@ pub enum RowStatus {
 pub struct HomeCard {
     pub media: MediaItem,
     pub subtitle: Option<String>,
+    /// Compact resolution, codec, HDR and audio text when an available media source is known.
+    pub specs: Option<String>,
     pub progress: Option<f32>,
     /// The server's `OfficialRating`, used by the profile rating ceiling.
     pub official_rating: Option<String>,
@@ -286,6 +288,7 @@ pub struct HomeState {
     pub hero_visible: bool,
     /// Backdrop id of the card currently hovered or keyboard-focused on Home.
     pub hovered_backdrop_id: Option<String>,
+    pub(super) backdrop_from_focus: bool,
     /// Bumped whenever hero candidates or suppression state may have changed.
     hero_content_version: u64,
     /// Inline animated Surprise Me dice card at the end of Next Up.
@@ -341,6 +344,7 @@ impl Default for HomeState {
             collections: Vec::new(),
             hero_visible: true,
             hovered_backdrop_id: None,
+            backdrop_from_focus: false,
             hero_content_version: 0,
             surprise_dice: SurpriseDiceState::default(),
         }
@@ -830,10 +834,14 @@ pub fn card_from_item(item: BaseItemDto) -> HomeCard {
         item.index_number,
         item.production_year,
     );
+    let specs = item.media_streams.as_ref().and_then(|streams| {
+        super::media_source::SourceSpecs::from_streams(streams.streams()).compact()
+    });
     let official_rating = item.official_rating.clone();
     HomeCard {
         media: MediaItem::from_api(item),
         subtitle,
+        specs,
         progress,
         official_rating,
     }
@@ -955,7 +963,7 @@ fn accessible_card_name(card: &HomeCard) -> String {
         MediaKind::Book => ids::HOME_MEDIA_KIND_BOOK,
         MediaKind::Other => ids::HOME_MEDIA_KIND_OTHER,
     });
-    if let Some(progress) = card.progress.filter(|progress| progress.is_finite()) {
+    let name = if let Some(progress) = card.progress.filter(|progress| progress.is_finite()) {
         let progress = (progress.clamp(0.0, 1.0) * 100.0).round().to_string();
         ui_text_args(
             ids::ROW_CARD_ACCESSIBLE_NAME_PROGRESS,
@@ -970,6 +978,15 @@ fn accessible_card_name(card: &HomeCard) -> String {
             ids::ROW_CARD_ACCESSIBLE_NAME,
             &[("title", &card.media.title), ("kind", kind)],
         )
+    };
+    match card
+        .specs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(specs) => format!("{name}, {specs}"),
+        None => name,
     }
 }
 
@@ -989,6 +1006,13 @@ impl RowItem for &HomeCard {
             progress: self.progress,
             image: card_artwork(self),
         }
+    }
+
+    fn spec_line(&self) -> Option<&str> {
+        self.specs
+            .as_deref()
+            .map(str::trim)
+            .filter(|specs| !specs.is_empty())
     }
 
     fn accessible_name(&self) -> String {
@@ -1107,8 +1131,14 @@ pub(super) struct HeroRotation {
     pub height_percent: LayoutHeightPercent,
 }
 
+/// Width of one Home shelf card at the configured independent card scale.
+fn home_row_card_width(scale: kattri_settings::InterfaceScale, is_latest: bool) -> f32 {
+    scale.get() * if is_latest { 190.0 } else { 216.0 }
+}
+
 /// Per-frame Home view options: hero rotation plus the chrome pill status.
 pub(super) struct HomeViewOptions {
+    pub card_scale: kattri_settings::InterfaceScale,
     pub rotation: HeroRotation,
     pub chrome: HomeChrome,
 }
@@ -1468,6 +1498,7 @@ pub(super) fn show(
                 height_percent,
             },
         chrome,
+        card_scale,
     }: HomeViewOptions,
 ) -> Option<HomeAction> {
     let mut chrome_action = None;
@@ -1501,10 +1532,12 @@ pub(super) fn show(
     let hero_was_visible = state.hero_visible;
     state.hero_visible = false;
     state.hovered_backdrop_id = None;
+    state.backdrop_from_focus = false;
     let window_focused = ui.input(|i| i.focused);
     let hero_rotation_active = window_focused && hero_was_visible;
     let pointer_hover = ui.input(|i| i.pointer.hover_pos());
-    let hero_rotation_paused = ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
+    let hero_rotation_paused = state.hero.controls_focused()
+        || ui.input(|i| i.pointer.any_click() || i.pointer.any_down());
     let suppression = &state.suppression;
     let can_hide = state.can_hide;
     let sections = state.sections;
@@ -1548,6 +1581,7 @@ pub(super) fn show(
         libraries_status,
         hero_visible: hero_visible_out,
         hovered_backdrop_id,
+        backdrop_from_focus,
         ..
     } = state;
 
@@ -1586,6 +1620,7 @@ pub(super) fn show(
             resumable: card.media.resume_ticks().is_some(),
             title: hero_title,
             subtitle: hero_subtitle.as_deref(),
+            specs: card.specs.as_deref(),
             overview,
             // Episodes and some titles have no backdrop of their own; their primary artwork
             // (a 16:9 still for episodes) is the fallback.
@@ -1680,7 +1715,7 @@ pub(super) fn show(
                 let is_latest =
                     matches!(kind, HomeRowKind::LatestMovies | HomeRowKind::LatestShows);
                 let options = RowOptions {
-                    card_width: if is_latest { 190.0 } else { 216.0 },
+                    card_width: home_row_card_width(card_scale, is_latest),
                     image_aspect: if is_latest { 1.5 } else { 2.0 / 3.0 },
                     palette: colors,
                     ..RowOptions::default()
@@ -1741,6 +1776,7 @@ pub(super) fn show(
                             && let Some(index) = response.focused
                             && let Some(card) = visible_cards.get(index)
                         {
+                            *backdrop_from_focus = true;
                             *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                         }
                     }
@@ -1850,6 +1886,7 @@ pub(super) fn show(
                             && let Some(index) = response.focused
                             && let Some(card) = visible_cards.get(index)
                         {
+                            *backdrop_from_focus = true;
                             *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                         }
                     }
@@ -2039,7 +2076,7 @@ pub(super) fn show(
                         &title,
                         &combined_cards,
                         &RowOptions {
-                            card_width: 216.0,
+                            card_width: home_row_card_width(card_scale, false),
                             image_aspect: 2.0 / 3.0,
                             palette: colors,
                             ..RowOptions::default()
@@ -2058,6 +2095,7 @@ pub(super) fn show(
                             && let Some(index) = response.focused
                             && let Some(card) = combined_cards.get(index)
                         {
+                            *backdrop_from_focus = true;
                             *hovered_backdrop_id = Some(card.media.backdrop_id.clone());
                         }
                     }
@@ -2198,6 +2236,7 @@ fn handle_row_card_actions(
     };
     if let Some(card) = response
         .menu_card
+        .or(response.focused)
         .and_then(|index| cards.get(index).copied())
     {
         super::item_menu::attach_with_entries(&response.focus_response, &card.media, extra);
@@ -2215,7 +2254,7 @@ fn handle_row_card_actions(
                 .with(("card", card.media.id.as_str())),
             poster_rect,
             ui.rect_contains_pointer(poster_rect),
-            false,
+            response.focus_response.has_focus() && response.focused == Some(index),
             &card.media,
             extra,
         );
@@ -2547,6 +2586,7 @@ mod tests {
                                 reduce_motion: true,
                                 height_percent: LayoutHeightPercent::DEFAULT,
                             },
+                            card_scale: kattri_settings::InterfaceScale::DEFAULT,
                             chrome: HomeChrome {
                                 kids_mode_active: true,
                                 kids_mode_configured: true,
@@ -2561,6 +2601,49 @@ mod tests {
             assert!(text_shape(&output, "Kids Mode").is_some(), "{preset:?}");
             assert!(text_shape(&output, "On").is_some(), "{preset:?}");
         }
+    }
+
+    #[test]
+    fn home_card_scale_scales_latest_and_poster_rows_independently() {
+        use kattri_settings::InterfaceScale;
+
+        assert_eq!(home_row_card_width(InterfaceScale::DEFAULT, false), 216.0);
+        assert_eq!(home_row_card_width(InterfaceScale::DEFAULT, true), 190.0);
+        let small = InterfaceScale::from_percent(80);
+        let large = InterfaceScale::from_percent(160);
+        for (scale, latest, expected) in [
+            (small, false, 172.8),
+            (large, false, 345.6),
+            (small, true, 152.0),
+            (large, true, 304.0),
+        ] {
+            assert!((home_row_card_width(scale, latest) - expected).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn home_card_specs_attach_from_an_available_media_source() {
+        let card_dto = BaseItemDto {
+            id: "movie-specs".to_owned(),
+            name: "Spec Film".to_owned(),
+            item_type: Some("Movie".to_owned()),
+            ..BaseItemDto::default()
+        };
+        assert!(card_from_item(card_dto).specs.is_none());
+        let card = card_from_item(serde_json::from_value(serde_json::json!({
+            "Id":"movie", "Name":"Film", "Type":"Movie",
+            "MediaStreams":[
+                {"Type":"Video","Codec":"hevc","Width":3840,"Height":2160,"VideoRangeType":"HDR10"},
+                {"Type":"Audio","Codec":"aac"},
+                {"Type":"Audio","Codec":"eac3","ChannelLayout":"5.1","IsDefault":true}
+            ]
+        })).expect("card fixture"));
+        assert_eq!(
+            card.specs.as_deref(),
+            Some("4K · HEVC · HDR10 · E-AC-3 5.1")
+        );
+        assert_eq!((&card).spec_line(), Some("4K · HEVC · HDR10 · E-AC-3 5.1"));
+        assert!(accessible_card_name(&card).contains("HDR10"));
     }
 
     fn text_shape<'a>(

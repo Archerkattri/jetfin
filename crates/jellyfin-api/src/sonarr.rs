@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::service_bridge::ServiceBridgeAuth;
+
 /// Header that carries the Sonarr API key.
 pub const SONARR_API_KEY_HEADER: &str = "X-Api-Key";
 
@@ -25,11 +27,19 @@ pub const MAX_SONARR_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Authentication used by a Sonarr client. Local and bridge modes are
+/// mutually exclusive so bridge requests never carry `X-Api-Key`.
+#[derive(Clone)]
+enum SonarrAuth {
+    ApiKey(Zeroizing<String>),
+    ServiceBridge(ServiceBridgeAuth),
+}
+
 /// Connection settings for one Sonarr server.
 #[derive(Clone)]
 pub struct SonarrConfig {
     base_url: Url,
-    api_key: Zeroizing<String>,
+    auth: SonarrAuth,
     allow_insecure_remote_http: bool,
 }
 
@@ -60,7 +70,25 @@ impl SonarrConfig {
         }
         Ok(Self {
             base_url,
-            api_key,
+            auth: SonarrAuth::ApiKey(api_key),
+            allow_insecure_remote_http: false,
+        })
+    }
+
+    /// Build a config that routes `/api/v3/...` through the Jetfin companion
+    /// plugin on the configured Jellyfin server.
+    pub(crate) fn for_service_bridge(
+        client: &crate::JellyfinClient,
+        session: &crate::Session,
+    ) -> Result<Self, SonarrError> {
+        let auth = ServiceBridgeAuth::new(client, session);
+        let base_url = auth
+            .service_base_url("sonarr")
+            .map_err(|_| SonarrError::InvalidConfiguration)?;
+        Ok(Self {
+            base_url,
+            auth: SonarrAuth::ServiceBridge(auth),
+            // The bridge reuses JellyfinClient's already-validated transport.
             allow_insecure_remote_http: false,
         })
     }
@@ -140,21 +168,26 @@ impl SonarrClient {
     /// Build a client. Plain HTTP is accepted only for loopback, private, and
     /// link-local hosts, or when the config explicitly allows remote HTTP.
     pub fn new(config: SonarrConfig) -> Result<Self, SonarrError> {
-        if config.base_url.scheme() == "http"
-            && !is_local_host(config.base_url.host_str().unwrap_or_default())
-            && !config.allow_insecure_remote_http
-        {
-            return Err(SonarrError::InsecureRemoteTransport);
-        }
-        let http = HttpClient::builder()
-            .redirect(Policy::none())
-            // A system or environment proxy could receive the API key, and a
-            // redirect could forward it to another origin.
-            .no_proxy()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| SonarrError::ClientInitialization)?;
+        let http = match &config.auth {
+            SonarrAuth::ApiKey(_) => {
+                if config.base_url.scheme() == "http"
+                    && !is_local_host(config.base_url.host_str().unwrap_or_default())
+                    && !config.allow_insecure_remote_http
+                {
+                    return Err(SonarrError::InsecureRemoteTransport);
+                }
+                HttpClient::builder()
+                    .redirect(Policy::none())
+                    // A system or environment proxy could receive the API key, and a
+                    // redirect could forward it to another origin.
+                    .no_proxy()
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .timeout(REQUEST_TIMEOUT)
+                    .build()
+                    .map_err(|_| SonarrError::ClientInitialization)?
+            }
+            SonarrAuth::ServiceBridge(auth) => auth.http_client().clone(),
+        };
         Ok(Self { http, config })
     }
 
@@ -308,10 +341,14 @@ impl SonarrClient {
     }
 
     fn authorized_request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
-        self.http
-            .request(method, url)
-            .header(SONARR_API_KEY_HEADER, self.config.api_key.as_str())
-            .header(header::ACCEPT, "application/json")
+        match &self.config.auth {
+            SonarrAuth::ApiKey(api_key) => self
+                .http
+                .request(method, url)
+                .header(SONARR_API_KEY_HEADER, api_key.as_str())
+                .header(header::ACCEPT, "application/json"),
+            SonarrAuth::ServiceBridge(auth) => auth.authenticate(self.http.request(method, url)),
+        }
     }
 
     async fn get_json<T: DeserializeOwned>(&self, url: Url) -> Result<T, SonarrError> {

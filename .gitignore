@@ -34,6 +34,7 @@ device-id
 /reports/
 /rust-client/
 **/*.md
+!/plugins/Jetfin.Services/README.md
 !/packaging/*/LICENSE.md
 !/packaging/*/libmpv-licenses/LICENSE.md
 !/packaging/android-tv/README.md

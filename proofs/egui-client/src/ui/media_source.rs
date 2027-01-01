@@ -161,6 +161,179 @@ pub(crate) fn track_preview(
     lines.join("   ·   ")
 }
 
+/// Compact video and audio specifications for one available media source.
+/// Only reads fields the server already sent; it never requests extra metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SourceSpecs {
+    resolution: Option<String>,
+    video_codec: Option<String>,
+    dynamic_range: Option<String>,
+    audio: Option<String>,
+}
+
+impl SourceSpecs {
+    pub(crate) fn from_source(source: &MediaSourceInfo) -> Self {
+        Self::from_streams(source.media_streams.as_deref().unwrap_or_default())
+    }
+
+    pub(crate) fn from_streams(streams: &[MediaStreamInfo]) -> Self {
+        let video = streams.iter().find(|s| stream_is_kind(s, "Video"));
+        let audio = streams
+            .iter()
+            .filter(|s| stream_is_kind(s, "Audio"))
+            .min_by_key(|s| !s.is_default);
+        Self {
+            resolution: video.and_then(compact_resolution_label),
+            video_codec: video
+                .and_then(|stream| stream.codec.as_deref())
+                .and_then(clean_field)
+                .map(compact_video_codec),
+            dynamic_range: video.and_then(dynamic_range_label),
+            audio: audio.and_then(compact_audio_label),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.resolution.is_none()
+            && self.video_codec.is_none()
+            && self.dynamic_range.is_none()
+            && self.audio.is_none()
+    }
+
+    /// One readable line, for example `4K · HEVC · HDR10 · E-AC-3 5.1`.
+    pub(crate) fn compact(&self) -> Option<String> {
+        let parts: Vec<_> = [
+            &self.resolution,
+            &self.video_codec,
+            &self.dynamic_range,
+            &self.audio,
+        ]
+        .into_iter()
+        .filter_map(Option::as_deref)
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+fn clean_field(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn stream_is_kind(stream: &MediaStreamInfo, kind: &str) -> bool {
+    stream
+        .stream_type
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case(kind))
+}
+
+fn compact_resolution_label(stream: &MediaStreamInfo) -> Option<String> {
+    let width = stream.width.filter(|width| *width > 0);
+    let height = stream.height.filter(|height| *height > 0);
+    match (width, height) {
+        (Some(width), Some(height)) if width >= 3800 || height >= 2100 => Some("4K".to_owned()),
+        (_, Some(height)) => Some(format!("{height}p")),
+        (Some(width), None) => Some(format!("{width}px")),
+        (None, None) => None,
+    }
+}
+
+fn compact_video_codec(codec: &str) -> String {
+    let normalized = codec.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "h264" | "avc" | "avc1" => "H.264".to_owned(),
+        "hevc" | "h265" | "hev1" | "hvc1" => "HEVC".to_owned(),
+        "av1" => "AV1".to_owned(),
+        "vp9" => "VP9".to_owned(),
+        "vp8" => "VP8".to_owned(),
+        "mpeg2video" | "mpeg2" => "MPEG-2".to_owned(),
+        "mpeg4" => "MPEG-4".to_owned(),
+        "vc1" => "VC-1".to_owned(),
+        "theora" => "Theora".to_owned(),
+        _ => codec.trim().to_ascii_uppercase(),
+    }
+}
+
+fn compact_audio_codec(codec: &str) -> String {
+    let normalized = codec.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "eac3" => "E-AC-3".to_owned(),
+        "ac3" => "AC-3".to_owned(),
+        "truehd" => "TrueHD".to_owned(),
+        "dts" => "DTS".to_owned(),
+        "dtshd" | "dts-hd" => "DTS-HD".to_owned(),
+        "aac" => "AAC".to_owned(),
+        "flac" => "FLAC".to_owned(),
+        "opus" => "Opus".to_owned(),
+        "vorbis" => "Vorbis".to_owned(),
+        "mp3" => "MP3".to_owned(),
+        "alac" => "ALAC".to_owned(),
+        value if value.starts_with("pcm") => "PCM".to_owned(),
+        _ => codec.trim().to_ascii_uppercase(),
+    }
+}
+
+fn audio_layout_label(stream: &MediaStreamInfo) -> Option<String> {
+    if let Some(layout) = stream.channel_layout.as_deref().and_then(clean_field) {
+        return Some(layout.to_owned());
+    }
+    stream
+        .channels
+        .filter(|channels| *channels > 0)
+        .map(|channels| format!("{channels} ch"))
+}
+
+fn compact_audio_label(stream: &MediaStreamInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(codec) = stream.codec.as_deref().and_then(clean_field) {
+        parts.push(compact_audio_codec(codec));
+    }
+    if let Some(layout) = audio_layout_label(stream) {
+        parts.push(layout);
+    }
+    if let Some(spatial) = stream.audio_spatial_format.as_deref().and_then(clean_field) {
+        parts.push(spatial.to_owned());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn dynamic_range_label(stream: &MediaStreamInfo) -> Option<String> {
+    let raw = stream
+        .video_range_type
+        .as_deref()
+        .and_then(clean_field)
+        .or_else(|| stream.video_range.as_deref().and_then(clean_field))?;
+    if raw.eq_ignore_ascii_case("HDR10+") {
+        return Some("HDR10+".to_owned());
+    }
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "dovi" | "dolbyvision" | "dovid" => Some("Dolby Vision".to_owned()),
+        value if value.starts_with("doviwith") => Some("Dolby Vision".to_owned()),
+        "hdr10plus" => Some("HDR10+".to_owned()),
+        "hdr10" => Some("HDR10".to_owned()),
+        "hlg" => Some("HLG".to_owned()),
+        "hdr" => Some("HDR".to_owned()),
+        _ => None,
+    }
+}
+
+fn format_sample_rate(hertz: i32) -> String {
+    if hertz % 1000 == 0 {
+        format!("{} kHz", hertz / 1000)
+    } else {
+        format!("{:.1} kHz", f64::from(hertz) / 1000.0)
+    }
+}
+
 /// One line for the source itself, then one per stream, in server order.
 pub(crate) fn summary_lines(source: &MediaSourceInfo) -> Vec<String> {
     let mut lines = Vec::new();
@@ -183,6 +356,95 @@ pub(crate) fn summary_lines(source: &MediaSourceInfo) -> Vec<String> {
         }
     }
     lines
+}
+
+fn stream_line(stream: &MediaStreamInfo) -> Option<String> {
+    let kind = stream.stream_type.as_deref()?;
+    let mut parts = Vec::new();
+    let codec = stream.codec.as_deref().filter(|codec| !codec.is_empty());
+    match kind {
+        "Video" => {
+            if let Some(codec) = codec {
+                parts.push(match stream.profile.as_deref() {
+                    Some(profile) if !profile.is_empty() => format!("{codec} {profile}"),
+                    _ => codec.to_owned(),
+                });
+            }
+            if let (Some(width), Some(height)) = (stream.width, stream.height) {
+                parts.push(format!("{width}×{height}"));
+            }
+            if let Some(rate) = stream
+                .real_frame_rate
+                .or(stream.average_frame_rate)
+                .filter(|rate| *rate > 0.0)
+            {
+                parts.push(format!("{} fps", trim_rate(rate)));
+            }
+            if let Some(depth) = stream.bit_depth.filter(|depth| *depth > 8) {
+                parts.push(format!("{depth}-bit"));
+            }
+            if let Some(range) = dynamic_range_label(stream) {
+                parts.push(range);
+            }
+            if let Some(bitrate) = stream.bitrate.filter(|rate| *rate > 0) {
+                parts.push(format_bitrate(bitrate as u64));
+            }
+        }
+        "Audio" | "Subtitle" => {
+            if let Some(title) = stream
+                .display_title
+                .as_deref()
+                .filter(|title| !title.is_empty())
+            {
+                parts.push(title.to_owned());
+                if kind == "Audio" {
+                    let lower_title = title.to_ascii_lowercase();
+                    if let Some(spatial) =
+                        stream.audio_spatial_format.as_deref().and_then(clean_field)
+                        && !lower_title.contains(spatial.to_ascii_lowercase().as_str())
+                    {
+                        parts.push(spatial.to_owned());
+                    }
+                    if let Some(rate) = stream.sample_rate.filter(|rate| *rate > 0)
+                        && !lower_title.contains("khz")
+                    {
+                        parts.push(format_sample_rate(rate));
+                    }
+                }
+            } else {
+                if let Some(language) = stream.language.as_deref() {
+                    parts.push(
+                        LanguageCode::parse(language)
+                            .map_or_else(|| language.to_owned(), |code| code.display_name()),
+                    );
+                }
+                if let Some(codec) = codec {
+                    parts.push(codec.to_owned());
+                }
+                if kind == "Audio" {
+                    if let Some(layout) = audio_layout_label(stream) {
+                        parts.push(layout);
+                    }
+                    if let Some(spatial) =
+                        stream.audio_spatial_format.as_deref().and_then(clean_field)
+                    {
+                        parts.push(spatial.to_owned());
+                    }
+                    if let Some(rate) = stream.sample_rate.filter(|rate| *rate > 0) {
+                        parts.push(format_sample_rate(rate));
+                    }
+                    if let Some(bitrate) = stream.bitrate.filter(|rate| *rate > 0) {
+                        parts.push(format_bitrate(bitrate as u64));
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("{kind}: {}", parts.join(" · ")))
 }
 
 /// The name a version picker shows for one source: the server's name for it, else its
@@ -275,65 +537,6 @@ pub(crate) fn pick_named_source(
             .and_then(|source| source.name.as_deref())
             .is_some_and(|name| version_matches(name, wanted))
     })
-}
-
-fn stream_line(stream: &MediaStreamInfo) -> Option<String> {
-    let kind = stream.stream_type.as_deref()?;
-    let mut parts = Vec::new();
-    let codec = stream.codec.as_deref().filter(|codec| !codec.is_empty());
-    match kind {
-        "Video" => {
-            if let Some(codec) = codec {
-                parts.push(match stream.profile.as_deref() {
-                    Some(profile) if !profile.is_empty() => format!("{codec} {profile}"),
-                    _ => codec.to_owned(),
-                });
-            }
-            if let (Some(width), Some(height)) = (stream.width, stream.height) {
-                parts.push(format!("{width}×{height}"));
-            }
-            if let Some(rate) = stream
-                .real_frame_rate
-                .or(stream.average_frame_rate)
-                .filter(|rate| *rate > 0.0)
-            {
-                parts.push(format!("{} fps", trim_rate(rate)));
-            }
-            if let Some(depth) = stream.bit_depth.filter(|depth| *depth > 8) {
-                parts.push(format!("{depth}-bit"));
-            }
-            if let Some(bitrate) = stream.bitrate.filter(|rate| *rate > 0) {
-                parts.push(format_bitrate(bitrate as u64));
-            }
-        }
-        "Audio" | "Subtitle" => {
-            if let Some(title) = stream
-                .display_title
-                .as_deref()
-                .filter(|title| !title.is_empty())
-            {
-                parts.push(title.to_owned());
-            } else {
-                if let Some(language) = stream.language.as_deref() {
-                    parts.push(
-                        LanguageCode::parse(language)
-                            .map_or_else(|| language.to_owned(), |code| code.display_name()),
-                    );
-                }
-                if let Some(codec) = codec {
-                    parts.push(codec.to_owned());
-                }
-                if let Some(layout) = stream.channel_layout.as_deref() {
-                    parts.push(layout.to_owned());
-                }
-            }
-        }
-        _ => return None,
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(format!("{kind}: {}", parts.join(" · ")))
 }
 
 fn trim_rate(rate: f64) -> String {
@@ -596,5 +799,125 @@ mod tests {
         let source: jellyfin_api::MediaSourceInfo =
             serde_json::from_value(serde_json::json!({"Id": "s"})).expect("bare source");
         assert!(summary_lines(&source).is_empty());
+        assert!(super::SourceSpecs::from_source(&source).is_empty());
+        assert_eq!(super::SourceSpecs::from_source(&source).compact(), None);
+    }
+
+    #[test]
+    fn compact_specs_read_resolution_codecs_hdr_and_audio() {
+        let source = source(serde_json::json!({
+            "Id": "s", "Container": "mkv",
+            "MediaStreams": [
+                {"Type": "Video", "Codec": "hevc", "Profile": "Main 10",
+                 "Width": 3840, "Height": 2160, "BitDepth": 10,
+                 "VideoRangeType": "HDR10"},
+                {"Type": "Audio", "Codec": "aac", "Channels": 2,
+                 "IsDefault": false},
+                {"Type": "Audio", "Codec": "eac3", "ChannelLayout": "5.1",
+                 "Channels": 6, "IsDefault": true}
+            ]
+        }));
+        let specs = super::SourceSpecs::from_source(&source);
+        assert_eq!(
+            specs.compact().as_deref(),
+            Some("4K · HEVC · HDR10 · E-AC-3 5.1")
+        );
+        assert!(!specs.is_empty());
+    }
+
+    #[test]
+    fn compact_specs_use_first_audio_when_no_track_is_default() {
+        let source = source(serde_json::json!({
+            "Id": "s",
+            "MediaStreams": [
+                {"Type": "Video", "Codec": "h264", "Width": 1920, "Height": 1080},
+                {"Type": "Audio", "Codec": "ac3", "Channels": 6,
+                 "AudioSpatialFormat": "Dolby Atmos"}
+            ]
+        }));
+        assert_eq!(
+            super::SourceSpecs::from_source(&source)
+                .compact()
+                .as_deref(),
+            Some("1080p · H.264 · AC-3 6 ch Dolby Atmos")
+        );
+    }
+
+    #[test]
+    fn hdr_labels_cover_common_server_values_and_ignore_sdr() {
+        let range = |value: &str| {
+            super::SourceSpecs::from_source(&source(serde_json::json!({
+                "Id": "s",
+                "MediaStreams": [{"Type": "Video", "Codec": "hevc",
+                                  "VideoRangeType": value}]
+            })))
+            .dynamic_range
+        };
+        assert_eq!(range("HDR10").as_deref(), Some("HDR10"));
+        assert_eq!(range("HDR10Plus").as_deref(), Some("HDR10+"));
+        assert_eq!(range("HDR10+").as_deref(), Some("HDR10+"));
+        assert_eq!(range("HLG").as_deref(), Some("HLG"));
+        assert_eq!(range("DolbyVision").as_deref(), Some("Dolby Vision"));
+        assert_eq!(range("DOVIWithHDR10").as_deref(), Some("Dolby Vision"));
+        assert_eq!(range("SDR"), None);
+        assert_eq!(range("Unknown"), None);
+
+        let legacy = source(serde_json::json!({
+            "Id": "s",
+            "MediaStreams": [{"Type": "Video", "Codec": "hevc",
+                              "VideoRange": "DOVID"}]
+        }));
+        assert_eq!(
+            super::SourceSpecs::from_source(&legacy)
+                .compact()
+                .as_deref(),
+            Some("HEVC · Dolby Vision")
+        );
+    }
+
+    #[test]
+    fn detailed_lines_include_hdr_and_structured_audio_details() {
+        let source = source(serde_json::json!({
+            "Id": "s", "Container": "mkv",
+            "MediaStreams": [
+                {"Type": "Video", "Codec": "hevc", "Profile": "Main 10",
+                 "Width": 3840, "Height": 2160, "BitDepth": 10,
+                 "VideoRangeType": "HDR10Plus"},
+                {"Type": "Audio", "Codec": "truehd", "Language": "eng",
+                 "Channels": 8, "ChannelLayout": "7.1", "SampleRate": 48000,
+                 "Bitrate": 4_500_000, "AudioSpatialFormat": "Dolby Atmos"}
+            ]
+        }));
+        assert_eq!(
+            summary_lines(&source),
+            [
+                "Source: mkv",
+                "Video: hevc Main 10 · 3840×2160 · 10-bit · HDR10+",
+                "Audio: English · truehd · 7.1 · Dolby Atmos · 48 kHz · 4.5 Mbps",
+            ]
+        );
+    }
+
+    #[test]
+    fn display_titles_keep_existing_audio_text_and_add_only_missing_details() {
+        let plain = source(serde_json::json!({
+            "MediaStreams": [
+                {"Type": "Audio", "DisplayTitle": "English - AAC - Stereo", "SampleRate": 44100}
+            ]
+        }));
+        assert_eq!(
+            summary_lines(&plain),
+            ["Audio: English - AAC - Stereo · 44.1 kHz"]
+        );
+
+        let titled = source(serde_json::json!({
+            "MediaStreams": [
+                {"Type": "Audio", "DisplayTitle": "English - Dolby Digital+ - 5.1 - 48 kHz"}
+            ]
+        }));
+        assert_eq!(
+            summary_lines(&titled),
+            ["Audio: English - Dolby Digital+ - 5.1 - 48 kHz"]
+        );
     }
 }

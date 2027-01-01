@@ -35,6 +35,7 @@ mod search;
 pub mod seerr;
 pub mod segments;
 mod series;
+pub mod service_bridge;
 pub mod session_reporting;
 pub mod sonarr;
 pub mod stream_addon;
@@ -57,8 +58,9 @@ pub use device_profile::{
 };
 pub use discovery::{
     DISCOVERY_PORT, DISCOVERY_REQUEST, DiscoveryCandidate, DiscoveryError, DiscoveryOptions,
-    MAX_DISCOVERY_CANDIDATES, MAX_DISCOVERY_DATAGRAM_BYTES, MAX_DISCOVERY_DATAGRAMS,
-    MAX_DISCOVERY_TIMEOUT, discover_lan_servers,
+    DiscoveryTarget, MAX_DISCOVERY_CANDIDATES, MAX_DISCOVERY_DATAGRAM_BYTES,
+    MAX_DISCOVERY_DATAGRAMS, MAX_DISCOVERY_TARGETS, MAX_DISCOVERY_TIMEOUT, discover_lan_servers,
+    resolve_discovery_target,
 };
 pub use extras::LyricLine;
 pub use favorites::FavoriteToggle;
@@ -108,6 +110,10 @@ pub use request_headers::{
 pub use search::{SEARCH_ITEM_TYPES, SearchError, SearchGroup, SearchResultGroup, group_by_type};
 pub use segments::{MediaSegment, MediaSegmentType, MediaSegmentsResponse};
 pub use series::AdjacentEpisodes;
+pub use service_bridge::{
+    MAX_SERVICE_CAPABILITY_RESPONSE_BYTES, SERVICE_BRIDGE_VERSION, SERVICE_CAPABILITY_TIMEOUT,
+    ServiceBridgeError, ServiceCapabilities,
+};
 pub use session_reporting::{
     JellyfinTicks, PlayMethod, PlaybackOrder, PlaybackProgressInfo, PlaybackStartInfo,
     PlaybackStopInfo, QueueItem, RepeatMode, TICKS_PER_SECOND,
@@ -306,6 +312,13 @@ impl fmt::Debug for JellyfinClient {
 
 impl JellyfinClient {
     pub fn new(config: ClientConfig) -> Result<Self, ApiError> {
+        Self::build(config, None)
+    }
+
+    fn build(
+        config: ClientConfig,
+        discovery_addresses: Option<&[std::net::SocketAddr]>,
+    ) -> Result<Self, ApiError> {
         if config.base_url.scheme() == "http"
             && !is_local_host(config.base_url.host_str().unwrap_or_default())
             && !config.allow_insecure_remote_http
@@ -321,6 +334,15 @@ impl JellyfinClient {
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60));
+        if let Some(addresses) = discovery_addresses {
+            let host = config
+                .base_url
+                .host_str()
+                .ok_or(ApiError::InvalidConfiguration)?;
+            builder = builder
+                .resolve_to_addrs(host, addresses)
+                .timeout(Duration::from_millis(1500));
+        }
         if let Some(pem) = config.custom_ca_pem.as_deref() {
             // rustls defers certificate parsing to the handshake, so check the PEM shape here to
             // fail at startup on an obviously wrong file rather than on the first request.
@@ -1318,9 +1340,7 @@ pub enum ApiError {
     Tls,
     #[error("Jellyfin request timed out")]
     Timeout,
-    #[error(
-        "Plain HTTP is blocked for this hostname. Enable \"Allow unencrypted HTTP for this server\" and check the server again."
-    )]
+    #[error("Plain HTTP is blocked for this hostname.")]
     InsecureRemoteTransport,
     #[error("Jellyfin requires authentication again (HTTP 401)")]
     ReauthenticationRequired,
@@ -2457,6 +2477,8 @@ pub struct ItemsResponse {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct BaseItemDto {
+    #[serde(default)]
+    pub media_streams: Option<home::CardStreams>,
     pub id: String,
     pub name: String,
     #[serde(rename = "Type", default)]

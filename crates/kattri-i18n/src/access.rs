@@ -31,10 +31,6 @@ pub const CONTROLS: &[ControlName] = &[
         message_id: ids::ACCESS_CONNECT_PASSWORD,
     },
     ControlName {
-        control_id: "connect.allow_public_http",
-        message_id: ids::ACCESS_CONNECT_ALLOW_PUBLIC_HTTP,
-    },
-    ControlName {
         control_id: "connect.submit",
         message_id: ids::ACCESS_CONNECT_SUBMIT,
     },

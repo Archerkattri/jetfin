@@ -434,6 +434,7 @@ pub(crate) fn show(
     }
 
     let wide = ui.available_width() >= 860.0;
+    let entering_list = state.open.is_none();
     if wide && state.open.is_none() {
         // A wide window shows the categories and a page side by side, so there is always a page.
         state.open = Some(SettingsSection::General);
@@ -441,7 +442,12 @@ pub(crate) fn show(
     if wide {
         ui.with_layout(direction::horizontal(Align::Min), |ui| {
             let mut sidebar = state;
-            sidebar.reveal_focus &= state.open.is_none();
+            sidebar.reveal_focus = app.tv_mode
+                && !sidebar.profiles_servers
+                && !sidebar.service_connections
+                && !sidebar.series_memory
+                && (entering_list || ctx.memory(|m| m.focused().is_none()))
+                && !ctx.any_popup_open();
             ui.with_layout(direction::vertical(), |ui| {
                 ui.set_width(300.0);
                 section_list(ui, &mut sidebar, colors);
@@ -744,6 +750,15 @@ fn section_page(
     }
     scroll.show(ui, |ui| {
         section_content(ui, app, state, colors, section);
+        if app.tv_mode
+            && let Some(id) = ui.memory(|m| m.focused())
+            && let Some(control) = ui.ctx().read_response(id)
+            && control.gained_focus()
+            && control.layer_id == ui.layer_id()
+            && ui.max_rect().x_range().contains(control.rect.center().x)
+        {
+            ui.scroll_to_rect(control.rect.expand(8.0), None);
+        }
         ui.add_space(16.0);
     });
 }
@@ -1291,6 +1306,26 @@ fn general_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
             64.0,
         );
         general.set_home_hero_height_percent(hero_height);
+        let mut scale = general
+            .home_card_scale
+            .unwrap_or(kattri_settings::InterfaceScale::DEFAULT)
+            .percent();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(ui_text(ids::SETTINGS_GENERAL_HOME_CARD_SIZE));
+            if ui
+                .add(egui::Slider::new(&mut scale, 80..=160).suffix("%"))
+                .changed()
+            {
+                general.home_card_scale =
+                    (scale != 100).then(|| kattri_settings::InterfaceScale::from_percent(scale));
+            }
+            if ui
+                .button(ui_text(ids::SETTINGS_GENERAL_HOME_CARD_SIZE_RESET))
+                .clicked()
+            {
+                general.home_card_scale = None;
+            }
+        });
         app.reduce_motion = kattri_platform::appearance::reduce_motion(general.reduce_motion);
         muted(ui, colors, ui_text(ids::SETTINGS_GENERAL_MOTION_HELP), 12.0);
         ui.add_space(8.0);
@@ -1570,7 +1605,7 @@ fn custom_theme_controls(
         return;
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label("Quick presets:");
+        ui.label("Color presets");
         for (label, accent, bg, surface) in [
             (
                 "Jetfin Red",
@@ -1589,6 +1624,18 @@ fn custom_theme_controls(
                 [0x34, 0xD3, 0x99],
                 [0x0B, 0x17, 0x13],
                 [0x12, 0x24, 0x1D],
+            ),
+            (
+                "Night sky",
+                [0x9E, 0xC6, 0xFA],
+                [0x0B, 0x10, 0x1C],
+                [0x17, 0x21, 0x34],
+            ),
+            (
+                "Copper",
+                [0xEF, 0xB5, 0x86],
+                [0x1F, 0x16, 0x15],
+                [0x33, 0x24, 0x22],
             ),
             (
                 "Violet",
@@ -2000,9 +2047,9 @@ fn service_connections_page(ui: &mut Ui, app: &mut KattriApp, colors: Palette) {
         muted(
             ui,
             colors,
-            "Base URLs are stored in settings.toml. API keys are stored exclusively in the \
-             operating system credential store and are never written to settings or logs. \
-             Press Tab in an empty Base URL field to accept the suggested address.",
+            "Jellyfin admins can use Sonarr and Radarr through the Jetfin Services plugin. \
+             Leave those fields empty to use the server. Local connections take priority \
+             and store keys in the operating system credential store.",
             12.5,
         );
         ui.add_space(12.0);

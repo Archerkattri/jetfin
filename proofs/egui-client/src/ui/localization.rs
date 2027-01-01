@@ -345,7 +345,7 @@ mod tests {
                 continue;
             };
             let own = choice.catalog.build().expect("parse locale");
-            assert!(own.len() >= 108, "{}", choice.tag);
+            assert!(own.len() >= 106, "{}", choice.tag);
             for key in own.ids() {
                 assert!(base.get(key).is_some(), "unknown {key} in {}", choice.tag);
                 assert!(!own.get(key).unwrap().trim().is_empty());

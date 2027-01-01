@@ -84,9 +84,9 @@ and the test-only methods).
 
 ### Exact source-build steps used by `verifier/build_verifier_aar.py`
 
-`build.py` only consumes two members of the AAR: `res/xml/network_security_config.xml`
-and `classes.jar` (dexed with `d8`). The script rebuilds those from source
-without Gradle/AGP/R8:
+`build.py` consumes only `classes.jar` from the AAR (dexed with `d8`) and writes
+its own cleartext-capable `network_security_config.xml`. The script rebuilds the
+AAR from source without Gradle/AGP/R8:
 
 1. Obtain upstream checkout at commit
    `252e25161a91af476cbea620e29d277592d27ec7` (e.g.

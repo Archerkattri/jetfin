@@ -320,6 +320,18 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
         .show(root, |ui| topbar(ui, app, colors))
         .inner;
+    if app.tv_mode
+        && app.navigation.view == AppView::Home
+        && app.browse.details.selected_item_id.is_none()
+        && app.person.selected.is_none()
+        && has_server(&app.connection)
+        && ctx.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(&ctx)
+        && app.open_dialog() == crate::app::OpenDialog::None
+        && let Some(home) = nav_focus.responses.first()
+    {
+        home.request_focus();
+    }
 
     // A version warning learned after connecting (an automatic saved sign-in,
     // or a server upgraded since the preview) is shown until dismissed.
@@ -439,6 +451,9 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
     }
 
     let enter_content = move_navigation_focus(&ctx, &nav_focus, app, &mut gamepad_actions);
+    if app.tv_mode && (app.browse.details.selected_item_id.is_none() || enter_content) {
+        ctx.data_mut(|data| data.remove::<egui::Id>(detail_entry_key()));
+    }
     let topbar = nav_focus
         .responses
         .get(active_topbar_index(app, &nav_focus));
@@ -449,9 +464,7 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         app.connection,
         ConnectionStatus::LoadingItems | ConnectionStatus::Connected
     );
-    let connecting = !has_server(&app.connection)
-        && !(app.navigation.view == AppView::Library
-            && matches!(app.navigation.page, Page::Downloads | Page::Settings));
+    let connecting = app.is_connect_screen();
     if connecting && root.ctx().content_rect().height() >= 504.0 {
         connect::footer(root, colors, app);
     }
@@ -583,8 +596,10 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
         })
         .inner;
     app.request_visible_artwork(visible_artwork);
+    let hover_now = ctx.input(|i| i.time);
     if app.navigation.view == AppView::Library && app.navigation.page.is_catalog() {
         let mut hovered_backdrop = None;
+        let mut hover_source = BackdropHoverSource::Pointer;
         for entry in &card_focus {
             if (entry.focused || entry.response.hovered())
                 && let HomeAction::Select(item_id) = &entry.selection
@@ -595,12 +610,17 @@ pub fn draw(root: &mut egui::Ui, app: &mut KattriApp, window_width: f32) {
                     .find(|item| &item.id == item_id)
                     .map(|item| item.backdrop_id.clone())
                     .or_else(|| Some(item_id.clone()));
+                hover_source = if entry.focused {
+                    BackdropHoverSource::Focus
+                } else {
+                    BackdropHoverSource::Pointer
+                };
                 break;
             }
         }
-        app.hovered_backdrop_id = hovered_backdrop;
+        apply_backdrop_hover(&ctx, app, hovered_backdrop, hover_source, hover_now);
     } else if app.navigation.view != AppView::Home {
-        app.hovered_backdrop_id = None;
+        reset_backdrop_hover(&ctx, app);
     }
     if app.navigation.view == AppView::Library && app.navigation.page.is_catalog() {
         // Each card occupies 150 px plus the 6 px shelf gap. Treat the number
@@ -765,6 +785,27 @@ pub(crate) struct TopbarTabs {
 
 const TAB_GAP: f32 = 4.0;
 
+/// egui queues spatial navigation before widgets consume their arrow keys.
+/// When our graph chooses a destination, don't move again at end of frame.
+fn focus_destination(response: &egui::Response) {
+    response.ctx.memory_mut(|memory| {
+        memory.move_focus(egui::FocusDirection::None);
+        memory.request_focus(response.id);
+    });
+    response.ctx.request_repaint();
+}
+
+fn tv_focus_outline(ui: &egui::Ui, response: &egui::Response, radius: u8) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            radius,
+            Stroke::new(theme::FOCUS_RING_WIDTH, theme::palette().focus),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 /// How many leading tabs fit in `available` points. When they do not all fit, room is kept for
 /// a More button of `more_width`, so a tab is never drawn partly hidden.
 fn visible_tab_count(widths: &[f32], available: f32, more_width: f32) -> usize {
@@ -896,6 +937,9 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
             egui::Button::new(brand)
         };
         let response = ui.add(button.frame(false));
+        if app.tv_mode {
+            tv_focus_outline(ui, &response, 10);
+        }
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, ui_text(ids::SHELL_NAV_HOME))
         });
@@ -1045,6 +1089,7 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
         }
         ui.with_layout(direction::trailing(Align::Center), |ui| {
             ui.add_space(20.0);
+            let mut profile_button = None;
             if connected {
                 let server_name = app.server.as_ref().map(|server| server.name.clone());
                 let current_avatar = app
@@ -1059,6 +1104,10 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 let label_galley = profile_label_galley;
                 let (pill_rect, pill_resp) =
                     ui.allocate_exact_size(egui::vec2(pill_w, 36.0), egui::Sense::click());
+                if app.tv_mode {
+                    tv_focus_outline(ui, &pill_resp, 20);
+                    profile_button = Some(pill_resp.clone());
+                }
                 pill_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, ui_text(ids::ACCOUNT_TITLE))
                 });
@@ -1223,11 +1272,30 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                 } else {
                     (leading, trailing)
                 };
+                let search_id = egui::Id::unique("topbar-search");
+                // The on-screen keyboard consumes arrows while open. When closed,
+                // the remote should be able to leave Search in either direction.
+                if app.tv_mode
+                    && ui.memory(|m| m.has_focus(search_id))
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && let Some(action) = crate::input::take_action(
+                        ui.ctx(),
+                        &[NavAction::Left, NavAction::Right],
+                        app.settings.settings().input.key_repeat,
+                    )
+                    && let Some(next) = if direction::logical(action) == NavAction::Left {
+                        tabs_out.responses.last()
+                    } else {
+                        profile_button.as_ref()
+                    }
+                {
+                    focus_destination(next);
+                }
                 let search = ui.add_sized(
                     [search_width, 36.0],
                     egui::TextEdit::singleline(&mut app.search.query)
                         // The TV keyboard dock changes auto IDs; keep this editor's focus stable.
-                        .id(egui::Id::unique("topbar-search"))
+                        .id(search_id)
                         .hint_text(ui_text(ids::BROWSE_SEARCH_HINT))
                         .align(direction::text_edit_anchor())
                         .margin(egui::Margin {
@@ -1284,6 +1352,9 @@ fn topbar(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette) -> TopbarTabs
                     );
                     if clear_resp.clicked() {
                         clear_search = true;
+                    }
+                    if app.tv_mode {
+                        tv_focus_outline(ui, &clear_resp, 8);
                     }
                 }
             }
@@ -1949,7 +2020,13 @@ mod navigation_icon_tests {
 }
 
 fn sign_in_form(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, error: Option<&str>) {
-    let width = ui.available_width().min(520.0);
+    // The Android TV keyboard floats in a right-hand strip; keep the form in
+    // the remaining area so the focused field and the keyboard stay visible.
+    let keyboard_reserved = ui.ctx().data(|data| {
+        data.get_temp::<f32>(egui::Id::unique("tv-keyboard-reserved-width"))
+            .unwrap_or(0.0)
+    });
+    let width = (ui.available_width() - keyboard_reserved).clamp(240.0, 520.0);
     let height_id = egui::Id::unique(("connect-height", app.visible_server_preview().is_some()));
     let previous = ui
         .ctx()
@@ -1957,11 +2034,33 @@ fn sign_in_form(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, error: 
         .unwrap_or(400.0);
     ui.add_space(((ui.clip_rect().height() - previous) * 0.5 - 12.0).max(0.0));
     ui.horizontal_top(|ui| {
-        ui.add_space(((ui.available_width() - width) * 0.5 - ui.spacing().item_spacing.x).max(0.0));
+        ui.add_space(
+            ((ui.available_width() - keyboard_reserved - width) * 0.5
+                - ui.spacing().item_spacing.x)
+                .max(0.0),
+        );
         let card = ui.vertical(|ui| {
             ui.set_width(width);
             draw_sign_in_card(ui, app, colors, error);
         });
+        if app.tv_mode
+            && let Some(id) = ui.memory(|memory| memory.focused())
+            && let Some(active) = ui.ctx().read_response(id)
+            && card.response.rect.contains(active.rect.center())
+            && active.layer_id == ui.layer_id()
+            && connect::focus_ring_owner(ui.ctx()) != Some(id)
+        {
+            let ring = active.rect.expand(3.0);
+            ui.painter().rect_stroke(
+                ring,
+                8,
+                Stroke::new(3.0, colors.focus),
+                egui::StrokeKind::Outside,
+            );
+            if active.gained_focus() {
+                ui.scroll_to_rect(ring.expand(5.0), None);
+            }
+        }
         let measured = card.response.rect.height();
         if (measured - previous).abs() > 0.5 {
             ui.ctx()
@@ -2210,7 +2309,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
         if !profiles.is_empty() && !app.sign_in_show_form {
             "Who's watching?"
         } else {
-            ui_text(ids::CONNECT_BUTTON_SUBMIT)
+            ui_text(ids::CONNECT_SIGN_IN_HEADING)
         }
     } else {
         ui_text(ids::CONNECT_HEADING)
@@ -2231,13 +2330,6 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     .strong()
                     .color(colors.text),
             );
-            if server_preview.is_none() {
-                ui.label(
-                    RichText::new(ui_text(ids::CONNECT_SUBTITLE))
-                        .size(15.0)
-                        .color(colors.muted),
-                );
-            }
             ui.add_space(gap);
             let mut quick_connect_probe_requested = false;
             let quick_connect_active = app.quick_connect.is_some();
@@ -2298,37 +2390,10 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                 if !saved_profiles.is_empty() && !app.sign_in_show_form {
                     let mut chosen_user: Option<String> = None;
                     let mut add_account = false;
-                    let tile_count = saved_profiles.len() + 1;
-                    let focus_id = egui::Id::unique("profile-picker-selected-index");
-                    let mut selected = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<usize>(focus_id))
-                        .unwrap_or(0)
-                        .min(tile_count.saturating_sub(1));
-                    let allow_keys = !ui.ctx().egui_wants_keyboard_input()
-                        && !egui::Popup::is_any_open(ui.ctx());
-                    let mut activate_selected = false;
-                    if allow_keys {
-                        ui.input(|input| {
-                            if input.key_pressed(egui::Key::ArrowRight)
-                                || input.key_pressed(egui::Key::ArrowDown)
-                            {
-                                selected = (selected + 1) % tile_count;
-                            } else if input.key_pressed(egui::Key::ArrowLeft)
-                                || input.key_pressed(egui::Key::ArrowUp)
-                            {
-                                selected = (selected + tile_count - 1) % tile_count;
-                            } else if input.key_pressed(egui::Key::Enter)
-                                || input.key_pressed(egui::Key::Space)
-                            {
-                                activate_selected = true;
-                            }
-                        });
-                    }
-                    ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
+                    let mut first_tile = None;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(20.0, 16.0);
-                        for (idx, profile) in saved_profiles.iter().enumerate() {
+                        for profile in &saved_profiles {
                             let custom_tex = match &profile.avatar {
                                 crate::saved_profiles::ProfileAvatar::CustomPath(path) => {
                                     app.avatar_cache.get_or_load(ui.ctx(), path)
@@ -2343,27 +2408,13 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                                 custom_tex.as_ref(),
                                 92.0,
                             );
-                            if selected == idx {
-                                let tile = egui::Rect::from_min_size(
-                                    resp.rect.left_top(),
-                                    egui::vec2(92.0, 92.0),
-                                );
-                                ui.painter().rect_stroke(
-                                    tile.expand(3.0),
-                                    theme::corner_radius(theme::RADIUS_CARD + 3.0),
-                                    Stroke::new(theme::FOCUS_RING_WIDTH, colors.focus),
-                                    egui::StrokeKind::Outside,
-                                );
+                            if first_tile.is_none() {
+                                first_tile = Some(resp.clone());
                             }
-                            if resp.hovered() {
-                                selected = idx;
-                                ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
-                            }
-                            if resp.clicked() || (activate_selected && selected == idx) {
+                            if resp.clicked() {
                                 chosen_user = Some(profile.username.clone());
                             }
                         }
-                        let add_idx = saved_profiles.len();
                         let (add_rect, add_resp) =
                             ui.allocate_exact_size(egui::vec2(92.0, 120.0), egui::Sense::click());
                         let tile_rect =
@@ -2377,12 +2428,12 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             tile_rect,
                             theme::corner_radius(theme::RADIUS_CARD),
                             Stroke::new(
-                                if add_resp.hovered() || selected == add_idx {
+                                if add_resp.has_focus() || add_resp.hovered() {
                                     2.0
                                 } else {
                                     1.0
                                 },
-                                if selected == add_idx {
+                                if add_resp.has_focus() {
                                     colors.focus
                                 } else if add_resp.hovered() {
                                     colors.accent
@@ -2406,14 +2457,13 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             FontId::proportional(14.0),
                             colors.muted,
                         );
-                        if add_resp.hovered() {
-                            selected = add_idx;
-                            ui.ctx().data_mut(|d| d.insert_temp(focus_id, selected));
-                        }
-                        if add_resp.clicked() || (activate_selected && selected == add_idx) {
+                        if add_resp.clicked() {
                             add_account = true;
                         }
                     });
+                    if let Some(tile) = first_tile.as_ref() {
+                        connect::focus_form_entry(tile, app.tv_mode);
+                    }
                     if let Some(user) = chosen_user {
                         app.sign_in_with_saved_profile(&user);
                     } else if add_account {
@@ -2447,6 +2497,7 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                             .hint_text(ui_text(ids::CONNECT_HINT_USERNAME))
                             .desired_width(f32::INFINITY),
                     );
+                    connect::focus_form_entry(&username_response, app.tv_mode);
                     if username_response.has_focus() {
                         username_response.scroll_to_me(None);
                         #[cfg(target_os = "android")]
@@ -2524,19 +2575,40 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     if submit_resp.has_focus() {
                         submit_resp.scroll_to_me(None);
                     }
-                    let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let tab_from_username = (username_response.has_focus()
-                        || username_response.lost_focus())
-                        && ui.input(|input| {
-                            input.key_pressed(egui::Key::Tab) && !input.modifiers.shift
-                        });
-                    if (username_response.lost_focus() && enter_pressed) || tab_from_username {
-                        password_response.request_focus();
+                    // On a failed sign-in, put the remote back on the field to
+                    // fix instead of leaving focus on the submit button or nowhere.
+                    if app.tv_mode {
+                        if let Some(message) = error {
+                            let target = if app.username.trim().is_empty() {
+                                &username_response
+                            } else {
+                                &password_response
+                            };
+                            connect::focus_once(
+                                ui.ctx(),
+                                "tv-sign-in-error-focus",
+                                message,
+                                target,
+                            );
+                        } else {
+                            ui.ctx().data_mut(|data| {
+                                data.remove::<String>(egui::Id::unique("tv-sign-in-error-focus"));
+                            });
+                        }
                     }
+                    let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    // egui already handles Tab and Shift+Tab, including TV Down and Up.
+                    // Capture the submit target before Enter moves focus to Password.
                     let password_enter = (password_response.lost_focus()
                         || password_response.has_focus())
                         && enter_pressed;
+                    if username_response.lost_focus() && enter_pressed {
+                        password_response.request_focus();
+                    }
                     if submit_resp.clicked() || password_enter {
+                        ui.ctx().data_mut(|data| {
+                            data.remove::<String>(egui::Id::unique("tv-sign-in-error-focus"));
+                        });
                         app.start_connection();
                     }
                     ui.add_space(if compact { 6.0 } else { 8.0 });
@@ -2592,49 +2664,6 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     });
                 }
             } else {
-                let saved_servers = app
-                    .saved_servers
-                    .entries()
-                    .iter()
-                    .map(|entry| {
-                        (
-                            entry.display_name().to_owned(),
-                            entry.base_url().to_owned(),
-                            entry.allow_insecure_remote_http(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if !saved_servers.is_empty() {
-                    ui.label(
-                        RichText::new(ui_text(ids::CONNECT_SAVED_SERVERS))
-                            .strong()
-                            .color(colors.text),
-                    );
-                    for (name, url, allow_http) in saved_servers {
-                        match connect::saved_server(ui, colors, &name, &url) {
-                            connect::SavedServerAction::Connect => {
-                                app.select_saved_server(&url, allow_http);
-                                if app.server_url == url
-                                    && app.allow_insecure_remote_http == allow_http
-                                {
-                                    app.check_current_server();
-                                }
-                                quick_connect_probe_requested = true;
-                            }
-                            connect::SavedServerAction::Remove => {
-                                let _ = app.saved_servers.remove(&url);
-                                if app.server_url.trim().eq_ignore_ascii_case(url.trim()) {
-                                    app.server_url.clear();
-                                    app.server_address_changed(duration_from_egui_time(
-                                        ui.input(|input| input.time),
-                                    ));
-                                }
-                            }
-                            connect::SavedServerAction::None => {}
-                        }
-                    }
-                    ui.add_space(gap);
-                }
                 if let Some(notice) = app.saved_servers.notice() {
                     ui.label(RichText::new(notice).color(colors.warning));
                     ui.add_space(8.0);
@@ -2653,6 +2682,10 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                         connect::address(ui, colors, &mut app.server_url, field_height)
                     })
                     .inner;
+                connect::focus_form_entry(
+                    &server_address_response,
+                    app.tv_mode && !quick_connect_active,
+                );
                 if server_address_response.has_focus() {
                     server_address_response.scroll_to_me(None);
                     #[cfg(target_os = "android")]
@@ -2674,7 +2707,6 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     )
                 });
                 if server_address_response.changed() {
-                    app.allow_insecure_remote_http = false;
                     app.server_address_changed(duration_from_egui_time(
                         ui.input(|input| input.time),
                     ));
@@ -2689,77 +2721,104 @@ fn draw_sign_in_card(ui: &mut egui::Ui, app: &mut KattriApp, colors: Palette, er
                     quick_connect_probe_requested = true;
                 }
 
-                let normalized = jellyfin_api::normalize_server_address(&app.server_url);
-                let lower = normalized.to_ascii_lowercase();
-                let is_http = lower.starts_with("http://");
-                let http_form = if lower.starts_with("https://") {
-                    format!("http://{}", &normalized[8..])
-                } else {
-                    normalized.clone()
-                };
-                let needs_opt_in = jellyfin_api::plain_http_requires_explicit_opt_in(&http_form);
-                let show_http_controls = is_http
-                    || (needs_opt_in
-                        && (app.allow_insecure_remote_http || app.server_check_error.is_some()));
-                if show_http_controls {
-                    ui.add_space(gap);
-                    if needs_opt_in {
-                        let opt_in_response = with_access_name(
-                            ui.checkbox(
-                                &mut app.allow_insecure_remote_http,
-                                ui_text(ids::CONNECT_OPTION_ALLOW_PUBLIC_HTTP),
-                            ),
-                            egui::Role::CheckBox,
-                            ids::ACCESS_CONNECT_ALLOW_PUBLIC_HTTP,
-                        );
-                        if opt_in_response.changed() {
-                            app.server_address_changed(duration_from_egui_time(
-                                ui.input(|input| input.time),
-                            ));
+                ui.add_space(14.0);
+                let check_server_response = ui
+                    .push_id("connect-check-server", |ui| {
+                        if app.server_check_pending() {
+                            ui.label(
+                                RichText::new(ui_text(ids::CONNECT_CHECKING_SERVER))
+                                    .color(colors.muted),
+                            );
+                            None
+                        } else {
+                            let response = connect::primary(
+                                ui,
+                                colors,
+                                ui_text(ids::CONNECT_BUTTON_CHECK_SERVER),
+                            );
+                            if response.clicked() {
+                                app.check_current_server();
+                            }
+                            Some(response)
+                        }
+                    })
+                    .inner;
+                ui.add_space(14.0);
+                let saved_servers: Vec<server_discovery::SavedServerRow> = app
+                    .saved_servers
+                    .entries()
+                    .iter()
+                    .map(|entry| server_discovery::SavedServerRow {
+                        name: entry.display_name().to_owned(),
+                        url: entry.base_url().to_owned(),
+                    })
+                    .collect();
+                if let Some(choice) = ui
+                    .add_enabled_ui(app.quick_connect.is_none(), |ui| {
+                        server_discovery::show(ui, &saved_servers)
+                    })
+                    .inner
+                {
+                    match choice {
+                        server_discovery::ServerChoice::ConnectSaved { url } => {
+                            app.select_saved_server(&url);
+                            if app.server_url == url {
+                                app.check_current_server();
+                            }
+                            quick_connect_probe_requested = true;
+                        }
+                        server_discovery::ServerChoice::RemoveSaved { url } => {
+                            let _ = app.saved_servers.remove(&url);
+                            if app.server_url.trim().eq_ignore_ascii_case(url.trim()) {
+                                app.server_url.clear();
+                                app.server_address_changed(duration_from_egui_time(
+                                    ui.input(|input| input.time),
+                                ));
+                            }
+                            if app.tv_mode {
+                                ui.ctx().data_mut(|data| {
+                                    data.insert_temp(
+                                        egui::Id::unique("tv-focus-check-server"),
+                                        true,
+                                    );
+                                });
+                            }
+                        }
+                        server_discovery::ServerChoice::ConnectDiscovered { address } => {
+                            app.select_saved_server(&address);
+                            if app.server_url == address {
+                                app.check_current_server();
+                            }
                             quick_connect_probe_requested = true;
                         }
                     }
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(ui_text(if needs_opt_in {
-                                ids::CONNECT_HTTP_HOSTNAME_NOTE
-                            } else {
-                                ids::CONNECT_HTTP_NOTE
-                            }))
-                            .size(12.5)
-                            .color(colors.warning),
-                        );
+                }
+                if app.tv_mode
+                    && ui.ctx().data_mut(|data| {
+                        let id = egui::Id::unique("tv-focus-check-server");
+                        let pending = data.get_temp::<bool>(id).unwrap_or(false);
+                        if pending {
+                            data.remove::<bool>(id);
+                        }
+                        pending
+                    })
+                    && let Some(response) = check_server_response.as_ref()
+                {
+                    response.request_focus();
+                }
+                if app.server_check_error.is_none() {
+                    ui.ctx().data_mut(|data| {
+                        data.remove::<String>(egui::Id::unique("tv-server-error-focus"));
                     });
                 }
-                ui.add_space(14.0);
-                ui.horizontal_wrapped(|ui| {
-                    if app.server_check_pending() {
-                        ui.label(
-                            RichText::new(ui_text(ids::CONNECT_CHECKING_SERVER))
-                                .color(colors.muted),
-                        );
-                    } else if connect::primary(
-                        ui,
-                        colors,
-                        ui_text(ids::CONNECT_BUTTON_CHECK_SERVER),
+                if app.tv_mode
+                    && let (Some(response), Some(message)) = (
+                        check_server_response.as_ref(),
+                        app.server_check_error.as_deref(),
                     )
-                    .clicked()
-                    {
-                        app.check_current_server();
-                    }
-                    if let Some(address) = ui
-                        .add_enabled_ui(app.quick_connect.is_none(), server_discovery::show)
-                        .inner
-                    {
-                        app.server_url = address;
-                        app.allow_insecure_remote_http = false;
-                        app.server_address_changed(duration_from_egui_time(
-                            ui.input(|input| input.time),
-                        ));
-                        quick_connect_probe_requested = true;
-                    }
-                });
+                {
+                    connect::focus_once(ui.ctx(), "tv-server-error-focus", message, response);
+                }
                 if let Some(message) = app.server_check_error.as_deref() {
                     ui.add_space(8.0);
                     ui.label(RichText::new(message).color(colors.danger));
@@ -2912,8 +2971,18 @@ fn live_tv_page(
         let direction = match action.map(direction::logical) {
             Some(NavAction::Up) if current.row == 0 => {
                 if let Some(tab) = topbar {
-                    tab.request_focus();
+                    focus_destination(tab);
                 }
+                None
+            }
+            Some(NavAction::Down)
+                if !response
+                    .focus_targets
+                    .iter()
+                    .any(|target| target.row > current.row) =>
+            {
+                // Let the guide controls below the last channel receive focus.
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Down));
                 None
             }
             Some(NavAction::Up) => Some(Direction::Up),
@@ -2931,6 +3000,7 @@ fn live_tv_page(
         if let Some(next) = direction.and_then(|direction| {
             live_tv::navigate_live_tv_focus(&response.focus_targets, Some(current), direction)
         }) {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             app.live_tv_focus_target = Some(next);
             ui.ctx().request_repaint();
         }
@@ -3238,6 +3308,104 @@ fn photos_page(ui: &mut egui::Ui, app: &mut KattriApp) {
     }
 }
 
+/// Short trailing delay for pointer sweeps, so intermediate cards never strobe the
+/// backdrop while the first hovered card still responds on its leading edge.
+const POINTER_BACKDROP_DELAY: f64 = 0.08;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackdropHoverSource {
+    Focus,
+    Pointer,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackdropHoverState {
+    pending: Option<(Option<String>, f64)>,
+    displayed_pointer: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BackdropHoverStep {
+    changed: bool,
+    repaint_after: Option<Duration>,
+}
+
+impl BackdropHoverState {
+    fn update(
+        &mut self,
+        displayed: &mut Option<String>,
+        raw: Option<String>,
+        source: BackdropHoverSource,
+        now: f64,
+    ) -> BackdropHoverStep {
+        let pointer =
+            source == BackdropHoverSource::Pointer || (raw.is_none() && self.displayed_pointer);
+        if *displayed == raw {
+            self.pending = None;
+            self.displayed_pointer = pointer && raw.is_some();
+            return BackdropHoverStep {
+                changed: false,
+                repaint_after: None,
+            };
+        }
+        if pointer && displayed.is_some() {
+            if self
+                .pending
+                .as_ref()
+                .is_none_or(|(target, _)| target != &raw)
+            {
+                self.pending = Some((raw.clone(), now + POINTER_BACKDROP_DELAY));
+            }
+            if let Some((_, deadline)) = &self.pending
+                && *deadline > now
+            {
+                return BackdropHoverStep {
+                    changed: false,
+                    repaint_after: Some(Duration::from_secs_f64(*deadline - now)),
+                };
+            }
+        }
+        self.pending = None;
+        self.displayed_pointer = pointer && raw.is_some();
+        *displayed = raw;
+        BackdropHoverStep {
+            changed: true,
+            repaint_after: None,
+        }
+    }
+}
+
+fn apply_backdrop_hover(
+    ctx: &egui::Context,
+    app: &mut KattriApp,
+    raw: Option<String>,
+    source: BackdropHoverSource,
+    now: f64,
+) {
+    let state_id = egui::Id::unique("backdrop-hover-switch");
+    let mut state = ctx
+        .data(|data| data.get_temp::<BackdropHoverState>(state_id))
+        .unwrap_or_default();
+    let step = state.update(&mut app.hovered_backdrop_id, raw, source, now);
+    ctx.data_mut(|data| data.insert_temp(state_id, state));
+    if step.changed {
+        ctx.request_repaint();
+    }
+    if let Some(delay) = step.repaint_after {
+        ctx.request_repaint_after(delay);
+    }
+}
+
+fn reset_backdrop_hover(ctx: &egui::Context, app: &mut KattriApp) {
+    app.hovered_backdrop_id = None;
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::unique("backdrop-hover-switch"),
+            BackdropHoverState::default(),
+        );
+    });
+}
+
 /// Home view: an open item or person page replaces the hero and rows, so selecting from a row
 /// shows a full details page with a Back action instead of stacking details above the shelves
 /// (which let the home rows reappear when the viewer scrolled down).
@@ -3249,6 +3417,7 @@ fn home_view(
     visible_artwork: &mut Vec<(String, String)>,
 ) {
     if app.browse.details.selected_item_id.is_some() || app.person.selected.is_some() {
+        reset_backdrop_hover(ui.ctx(), app);
         details_panel(ui, app, colors, visible_artwork);
         return;
     }
@@ -3281,6 +3450,12 @@ fn home_view(
         visible_artwork,
         resolve_hero_artwork,
         home::HomeViewOptions {
+            card_scale: app
+                .settings
+                .settings()
+                .general
+                .home_card_scale
+                .unwrap_or(kattri_settings::InterfaceScale::DEFAULT),
             rotation: home::HeroRotation {
                 now_seconds,
                 auto_rotate,
@@ -3294,36 +3469,14 @@ fn home_view(
         dispatch_home_action(ui.ctx(), app, action);
     }
     app.show_surprise_me(ui.ctx(), colors);
-    // Debounce poster hover backdrop switches by 250 ms so sweeping across a row
-    // does not strobe the background artwork on every intermediate card.
-    const HOVER_BACKDROP_DELAY: f64 = 0.25;
-    let debounce_id = egui::Id::unique("home-backdrop-hover-debounce");
     let raw_hover = app.home.hovered_backdrop_id.clone();
-    let now = ui.ctx().input(|i| i.time);
-    let (pending, since): (Option<String>, f64) = ui
-        .ctx()
-        .data(|d| d.get_temp(debounce_id))
-        .unwrap_or((None, now));
-    if raw_hover != pending {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(debounce_id, (raw_hover.clone(), now)));
-        if raw_hover.is_some() {
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(HOVER_BACKDROP_DELAY));
-        } else if app.hovered_backdrop_id.is_some() {
-            app.hovered_backdrop_id = None;
-            ui.ctx().request_repaint();
-        }
-    } else if raw_hover != app.hovered_backdrop_id {
-        if raw_hover.is_none() || (now - since) >= HOVER_BACKDROP_DELAY {
-            app.hovered_backdrop_id = raw_hover;
-            ui.ctx().request_repaint();
-        } else {
-            let remaining = (HOVER_BACKDROP_DELAY - (now - since)).max(0.01);
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(remaining));
-        }
-    }
+    let now = ui.input(|i| i.time);
+    let source = if app.home.backdrop_from_focus || raw_hover.is_none() {
+        BackdropHoverSource::Focus
+    } else {
+        BackdropHoverSource::Pointer
+    };
+    apply_backdrop_hover(ui.ctx(), app, raw_hover, source, now);
 }
 
 fn dispatch_home_action(ctx: &egui::Context, app: &mut KattriApp, action: HomeAction) {
@@ -3333,6 +3486,118 @@ fn dispatch_home_action(ctx: &egui::Context, app: &mut KattriApp, action: HomeAc
         }
     } else {
         app.apply_home_action(action);
+    }
+}
+
+#[cfg(test)]
+mod backdrop_hover_tests {
+    use super::*;
+
+    fn hover(id: Option<&str>) -> Option<String> {
+        id.map(str::to_owned)
+    }
+
+    #[test]
+    fn focus_changes_apply_immediately_and_cancel_pointer_wait() {
+        let mut state = BackdropHoverState::default();
+        let mut displayed = None;
+        let first = state.update(
+            &mut displayed,
+            hover(Some("a")),
+            BackdropHoverSource::Focus,
+            1.0,
+        );
+        assert!(first.changed);
+        assert_eq!(displayed.as_deref(), Some("a"));
+        assert!(first.repaint_after.is_none());
+
+        let waiting = state.update(
+            &mut displayed,
+            hover(Some("b")),
+            BackdropHoverSource::Pointer,
+            1.1,
+        );
+        assert!(!waiting.changed);
+        assert_eq!(displayed.as_deref(), Some("a"));
+        assert!(
+            waiting
+                .repaint_after
+                .is_some_and(|delay| delay <= Duration::from_secs_f64(POINTER_BACKDROP_DELAY))
+        );
+
+        let immediate = state.update(
+            &mut displayed,
+            hover(Some("c")),
+            BackdropHoverSource::Focus,
+            1.12,
+        );
+        assert!(immediate.changed);
+        assert_eq!(displayed.as_deref(), Some("c"));
+        assert!(immediate.repaint_after.is_none());
+    }
+
+    #[test]
+    fn pointer_sweep_uses_leading_edge_then_one_short_trailing_switch() {
+        let mut state = BackdropHoverState::default();
+        let mut displayed = None;
+        let first = state.update(
+            &mut displayed,
+            hover(Some("a")),
+            BackdropHoverSource::Pointer,
+            2.0,
+        );
+        assert!(first.changed);
+        assert_eq!(displayed.as_deref(), Some("a"));
+
+        for (id, now) in [("b", 2.016), ("c", 2.032), ("d", 2.06)] {
+            let step = state.update(
+                &mut displayed,
+                hover(Some(id)),
+                BackdropHoverSource::Pointer,
+                now,
+            );
+            assert!(!step.changed, "{id}");
+            assert_eq!(displayed.as_deref(), Some("a"));
+            assert!(step.repaint_after.is_some());
+        }
+        let settled = state.update(
+            &mut displayed,
+            hover(Some("d")),
+            BackdropHoverSource::Pointer,
+            2.06 + POINTER_BACKDROP_DELAY,
+        );
+        assert!(settled.changed);
+        assert_eq!(displayed.as_deref(), Some("d"));
+        assert!(settled.repaint_after.is_none());
+    }
+
+    #[test]
+    fn pointer_leave_waits_briefly_then_restores_the_hero() {
+        let mut state = BackdropHoverState::default();
+        let mut displayed = None;
+        let entered = state.update(
+            &mut displayed,
+            hover(Some("a")),
+            BackdropHoverSource::Pointer,
+            3.0,
+        );
+        assert!(entered.changed);
+        assert_eq!(displayed.as_deref(), Some("a"));
+
+        let leaving = state.update(&mut displayed, None, BackdropHoverSource::Focus, 3.016);
+        assert!(!leaving.changed);
+        assert_eq!(displayed.as_deref(), Some("a"));
+        assert!(leaving.repaint_after.is_some());
+
+        let cleared = state.update(
+            &mut displayed,
+            None,
+            BackdropHoverSource::Focus,
+            3.016 + POINTER_BACKDROP_DELAY,
+        );
+        assert!(cleared.changed);
+        assert!(displayed.is_none());
+        assert!(cleared.repaint_after.is_none());
     }
 }
 
@@ -5050,7 +5315,7 @@ fn details_panel(
     let mut download_target: Option<(String, String)> = None;
     let mut save_subtitle_style_target: Option<(String, Option<String>)> = None;
     let mut requested_chapter_ticks: Option<u64> = None;
-    egui::Frame::new()
+    let panel = egui::Frame::new()
         .fill(colors.surface())
         .stroke(colors.rim())
         .corner_radius(theme::corner_radius(theme::RADIUS_PANEL))
@@ -5072,6 +5337,12 @@ fn details_panel(
                         *state = Some((detail_panel_id, detail::DetailPanel::default()));
                     }
                     if let Some((_, panel)) = state.as_mut() {
+                        panel.set_media_source(app.playback_info.as_ref().and_then(|info| {
+                            let index = app
+                                .chosen_playback_selection(info)
+                                .map_or(0, |selection| selection.source_index);
+                            info.media_sources.get(index)
+                        }));
                         panel.set_logo(app.item_logos.get(&item.id).map(|texture| {
                             egui::load::SizedTexture::new(texture.id(), texture.size_vec2())
                         }));
@@ -5730,6 +6001,17 @@ fn details_panel(
                 ui.label(RichText::new(ui_text(ids::DETAIL_EMPTY_DETAILS)).color(colors.muted));
             }
         });
+    if app.tv_mode
+        && let Some(id) = ui.memory(|m| m.focused())
+        && let Some(active) = ui.ctx().read_response(id)
+        && active.layer_id == ui.layer_id()
+        && panel.response.rect.contains(active.rect.center())
+    {
+        tv_focus_outline(ui, &active, 20);
+        if active.gained_focus() {
+            ui.scroll_to_rect(active.rect.expand(8.0), None);
+        }
+    }
     if detail_back {
         app.navigate_back();
     }
@@ -6051,6 +6333,10 @@ fn compact_play_buttons(ui: &mut egui::Ui, ticks: Option<i64>) -> Option<bool> {
     }
 }
 
+fn detail_entry_key() -> egui::Id {
+    egui::Id::unique("tv-detail-entry")
+}
+
 fn detail_play_buttons(
     ui: &mut egui::Ui,
     app: &KattriApp,
@@ -6089,14 +6375,20 @@ fn detail_play_buttons(
                 .corner_radius(CornerRadius::same(22))
                 .min_size(egui::vec2(156.0, 42.0));
                 let primary = ui.add_enabled(!busy, primary);
-                // The activating poster disappears when Details opens. Give the remote
-                // an initial target without taking focus from another control.
-                if cfg!(any(target_os = "android", test))
+                // The top bar may still own focus while item metadata loads.
+                // Move once per entry, then leave the viewer's choice alone.
+                let item_id = egui::Id::unique(("detail-play", &item.id));
+                if (app.tv_mode || cfg!(test))
                     && !busy
-                    && ui.memory(|m| m.focused().is_none())
+                    && ui.memory(|m| m.top_modal_layer().is_none())
                     && !ui.ctx().any_popup_open()
+                    && (ui.memory(|m| m.focused().is_none())
+                        || (app.tv_mode
+                            && ui.data(|d| d.get_temp::<egui::Id>(detail_entry_key()))
+                                != Some(item_id)))
                 {
-                    primary.request_focus();
+                    ui.data_mut(|d| d.insert_temp(detail_entry_key(), item_id));
+                    focus_destination(&primary);
                 }
                 if primary.clicked() {
                     play_requests.start_over = Some(false);
@@ -6448,7 +6740,8 @@ mod detail_error_panel_tests {
     #[test]
     fn detail_remote_select_starts_the_focused_movie() {
         let ctx = egui::Context::default();
-        let app = super::KattriApp::new_for_test(ctx.clone());
+        let mut app = super::KattriApp::new_for_test(ctx.clone());
+        app.tv_mode = true;
         let item = serde_json::from_value(serde_json::json!({
             "Id": "movie-1", "Name": "Fixture", "Type": "Movie"
         }))
@@ -6470,6 +6763,10 @@ mod detail_error_panel_tests {
                     ..Default::default()
                 },
                 |ui| {
+                    let tab = ui.button("Home");
+                    if ui.memory(|memory| memory.focused().is_none()) {
+                        tab.request_focus();
+                    }
                     super::detail_play_buttons(
                         ui,
                         &app,
@@ -7582,9 +7879,9 @@ fn move_navigation_focus(
         .flatten()
         .or_else(|| take_gamepad_action(gamepad_actions, &accepted));
     match action.map(direction::logical) {
-        Some(NavAction::Left) if index > 0 => responses[index - 1].request_focus(),
+        Some(NavAction::Left) if index > 0 => focus_destination(&responses[index - 1]),
         Some(NavAction::Right) if index + 1 < responses.len() => {
-            responses[index + 1].request_focus();
+            focus_destination(&responses[index + 1]);
         }
         Some(NavAction::Select) => match tabs.targets.get(index) {
             Some(TopbarTarget::Home) => app.set_view(AppView::Home),
@@ -7651,16 +7948,22 @@ fn move_media_focus(
     };
 
     if let Some(action) = action.map(direction::logical) {
+        let before = graph.current().cloned();
         let Some(target_id) = graph.navigate(action) else {
             if action == NavAction::Up
                 && let Some(tab) = top_bar_tab
             {
-                tab.request_focus();
+                focus_destination(tab);
             }
             return None;
         };
+        if action == NavAction::Up && before.as_ref() == Some(&target_id) {
+            // Leave the first shelf for the hero, filters or top bar above it.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::Up));
+            return None;
+        }
         let target = entries.iter().find(|entry| entry.id == target_id)?;
-        target.response.request_focus();
+        focus_destination(&target.response);
         target.response.scroll_to_me(Some(Align::Center));
         ctx.data_mut(|d| {
             d.insert_temp(
@@ -7681,7 +7984,11 @@ fn move_media_focus(
         && let Some(target_id) = current
         && let Some(target) = entries.iter().find(|entry| entry.id == target_id)
     {
-        target.response.request_focus();
+        if enter_content {
+            focus_destination(&target.response);
+        } else {
+            target.response.request_focus();
+        }
         target.response.scroll_to_me(Some(Align::Center));
         if let Some((group, index)) = target.home_poster {
             home.queue_poster_focus(group, index);
@@ -7698,6 +8005,47 @@ mod search_focus_tests {
     };
     use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2};
     use kattri_client_core::focus::{FocusGraph, NavAction};
+
+    #[test]
+    fn one_arrow_stops_at_more_instead_of_skipping_to_search() {
+        let ctx = egui::Context::default();
+        let mut app = super::KattriApp::new_for_test(ctx.clone());
+        app.tv_mode = true;
+        let mut more = None;
+        for press in [false, true] {
+            let mut input = RawInput::default();
+            if press {
+                input.events.push(Event::Key {
+                    key: Key::ArrowRight,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.horizontal(|ui| {
+                    let first = ui.button("Live TV");
+                    let next = ui.button("More");
+                    more = Some(next.id);
+                    let _ = ui.button("Search");
+                    if !press {
+                        first.request_focus();
+                    }
+                    let tabs = super::TopbarTabs {
+                        responses: vec![first, next],
+                        targets: vec![
+                            super::TopbarTarget::Page(super::Page::LiveTv),
+                            super::TopbarTarget::More,
+                        ],
+                    };
+                    super::move_navigation_focus(&ctx, &tabs, &mut app, &mut Vec::new());
+                });
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), more);
+    }
 
     #[test]
     fn keyboard_and_gamepad_select_activate_registered_show_all_target() {
@@ -8186,6 +8534,19 @@ mod accessible_name_tests {
                 bounds.x0 >= 0.0 && bounds.x1 <= f64::from(width),
                 "search outside {width}: {bounds:?}"
             );
+        }
+    }
+
+    #[test]
+    fn offline_local_pages_keep_native_tv_arrows() {
+        let mut app = KattriApp::new_for_test(egui::Context::default());
+        app.apply_connection_status(ConnectionStatus::Disconnected { error: None });
+        app.navigation.view = AppView::Library;
+        app.navigation.page = Page::Home;
+        assert!(app.uses_tv_vertical_form());
+        for page in [Page::Downloads, Page::Settings] {
+            app.navigation.page = page;
+            assert!(!app.uses_tv_vertical_form());
         }
     }
 

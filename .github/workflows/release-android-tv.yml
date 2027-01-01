@@ -64,7 +64,14 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          CODE="$(python -c 'import sys; sys.path.insert(0, "packaging/android-tv"); import build; print(build.version_code(sys.argv[1]))' "$VERSION")"
+          CODE="$(python -c 'import sys; sys.path.insert(0, "packaging/android-tv"); import build; print(build.tv_version_code(sys.argv[1], "arm64-v8a", "release"))' "$VERSION")"
+          PACKAGE_ID=org.jetfin.tv
+          if [[ "$VERSION" == *-dev.* ]]; then
+            # A preview is attached manually after verification, never via stable publication.
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            PACKAGE_ID=org.jetfin.tv.preview
+          fi
+          echo "ANDROID_PACKAGE_ID=$PACKAGE_ID" >> "$GITHUB_ENV"
           if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$VERSION" ]]; then
             echo "::error::Release tag '$RELEASE_TAG' does not match workspace version 'v$VERSION'"
             exit 1
@@ -141,7 +148,7 @@ jobs:
               sha256sum -c "$(basename "$APK").sha256"
             )
             "$AAPT2" dump badging "$APK" > "$RUNNER_TEMP/android-tv-badging-${ABI}.txt"
-            grep -q "^package: name='org.jetfin.tv' versionCode='${ANDROID_VERSION_CODE}' versionName='${ANDROID_VERSION}'" "$RUNNER_TEMP/android-tv-badging-${ABI}.txt"
+            grep -Fq "package: name='${ANDROID_PACKAGE_ID}' versionCode='${ANDROID_VERSION_CODE}' versionName='${ANDROID_VERSION}'" "$RUNNER_TEMP/android-tv-badging-${ABI}.txt"
           done
 
       - name: Remove decoded signing keystore

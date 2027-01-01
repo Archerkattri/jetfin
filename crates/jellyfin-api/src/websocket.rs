@@ -199,6 +199,7 @@ pub enum Inbound {
 /// An open session socket. Blocking: create and use it on the worker thread.
 pub struct SessionSocket {
     socket: WebSocket<MaybeTlsStream<DeadlineStream<SystemClock>>>,
+    heartbeat: Option<(Instant, Duration)>,
 }
 
 impl SessionSocket {
@@ -268,7 +269,10 @@ impl SessionSocket {
         if remaining_until(deadline, clock.now()).is_none() {
             return Err(WebSocketError::SetupTimeout);
         }
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            heartbeat: None,
+        })
     }
 
     /// Wait for the next inbound message, up to [`RECEIVE_POLL_INTERVAL`].
@@ -276,7 +280,24 @@ impl SessionSocket {
     /// Ping frames are answered by the protocol layer. A message that does not parse as a
     /// session command is logged at debug level and returned as [`Inbound::Ignored`].
     pub fn receive(&mut self) -> Result<Inbound, WebSocketError> {
+        // Jellyfin tracks application messages separately from WebSocket Ping/Pong.
+        // Check on every read so a busy stream cannot starve the heartbeat.
+        if let Some((last, interval)) = self.heartbeat
+            && last.elapsed() >= interval
+        {
+            self.keep_alive(interval)?;
+        }
         match self.socket.read() {
+            Ok(Message::Text(text)) if text.contains("ForceKeepAlive") => {
+                if let Ok(envelope) = serde_json::from_str::<SessionEnvelope>(&text)
+                    && envelope.message_type == "ForceKeepAlive"
+                {
+                    let timeout = envelope.data.as_u64().unwrap_or(60).clamp(4, 120);
+                    self.keep_alive(Duration::from_secs(timeout / 2))?;
+                    return Ok(Inbound::Ignored);
+                }
+                Ok(classify_text(&text))
+            }
             Ok(message) => Ok(classify(message)),
             Err(tungstenite::Error::Io(error))
                 if matches!(
@@ -292,6 +313,14 @@ impl SessionSocket {
             Err(tungstenite::Error::Capacity(_)) => Err(WebSocketError::MessageTooLarge),
             Err(error) => Err(WebSocketError::Transport(Box::new(error))),
         }
+    }
+
+    fn keep_alive(&mut self, interval: Duration) -> Result<(), WebSocketError> {
+        self.socket
+            .send(Message::text(r#"{"MessageType":"KeepAlive"}"#))
+            .map_err(|error| WebSocketError::Transport(Box::new(error)))?;
+        self.heartbeat = Some((Instant::now(), interval));
+        Ok(())
     }
 
     /// Send a close frame and wait for the server's reply. Errors after the close frame
@@ -1253,6 +1282,53 @@ mod tests {
 
     fn test_address(port: u16) -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    }
+
+    #[test]
+    fn session_heartbeat_replies_and_renews_without_echoing_server_data() {
+        use tungstenite::{Message, WebSocket, protocol::Role, stream::MaybeTlsStream};
+        let listener = std::net::TcpListener::bind(test_address(0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        for socket in [&stream, &peer] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+        }
+        let mut server = WebSocket::from_raw_socket(peer, Role::Server, None);
+        let mut client = super::SessionSocket {
+            socket: WebSocket::from_raw_socket(
+                MaybeTlsStream::Plain(DeadlineStream {
+                    stream,
+                    deadline: None,
+                    clock: SystemClock,
+                    cancelled: None,
+                }),
+                Role::Client,
+                None,
+            ),
+            heartbeat: None,
+        };
+        server
+            .send(Message::text(
+                r#"{"MessageType":"ForceKeepAlive","Data":60}"#,
+            ))
+            .unwrap();
+        assert!(matches!(client.receive(), Ok(Inbound::Ignored)));
+        let reply = Message::text(r#"{"MessageType":"KeepAlive"}"#);
+        assert_eq!(server.read().unwrap(), reply);
+        let (last, interval) = client.heartbeat.unwrap();
+        assert_eq!(interval, Duration::from_secs(30));
+        client.heartbeat = Some((last - interval, interval));
+        server
+            .send(Message::text(
+                r#"{"MessageType":"KeepAlive","Data":"ForceKeepAlive"}"#,
+            ))
+            .unwrap();
+        assert!(matches!(client.receive(), Ok(Inbound::Ignored)));
+        assert_eq!(server.read().unwrap(), reply);
+        client.close().unwrap();
+        assert!(matches!(server.read().unwrap(), Message::Close(_)));
     }
 
     fn local_resolver_worker() -> (mpsc::SyncSender<ResolverJob>, JoinHandle<()>) {

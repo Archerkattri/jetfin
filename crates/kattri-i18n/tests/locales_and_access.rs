@@ -94,7 +94,7 @@ fn accessible_name_for_a_control_is_its_english_message() {
         .iter()
         .find(|n| n.control_id == "connect.submit")
         .map(|n| n.name.as_str());
-    assert_eq!(submit, Some("Connect to Jellyfin"));
+    assert_eq!(submit, Some("Sign in"));
 }
 
 #[test]
@@ -187,8 +187,5 @@ fn base_language_without_a_catalog_skips_straight_to_english() {
         vec![&LocaleId::en_us()],
         "chain should hold only en-US"
     );
-    assert_eq!(
-        translator.text(ids::CONNECT_BUTTON_SUBMIT, &[]),
-        "Connect to Jellyfin"
-    );
+    assert_eq!(translator.text(ids::CONNECT_BUTTON_SUBMIT, &[]), "Sign in");
 }
