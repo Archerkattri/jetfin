@@ -6883,7 +6883,7 @@ mod detail_error_panel_tests {
                     let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
                         super::details_panel(ui, &mut app, crate::theme::palette(), &mut vec![]);
                     });
-                    max_offset = max_offset.max(scroll.state.offset.y);
+                    max_offset = max_offset.max(scroll.state.clamped_offset().y);
                 },
             );
             output.textures_delta.clear();
