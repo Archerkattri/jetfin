@@ -7577,7 +7577,7 @@ fn poster_grid(
     };
     // Check actual focus before consuming page keys. The graph retains its last
     // item when a filter or a modal takes keyboard focus.
-    let focus_key = ui.id().with("catalog-page-focus");
+    let focus_key = ui.scope_id().with("catalog-page-focus");
     let prior = ui.data_mut(|d| d.get_temp::<(egui::Id, String)>(focus_key));
     let page_target = prior.and_then(|(id, item_id)| {
         if !ui.memory(|m| m.has_focus(id))
