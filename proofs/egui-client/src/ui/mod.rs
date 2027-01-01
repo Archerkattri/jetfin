@@ -6086,8 +6086,17 @@ fn details_panel(
         && panel.response.rect.contains(active.rect.center())
     {
         tv_focus_outline(ui, &active, 20);
-        if active.gained_focus() {
-            ui.scroll_to_rect(active.rect.expand(8.0), None);
+        // Directional focus can move at the end of the previous frame, after
+        // this scroll area was drawn. Reveal each new destination once.
+        let key = ui.scope_id().with("detail-scroll-focus");
+        let moved = ui.data_mut(|data| {
+            let previous = data.get_temp::<egui::Id>(key);
+            data.insert_temp(key, id);
+            previous != Some(id)
+        });
+        let target = active.rect.expand(8.0);
+        if (moved || active.gained_focus()) && !ui.clip_rect().contains_rect(target) {
+            ui.scroll_to_rect(target, Some(Align::Center));
         }
     }
     if detail_back {
@@ -6834,6 +6843,55 @@ mod detail_error_panel_tests {
             draw(&app, click(true));
             assert_eq!(draw(&app, click(false)).1, Some(start_over));
         }
+    }
+
+    #[test]
+    fn detail_remote_focus_reveals_controls_below_the_fold() {
+        let ctx = egui::Context::default();
+        let mut app = super::KattriApp::new_for_test(ctx.clone());
+        app.tv_mode = true;
+        app.browse.details.selected_item_id = Some("remote-scroll".into());
+        app.browse.details.selected_details = Some(
+            serde_json::from_value(serde_json::json!({
+                "Id": "remote-scroll", "Name": "Test Film", "Type": "Movie",
+                "Overview": "Test description. ".repeat(12),
+                "UserData": {"PlaybackPositionTicks": 200_000_000}
+            }))
+            .unwrap(),
+        );
+        let mut max_offset = 0.0_f32;
+        for frame in 0..24 {
+            let events = if matches!(frame, 2 | 7 | 12 | 17) {
+                vec![Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            } else {
+                vec![]
+            };
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    time: Some(f64::from(frame) * 0.2),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(920.0, 540.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
+                        super::details_panel(ui, &mut app, crate::theme::palette(), &mut vec![]);
+                    });
+                    max_offset = max_offset.max(scroll.state.offset.y);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(
+            max_offset > 0.0,
+            "remote focus never scrolled the details page"
+        );
     }
 
     #[test]
